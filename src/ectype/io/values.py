@@ -1,0 +1,269 @@
+"""Conversions between polars columns and the engine's numeric value domain.
+
+See docs/guide/03-concepts.md ("Value conventions"). Everything statistical works on float64 arrays with
+NaN for null; this module is the single place that maps to and from source dtypes.
+"""
+
+from __future__ import annotations
+
+import re
+
+import numpy as np
+import polars as pl
+
+from ectype.fingerprint.schema import ColumnSchema
+from ectype.types import LogicalType
+
+OTHER = "__other__"
+
+_UNIT_SCALE = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000}
+
+
+def category_labels(s: pl.Series) -> pl.Series:
+    """Canonical string labels for a categorical column (the single labelling rule used by
+    marginals, metrics and the encoder). Integral floats are labelled like ints ("1", not "1.0");
+    booleans become "True"/"False". A float NaN is always a missing value (null label), like
+    everywhere else in the value domain."""
+    if s.dtype == pl.Boolean:
+        return s.cast(pl.String).str.replace("true", "True").str.replace("false", "False")
+    if s.dtype.is_float():
+        s = s.fill_nan(None)
+        nn = s.drop_nulls()
+        if nn.len() == 0 or bool((nn == nn.round(0)).all()):
+            return s.cast(pl.Int64, strict=False).cast(pl.String)
+    if isinstance(s.dtype, (pl.Categorical, pl.Enum)):
+        return s.cast(pl.String)
+    return s.cast(pl.String)
+
+
+_labels = category_labels
+
+
+def category_codes(s: pl.Series, categories: np.ndarray) -> np.ndarray:
+    """Map labels to integer codes (float64, NaN for null). Unknown labels map to the
+    ``__other__`` code if present, else NaN."""
+    cats = [str(c) for c in categories]
+    lookup = {c: float(i) for i, c in enumerate(cats)}
+    other = lookup.get(OTHER, np.nan)
+    raw = category_labels(s).to_list()
+    out = np.empty(len(raw), dtype=np.float64)
+    for i, v in enumerate(raw):
+        out[i] = np.nan if v is None else lookup.get(v, other)
+    return out
+
+
+_TRUE = {"1", "true", "t", "yes", "y", "1.0"}
+_FALSE = {"0", "false", "f", "no", "n", "0.0"}
+
+
+def _truthy(label: str) -> bool:
+    """Case-insensitive truth of a boolean label ("Y", "yes", "True", "1", ...)."""
+    return label.strip().lower() in _TRUE
+
+
+def _boolean_output(name: str, truth: list[bool | None], col: ColumnSchema) -> pl.Series:
+    """Decoded boolean values in the source representation: the source's own spellings when
+    ``col.bool_labels`` is known, 0/1 for integer-coded flags, else ``pl.Boolean``."""
+    if col.bool_labels is not None:
+        false_label, true_label = col.bool_labels
+        out = pl.Series(name, [None if t is None else (true_label if t else false_label)
+                               for t in truth], dtype=pl.String)
+        if col.physical_dtype.startswith("Categorical"):
+            return out.cast(pl.Categorical)
+        return out
+    b = pl.Series(name, truth, dtype=pl.Boolean)
+    target = _target_dtype(col)
+    if target.is_integer():
+        return b.cast(target)          # 0/1 coded source
+    return b
+
+
+def as_boolean(s: pl.Series) -> pl.Series:
+    """Normalise a boolean-like column (Boolean, 0/1 ints, yes/no strings) to pl.Boolean."""
+    if s.dtype == pl.Boolean:
+        return s
+    low = s.cast(pl.String).str.to_lowercase()
+    return pl.Series(s.name, [None if v is None else (True if v in _TRUE else
+                                                      False if v in _FALSE else None)
+                              for v in low.to_list()], dtype=pl.Boolean)
+
+
+#: ``ColumnSchema.pattern`` prefix of numbers stored as strings ("12.5", "40%"), see
+#: ``profiling.structural.parse_numeric_strings``
+NUMERIC_PARSE_PREFIX = "numeric_parse"
+
+
+def _is_numeric_string(col: ColumnSchema) -> bool:
+    return col.logical_type in (LogicalType.CONTINUOUS, LogicalType.DISCRETE)         and bool(col.pattern) and str(col.pattern).startswith(NUMERIC_PARSE_PREFIX)
+
+
+def _numeric_strings(name: str, vals: np.ndarray, null: np.ndarray, col: ColumnSchema
+                     ) -> pl.Series:
+    """Numbers written back in the source's string style: integers without a decimal point,
+    other values with the source's detected number of decimals (``col.decimals``; positional
+    notation without trailing zeros when unknown), a ``%`` suffix for the ``numeric_parse:%``
+    pattern, nulls as null."""
+    suffix = "%" if str(col.pattern).endswith(":%") else ""
+    out: list[str | None] = []
+    for x, m in zip(vals, null):
+        if m or not np.isfinite(x):
+            out.append(None)
+        elif col.integer_valued:
+            out.append(f"{int(x)}{suffix}")
+        elif col.decimals is not None:
+            out.append(f"{float(x):.{int(col.decimals)}f}{suffix}")
+        else:
+            out.append(np.format_float_positional(float(x), trim="-") + suffix)
+    return pl.Series(name, out, dtype=pl.String)
+
+
+def column_to_values(s: pl.Series, col: ColumnSchema,
+                     categories: np.ndarray | None = None) -> np.ndarray:
+    lt = col.logical_type
+    if lt == LogicalType.BOOLEAN:
+        if categories is not None and s.dtype != pl.Boolean \
+                and not {str(c) for c in categories} <= {"True", "False", OTHER}:
+            # labels recorded in source form (e.g. "0"/"1" for an integer flag): match them
+            # directly; normalising to True/False first would miss every label
+            return category_codes(s, categories)
+        s = as_boolean(s)
+    if lt in (LogicalType.CATEGORICAL, LogicalType.BOOLEAN):
+        if categories is None:
+            if lt == LogicalType.BOOLEAN and s.dtype == pl.Boolean:
+                return s.cast(pl.Float64).to_numpy().astype(np.float64)
+            raise ValueError(f"categories required to encode column {col.name!r}")
+        return category_codes(s, categories)
+    if lt == LogicalType.DATETIME:
+        if s.dtype == pl.Date:
+            return s.cast(pl.Int32).cast(pl.Float64).fill_null(np.nan).to_numpy()
+        if isinstance(s.dtype, pl.Datetime):
+            unit = s.dtype.time_unit or "us"
+            ints = s.dt.cast_time_unit("us") if unit != "us" else s
+            return ints.cast(pl.Int64).cast(pl.Float64).fill_null(np.nan).to_numpy()
+        if s.dtype == pl.String:
+            fmt = col.pattern or None
+            if col.is_date or col.datetime_unit == "d":
+                parsed = s.str.to_date(format=fmt, strict=False)
+                return parsed.cast(pl.Int32).cast(pl.Float64).fill_null(np.nan).to_numpy()
+            parsed = s.str.to_datetime(format=fmt, strict=False, time_unit="us")
+            if isinstance(parsed.dtype, pl.Datetime) and parsed.dtype.time_zone is not None:
+                parsed = parsed.dt.convert_time_zone("UTC").dt.replace_time_zone(None)
+            return parsed.cast(pl.Int64).cast(pl.Float64).fill_null(np.nan).to_numpy()
+    if _is_numeric_string(col) and s.dtype in (pl.String, pl.Categorical):
+        from ectype.profiling.structural import parse_numeric_strings
+        s = parse_numeric_strings(s, col.pattern)
+    if s.dtype == pl.Boolean:
+        s = s.cast(pl.Int8)
+    return s.cast(pl.Float64, strict=False).fill_null(np.nan).to_numpy().astype(np.float64)
+
+
+_DT_RE = re.compile(r"time_unit='(\w+)'(?:, time_zone=(?:'([^']*)'|None))?")
+_DEC_RE = re.compile(r"precision=(\d+|None), scale=(\d+)")
+
+
+def _target_dtype(col: ColumnSchema) -> pl.DataType:
+    """Reconstruct the source polars dtype from its recorded string form."""
+    text = col.physical_dtype
+    base = text.split("(")[0]
+    if base == "Datetime":
+        m = _DT_RE.search(text)
+        return pl.Datetime(m.group(1) if m else "us", m.group(2) if m else None)  # type: ignore[arg-type]
+    if base == "Decimal":
+        m = _DEC_RE.search(text)
+        if m:
+            prec = None if m.group(1) == "None" else int(m.group(1))
+            return pl.Decimal(prec, int(m.group(2)))
+        return pl.Float64()
+    if base in ("Enum", "Categorical", "Utf8"):
+        return pl.String()
+    try:
+        dt = getattr(pl, base)
+    except AttributeError:
+        return pl.Float64()
+    try:
+        return dt() if isinstance(dt, type) else dt
+    except TypeError:
+        return pl.Float64()
+
+
+def values_to_column(v: np.ndarray, col: ColumnSchema,
+                     categories: np.ndarray | None = None) -> pl.Series:
+    v = np.asarray(v, dtype=np.float64)
+    null = np.isnan(v)
+    lt = col.logical_type
+    name = col.name
+    if lt in (LogicalType.CATEGORICAL, LogicalType.BOOLEAN):
+        if categories is None:
+            if lt == LogicalType.BOOLEAN:
+                out = [None if m else bool(round(x)) for x, m in zip(v, null)]
+                if col.bool_labels is not None:
+                    return _boolean_output(name, out, col)
+                return pl.Series(name, out, dtype=pl.Boolean)
+            raise ValueError(f"categories required to decode column {col.name!r}")
+        cats = np.asarray(categories).astype(str)
+        k = len(cats)
+        codes = np.clip(np.where(null, 0, np.rint(v)), 0, k - 1).astype(int)
+        labels = [None if m else cats[c] for c, m in zip(codes, null)]
+        if lt == LogicalType.BOOLEAN or col.physical_dtype == "Boolean":
+            return _boolean_output(name, [None if x is None else _truthy(x) for x in labels],
+                                   col)
+        s = pl.Series(name, labels, dtype=pl.String)
+        if col.physical_dtype.startswith(("String", "Enum", "Utf8")):
+            return s
+        if col.physical_dtype.startswith("Categorical"):
+            return s.cast(pl.Categorical)
+        if OTHER in labels:
+            # A pooled bucket cannot be represented in a numeric dtype: keep labels as strings
+            # rather than silently turning "__other__" into null.
+            return s
+        target = _target_dtype(col)
+        num = s.cast(pl.Float64, strict=False) if target.is_numeric() else s
+        return num.cast(target, strict=False)
+    if lt == LogicalType.DATETIME:
+        if col.is_date or col.datetime_unit == "d":
+            ints = np.where(null, 0, np.rint(v)).astype(np.int64)
+            s = pl.Series(name, ints).cast(pl.Int32).cast(pl.Date)
+        else:
+            ints = np.where(null, 0, np.rint(v)).astype(np.int64)
+            s = pl.Series(name, ints).cast(pl.Datetime("us"))
+            target = _target_dtype(col)
+            if isinstance(target, pl.Datetime) and target.time_unit not in (None, "us"):
+                s = s.dt.cast_time_unit(target.time_unit)
+            if col.timezone:
+                s = s.dt.replace_time_zone("UTC").dt.convert_time_zone(col.timezone)
+        if null.any():
+            s = s.scatter(np.flatnonzero(null), None)
+        if col.physical_dtype.startswith(("String", "Utf8")):
+            fmt = col.pattern or ("%Y-%m-%d" if (col.is_date or col.datetime_unit == "d")
+                                  else "%Y-%m-%dT%H:%M:%S%.f")
+            # "%#z" parses any UTC offset ("+02:00", "+0200", "Z") but cannot format one
+            s = s.dt.to_string(fmt.replace("%#z", "%:z"))
+        return s
+    vals = v.copy()
+    if col.decimals is not None and not col.integer_valued:
+        vals = np.round(vals, col.decimals)
+    if col.integer_valued:
+        vals = np.rint(vals)
+    target = _target_dtype(col)
+    if _is_numeric_string(col) and target == pl.String:
+        return _numeric_strings(name, vals, null, col)
+    if target.is_integer():
+        # saturate at the dtype's range rather than letting the cast turn the value into null
+        bounds = _int_bounds(target)
+        if bounds is not None:
+            vals = np.clip(vals, *bounds)
+    s = pl.Series(name, np.where(null, np.nan, vals)).fill_nan(None)
+    return s.cast(target, strict=False)
+
+
+def _int_bounds(dtype: pl.DataType) -> tuple[float, float] | None:
+    """The integer dtype's range as floats that convert back without overflow (``None`` for
+    widths NumPy does not have, e.g. Int128)."""
+    try:
+        info = np.iinfo(str(dtype).lower())
+    except (TypeError, ValueError):
+        return None
+    lo, hi = float(info.min), float(info.max)
+    if hi > info.max:                  # 2**63 - 1 and 2**64 - 1 round up as float64
+        hi = float(np.nextafter(hi, -np.inf))
+    return lo, hi

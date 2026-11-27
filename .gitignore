@@ -1,0 +1,26 @@
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+benchmarks/data/
+benchmarks/results/*.tmp
+*.dfp.tmp
+.coverage
+htmlcov/
+akv.toml
+benchmarks/compete/.venv/
+benchmarks/compete/envs/
+benchmarks/compete/work/
+benchmarks/compete/3.12/
+
+# agent scratch and report screenshots
+.work/
+.scratch/
+docs/_report-shots/
+benchmarks/compete/results/ALL_DONE*

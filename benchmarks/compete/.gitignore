@@ -1,0 +1,21 @@
+# Everything here is local to the benchmark harness; nothing in it is part of the ectype package.
+.venv/
+envs/*/.venv/
+__pycache__/
+*.py[cod]
+# per-run scratch: splits, synthetic samples, library work dirs
+work/
+# worker and orchestrator logs (collect.ps1 copies the remote ones into logs/remote/)
+logs/
+# tarballs built by remote/pack.ps1
+remote/dist/
+results/**/*.tmp
+# smoke-test rows are a plumbing check, never reported
+results/smoke*/
+results/ALL_DONE.smoke*
+# engine commit stamp that remote/pack.ps1 adds to the tarball (exists only on the remote box)
+ENGINE_COMMIT
+# synthcity's default plugin workspace, if a library call ever creates it
+workspace/
+# rows for private tables: never committed
+results/private*/

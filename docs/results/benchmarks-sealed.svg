@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 380" width="760" height="380" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" role="img" aria-label="Sealed pass rate by dataset and configuration (mean ± 95% CI, n = 5 seeds)">
+<rect width="760" height="380" fill="#fcfcfb"/>
+<text x="16" y="24" font-size="15" font-weight="600" fill="#0b0b0b">Sealed pass rate by dataset and configuration (mean ± 95% CI, n = 5 seeds)</text>
+<rect x="16" y="36" width="12" height="12" rx="2" fill="#2a78d6"/><text x="34" y="46" fill="#52514e">independent baseline</text>
+<rect x="186" y="36" width="12" height="12" rx="2" fill="#eb6834"/><text x="204" y="46" fill="#52514e">default (Gaussian copula)</text>
+<rect x="391" y="36" width="12" height="12" rx="2" fill="#8e5bd6"/><text x="409" y="46" fill="#52514e">forest copula</text>
+<rect x="512" y="36" width="12" height="12" rx="2" fill="#1baf7a"/><text x="530" y="46" fill="#52514e">joint=&quot;auto&quot;</text>
+<line x1="56" x2="744" y1="316.0" y2="316.0" stroke="#e4e3df"/><text x="48" y="320.0" text-anchor="end" fill="#52514e">0.00</text>
+<line x1="56" x2="744" y1="253.0" y2="253.0" stroke="#e4e3df"/><text x="48" y="257.0" text-anchor="end" fill="#52514e">0.25</text>
+<line x1="56" x2="744" y1="190.0" y2="190.0" stroke="#e4e3df"/><text x="48" y="194.0" text-anchor="end" fill="#52514e">0.50</text>
+<line x1="56" x2="744" y1="127.0" y2="127.0" stroke="#e4e3df"/><text x="48" y="131.0" text-anchor="end" fill="#52514e">0.75</text>
+<line x1="56" x2="744" y1="64.0" y2="64.0" stroke="#e4e3df"/><text x="48" y="68.0" text-anchor="end" fill="#52514e">1.00</text>
+<text transform="translate(16 190.0) rotate(-90)" text-anchor="middle" fill="#52514e">sealed pass rate</text>
+<g><title>adult / independent: 0.734 ± 0.050</title><rect x="80.4" y="131.1" width="28.3" height="184.9" rx="2" fill="#2a78d6"/></g>
+<path d="M94.5,143.8V118.4M90.5,143.8h8M90.5,118.4h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>adult / default: 0.945 ± 0.012</title><rect x="110.7" y="77.9" width="28.3" height="238.1" rx="2" fill="#eb6834"/></g>
+<path d="M124.8,81.0V74.9M120.8,81.0h8M120.8,74.9h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>adult / forest: 0.952 ± 0.020</title><rect x="140.9" y="76.2" width="28.3" height="239.8" rx="2" fill="#8e5bd6"/></g>
+<path d="M155.1,81.3V71.1M151.1,81.3h8M151.1,71.1h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>adult / auto: 0.947 ± 0.015</title><rect x="171.2" y="77.5" width="28.3" height="238.5" rx="2" fill="#1baf7a"/></g>
+<path d="M185.3,81.2V73.7M181.3,81.2h8M181.3,73.7h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<text x="124.8" y="334.0" text-anchor="middle" fill="#0b0b0b">adult</text>
+<text x="124.8" y="350.0" text-anchor="middle" fill="#52514e" font-size="11">26,049 train rows</text>
+<g><title>credit_default / independent: 0.396 ± 0.035</title><rect x="218.0" y="216.1" width="28.3" height="99.9" rx="2" fill="#2a78d6"/></g>
+<path d="M232.1,224.9V207.3M228.1,224.9h8M228.1,207.3h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>credit_default / default: 0.723 ± 0.027</title><rect x="248.3" y="133.7" width="28.3" height="182.3" rx="2" fill="#eb6834"/></g>
+<path d="M262.4,140.6V126.9M258.4,140.6h8M258.4,126.9h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>credit_default / forest: 0.684 ± 0.026</title><rect x="278.5" y="143.7" width="28.3" height="172.3" rx="2" fill="#8e5bd6"/></g>
+<path d="M292.7,150.2V137.3M288.7,150.2h8M288.7,137.3h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>credit_default / auto: 0.723 ± 0.027</title><rect x="308.8" y="133.7" width="28.3" height="182.3" rx="2" fill="#1baf7a"/></g>
+<path d="M322.9,140.6V126.9M318.9,140.6h8M318.9,126.9h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<text x="262.4" y="334.0" text-anchor="middle" fill="#0b0b0b">credit_default</text>
+<text x="262.4" y="350.0" text-anchor="middle" fill="#52514e" font-size="11">24,000 train rows</text>
+<g><title>mixed_types / independent: 0.473 ± 0.047</title><rect x="355.6" y="196.9" width="28.3" height="119.1" rx="2" fill="#2a78d6"/></g>
+<path d="M369.7,208.8V185.0M365.7,208.8h8M365.7,185.0h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>mixed_types / default: 0.992 ± 0.022</title><rect x="385.9" y="66.0" width="28.3" height="250.0" rx="2" fill="#eb6834"/></g>
+<path d="M400.0,71.6V64.0M396.0,71.6h8M396.0,64.0h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>mixed_types / forest: 0.895 ± 0.055</title><rect x="416.1" y="90.5" width="28.3" height="225.5" rx="2" fill="#8e5bd6"/></g>
+<path d="M430.3,104.3V76.6M426.3,104.3h8M426.3,76.6h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>mixed_types / auto: 0.992 ± 0.022</title><rect x="446.4" y="66.0" width="28.3" height="250.0" rx="2" fill="#1baf7a"/></g>
+<path d="M460.5,71.6V64.0M456.5,71.6h8M456.5,64.0h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<text x="400.0" y="334.0" text-anchor="middle" fill="#0b0b0b">mixed_types</text>
+<text x="400.0" y="350.0" text-anchor="middle" fill="#52514e" font-size="11">16,000 train rows</text>
+<g><title>mixture / independent: 0.271 ± 0.024</title><rect x="493.2" y="247.6" width="28.3" height="68.4" rx="2" fill="#2a78d6"/></g>
+<path d="M507.3,253.7V241.5M503.3,253.7h8M503.3,241.5h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>mixture / default: 0.589 ± 0.144</title><rect x="523.5" y="167.5" width="28.3" height="148.5" rx="2" fill="#eb6834"/></g>
+<path d="M537.6,203.7V131.3M533.6,203.7h8M533.6,131.3h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>mixture / forest: 0.864 ± 0.012</title><rect x="553.7" y="98.2" width="28.3" height="217.8" rx="2" fill="#8e5bd6"/></g>
+<path d="M567.9,101.3V95.1M563.9,101.3h8M563.9,95.1h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>mixture / auto: 0.807 ± 0.164</title><rect x="584.0" y="112.6" width="28.3" height="203.4" rx="2" fill="#1baf7a"/></g>
+<path d="M598.1,153.9V71.3M594.1,153.9h8M594.1,71.3h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<text x="537.6" y="334.0" text-anchor="middle" fill="#0b0b0b">mixture</text>
+<text x="537.6" y="350.0" text-anchor="middle" fill="#52514e" font-size="11">16,000 train rows</text>
+<g><title>missing_mar / independent: 0.587 ± 0.065</title><rect x="630.8" y="168.1" width="28.3" height="147.9" rx="2" fill="#2a78d6"/></g>
+<path d="M644.9,184.5V151.8M640.9,184.5h8M640.9,151.8h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>missing_mar / default: 0.988 ± 0.033</title><rect x="661.1" y="67.0" width="28.3" height="249.0" rx="2" fill="#eb6834"/></g>
+<path d="M675.2,75.2V64.0M671.2,75.2h8M671.2,64.0h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>missing_mar / forest: 0.829 ± 0.082</title><rect x="691.3" y="107.0" width="28.3" height="209.0" rx="2" fill="#8e5bd6"/></g>
+<path d="M705.5,127.7V86.3M701.5,127.7h8M701.5,86.3h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<g><title>missing_mar / auto: 0.988 ± 0.033</title><rect x="721.6" y="67.0" width="28.3" height="249.0" rx="2" fill="#1baf7a"/></g>
+<path d="M735.7,75.2V64.0M731.7,75.2h8M731.7,64.0h8" stroke="#0b0b0b" stroke-width="1.4" fill="none"/>
+<text x="675.2" y="334.0" text-anchor="middle" fill="#0b0b0b">missing_mar</text>
+<text x="675.2" y="350.0" text-anchor="middle" fill="#52514e" font-size="11">16,000 train rows</text>
+<line x1="56" x2="744" y1="316.0" y2="316.0" stroke="#52514e"/>
+</svg>

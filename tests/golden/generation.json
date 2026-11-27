@@ -1,0 +1,16 @@
+{
+  "chunk_size": 128,
+  "csv_sha256": "3d2f3b5807f993d441fb30d1c483371db66504db93077d3291b7948f6cb50448",
+  "dependencies": {
+    "numpy": "2.5.5",
+    "polars": "2.2.0",
+    "pyarrow": "26.0.1",
+    "pydantic": "2.14.4",
+    "scipy": "1.18.1"
+  },
+  "engine_version": "0.1.0",
+  "fingerprint_hash": "7e6fba82da2543497546bf9dad4bce363ed342750ce8b7a55dc556e67346e6bf",
+  "n": 500,
+  "parquet_sha256": "9e57c9b7ff5119adbd1eb0e55132937f4d7b3c2009adc2d1b665911bb6504b9d",
+  "seed": 7
+}

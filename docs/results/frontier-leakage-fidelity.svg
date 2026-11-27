@@ -1,0 +1,221 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 872 1098" width="872" height="1098" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" role="img" aria-label="Membership-inference advantage vs holdout fidelity">
+<rect width="872" height="1098" fill="#fcfcfb"/>
+<text x="16" y="24" font-size="15" font-weight="600" fill="#0b0b0b">Membership-inference advantage vs holdout fidelity</text>
+<text x="16" y="42" fill="#52514e">Dark ring = Pareto-optimal (min size, max holdout pass rate, min MIA advantage), computed per dataset.</text>
+<text x="62" y="76" font-size="13" font-weight="600" fill="#0b0b0b">adult</text>
+<line x1="62" x2="422" y1="322.4" y2="322.4" stroke="#e4e3df"/>
+<text x="56" y="326.4" text-anchor="end" fill="#52514e">0.75</text>
+<line x1="62" x2="422" y1="269.7" y2="269.7" stroke="#e4e3df"/>
+<text x="56" y="273.7" text-anchor="end" fill="#52514e">0.8</text>
+<line x1="62" x2="422" y1="216.9" y2="216.9" stroke="#e4e3df"/>
+<text x="56" y="220.9" text-anchor="end" fill="#52514e">0.85</text>
+<line x1="62" x2="422" y1="164.2" y2="164.2" stroke="#e4e3df"/>
+<text x="56" y="168.2" text-anchor="end" fill="#52514e">0.9</text>
+<line x1="62" x2="422" y1="111.5" y2="111.5" stroke="#e4e3df"/>
+<text x="56" y="115.5" text-anchor="end" fill="#52514e">0.95</text>
+<line x1="165.7" x2="165.7" y1="86" y2="336" stroke="#e4e3df"/>
+<text x="165.7" y="351" text-anchor="middle" fill="#52514e">0.01</text>
+<line x1="270.9" x2="270.9" y1="86" y2="336" stroke="#e4e3df"/>
+<text x="270.9" y="351" text-anchor="middle" fill="#52514e">0.015</text>
+<line x1="376.1" x2="376.1" y1="86" y2="336" stroke="#e4e3df"/>
+<text x="376.1" y="351" text-anchor="middle" fill="#52514e">0.02</text>
+<line x1="62" x2="422" y1="336" y2="336" stroke="#52514e"/>
+<line x1="62" x2="62" y1="86" y2="336" stroke="#52514e"/>
+<text x="242.0" y="368" text-anchor="middle" fill="#0b0b0b">MIA advantage max(TPR−FPR)</text>
+<text transform="translate(16,211.0) rotate(-90)" text-anchor="middle" fill="#0b0b0b">holdout pass rate</text>
+<g><title>strict/gaussian_mixture_copula: size 58 kB, holdout pass 0.851, MIA adv 0.016</title><rect x="286.0" y="209.8" width="12" height="12" rx="1.5" fill="#1baf7a" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>standard/independent: size 58 kB, holdout pass 0.787, MIA adv 0.012</title><circle cx="202.5" cy="283.1" r="6.0" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>standard/vine_copula: size 59 kB, holdout pass 0.854, MIA adv 0.021</title><circle cx="391.9" cy="212.6" r="6.0" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/independent: size 91 kB, holdout pass 0.793, MIA adv 0.012</title><polygon points="207.8,269.7 214.8,282.7 200.8,282.7" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/gaussian_copula: size 92 kB, holdout pass 0.948, MIA adv 0.010</title><polygon points="171.0,106.2 178.0,119.2 164.0,119.2" fill="#eb6834" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/gaussian_mixture_copula: size 95 kB, holdout pass 0.884, MIA adv 0.011</title><polygon points="186.8,173.6 193.8,186.6 179.8,186.6" fill="#1baf7a" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/vine_copula: size 92 kB, holdout pass 0.866, MIA adv 0.017</title><polygon points="307.8,192.8 314.8,205.8 300.8,205.8" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q10/gaussian_copula: size 57 kB, holdout pass 0.900, MIA adv 0.010</title><polygon points="160.5,157.5 167.5,164.5 160.5,171.5 153.5,164.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q10/vine_copula: size 56 kB, holdout pass 0.772, MIA adv 0.021</title><polygon points="397.2,292.1 404.2,299.1 397.2,306.1 390.2,299.1" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q50/vine_copula: size 58 kB, holdout pass 0.836, MIA adv 0.021</title><polygon points="386.7,224.8 393.7,231.8 386.7,238.8 379.7,231.8" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/vine_copula: size 61 kB, holdout pass 0.854, MIA adv 0.021</title><polygon points="391.9,205.6 398.9,212.6 391.9,219.6 384.9,212.6" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q10/independent: size 55 kB, holdout pass 0.757, MIA adv 0.010</title><polygon points="165.7,308.2 172.7,315.2 165.7,322.2 158.7,315.2" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/independent: size 60 kB, holdout pass 0.787, MIA adv 0.011</title><polygon points="197.3,276.1 204.3,283.1 197.3,290.1 190.3,283.1" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>strict/independent: size 52 kB, holdout pass 0.778, MIA adv 0.012 (Pareto)</title><rect x="207.1" y="286.7" width="12" height="12" rx="1.5" fill="#2a78d6" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>strict/gaussian_copula: size 54 kB, holdout pass 0.927, MIA adv 0.009 (Pareto)</title><rect x="138.7" y="129.7" width="12" height="12" rx="1.5" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>strict/vine_copula: size 53 kB, holdout pass 0.839, MIA adv 0.014 (Pareto)</title><rect x="233.4" y="222.6" width="12" height="12" rx="1.5" fill="#eda100" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>standard/gaussian_copula: size 60 kB, holdout pass 0.954, MIA adv 0.009 (Pareto)</title><circle cx="149.9" cy="106.8" r="6.0" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>standard/gaussian_mixture_copula: size 63 kB, holdout pass 0.869, MIA adv 0.007 (Pareto)</title><circle cx="92.1" cy="196.6" r="6.0" fill="#1baf7a" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q50/gaussian_copula: size 59 kB, holdout pass 0.936, MIA adv 0.011 (Pareto)</title><polygon points="192.0,119.1 199.0,126.1 192.0,133.1 185.0,126.1" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q200/gaussian_copula: size 62 kB, holdout pass 0.954, MIA adv 0.009 (Pareto)</title><polygon points="144.7,99.8 151.7,106.8 144.7,113.8 137.7,106.8" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q200/gaussian_mixture_copula: size 65 kB, holdout pass 0.869, MIA adv 0.006 (Pareto)</title><polygon points="86.8,189.6 93.8,196.6 86.8,203.6 79.8,196.6" fill="#1baf7a" stroke="#0b0b0b" stroke-width="2"/></g>
+<text x="498" y="76" font-size="13" font-weight="600" fill="#0b0b0b">credit_default</text>
+<line x1="498" x2="858" y1="245.5" y2="245.5" stroke="#e4e3df"/>
+<text x="492" y="249.5" text-anchor="end" fill="#52514e">0.4</text>
+<line x1="498" x2="858" y1="152.1" y2="152.1" stroke="#e4e3df"/>
+<text x="492" y="156.1" text-anchor="end" fill="#52514e">0.5</text>
+<line x1="574.6" x2="574.6" y1="86" y2="336" stroke="#e4e3df"/>
+<text x="574.6" y="351" text-anchor="middle" fill="#52514e">0.01</text>
+<line x1="657.3" x2="657.3" y1="86" y2="336" stroke="#e4e3df"/>
+<text x="657.3" y="351" text-anchor="middle" fill="#52514e">0.012</text>
+<line x1="740.1" x2="740.1" y1="86" y2="336" stroke="#e4e3df"/>
+<text x="740.1" y="351" text-anchor="middle" fill="#52514e">0.014</text>
+<line x1="822.8" x2="822.8" y1="86" y2="336" stroke="#e4e3df"/>
+<text x="822.8" y="351" text-anchor="middle" fill="#52514e">0.016</text>
+<line x1="498" x2="858" y1="336" y2="336" stroke="#52514e"/>
+<line x1="498" x2="498" y1="86" y2="336" stroke="#52514e"/>
+<text x="678.0" y="368" text-anchor="middle" fill="#0b0b0b">MIA advantage max(TPR−FPR)</text>
+<text transform="translate(452,211.0) rotate(-90)" text-anchor="middle" fill="#0b0b0b">holdout pass rate</text>
+<g><title>standard/gaussian_copula: size 68 kB, holdout pass 0.477, MIA adv 0.016</title><circle cx="812.5" cy="173.9" r="6.0" fill="#eb6834" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>standard/gaussian_mixture_copula: size 77 kB, holdout pass 0.447, MIA adv 0.016</title><circle cx="833.2" cy="201.3" r="6.0" fill="#1baf7a" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>standard/vine_copula: size 66 kB, holdout pass 0.374, MIA adv 0.013</title><circle cx="709.0" cy="269.4" r="6.0" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/independent: size 148 kB, holdout pass 0.359, MIA adv 0.012</title><polygon points="647.0,276.7 654.0,289.7 640.0,289.7" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/gaussian_copula: size 151 kB, holdout pass 0.499, MIA adv 0.015</title><polygon points="771.1,145.6 778.1,158.6 764.1,158.6" fill="#eb6834" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/gaussian_mixture_copula: size 167 kB, holdout pass 0.519, MIA adv 0.010</title><polygon points="564.2,127.3 571.2,140.3 557.2,140.3" fill="#1baf7a" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q10/gaussian_copula: size 58 kB, holdout pass 0.454, MIA adv 0.015</title><polygon points="781.4,188.2 788.4,195.2 781.4,202.2 774.4,195.2" fill="#eb6834" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q10/vine_copula: size 57 kB, holdout pass 0.333, MIA adv 0.015</title><polygon points="791.8,301.1 798.8,308.1 791.8,315.1 784.8,308.1" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q50/vine_copula: size 62 kB, holdout pass 0.372, MIA adv 0.014</title><polygon points="729.7,264.5 736.7,271.5 729.7,278.5 722.7,271.5" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/gaussian_copula: size 72 kB, holdout pass 0.477, MIA adv 0.016</title><polygon points="812.5,166.9 819.5,173.9 812.5,180.9 805.5,173.9" fill="#eb6834" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/vine_copula: size 70 kB, holdout pass 0.374, MIA adv 0.013</title><polygon points="709.0,262.4 716.0,269.4 709.0,276.4 702.0,269.4" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q10/independent: size 55 kB, holdout pass 0.325, MIA adv 0.013</title><polygon points="688.3,308.2 695.3,315.2 688.3,322.2 681.3,315.2" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/independent: size 69 kB, holdout pass 0.339, MIA adv 0.011</title><polygon points="626.3,295.0 633.3,302.0 626.3,309.0 619.3,302.0" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/gaussian_mixture_copula: size 81 kB, holdout pass 0.447, MIA adv 0.016</title><polygon points="833.2,194.3 840.2,201.3 833.2,208.3 826.2,201.3" fill="#1baf7a" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>strict/independent: size 54 kB, holdout pass 0.341, MIA adv 0.012 (Pareto)</title><rect x="651.3" y="294.9" width="12" height="12" rx="1.5" fill="#2a78d6" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>strict/gaussian_copula: size 57 kB, holdout pass 0.470, MIA adv 0.012 (Pareto)</title><rect x="630.6" y="174.0" width="12" height="12" rx="1.5" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>strict/gaussian_mixture_copula: size 68 kB, holdout pass 0.491, MIA adv 0.012 (Pareto)</title><rect x="651.3" y="154.7" width="12" height="12" rx="1.5" fill="#1baf7a" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>strict/vine_copula: size 56 kB, holdout pass 0.356, MIA adv 0.015 (Pareto)</title><rect x="796.1" y="280.7" width="12" height="12" rx="1.5" fill="#eda100" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>standard/independent: size 64 kB, holdout pass 0.339, MIA adv 0.011 (Pareto)</title><circle cx="626.3" cy="302.0" r="6.0" fill="#2a78d6" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>research/vine_copula: size 149 kB, holdout pass 0.548, MIA adv 0.009 (Pareto)</title><polygon points="522.8,99.8 529.8,112.8 515.8,112.8" fill="#eda100" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q50/gaussian_copula: size 64 kB, holdout pass 0.481, MIA adv 0.015 (Pareto)</title><polygon points="781.4,162.8 788.4,169.8 781.4,176.8 774.4,169.8" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<text x="62" y="400" font-size="13" font-weight="600" fill="#0b0b0b">missing_mar</text>
+<line x1="62" x2="422" y1="657.0" y2="657.0" stroke="#e4e3df"/>
+<text x="56" y="661.0" text-anchor="end" fill="#52514e">0.6</text>
+<line x1="62" x2="422" y1="600.5" y2="600.5" stroke="#e4e3df"/>
+<text x="56" y="604.5" text-anchor="end" fill="#52514e">0.7</text>
+<line x1="62" x2="422" y1="543.9" y2="543.9" stroke="#e4e3df"/>
+<text x="56" y="547.9" text-anchor="end" fill="#52514e">0.8</text>
+<line x1="62" x2="422" y1="487.4" y2="487.4" stroke="#e4e3df"/>
+<text x="56" y="491.4" text-anchor="end" fill="#52514e">0.9</text>
+<line x1="62" x2="422" y1="430.8" y2="430.8" stroke="#e4e3df"/>
+<text x="56" y="434.8" text-anchor="end" fill="#52514e">1</text>
+<line x1="182.4" x2="182.4" y1="410" y2="660" stroke="#e4e3df"/>
+<text x="182.4" y="675" text-anchor="middle" fill="#52514e">0.02</text>
+<line x1="311.7" x2="311.7" y1="410" y2="660" stroke="#e4e3df"/>
+<text x="311.7" y="675" text-anchor="middle" fill="#52514e">0.03</text>
+<line x1="62" x2="422" y1="660" y2="660" stroke="#52514e"/>
+<line x1="62" x2="62" y1="410" y2="660" stroke="#52514e"/>
+<text x="242.0" y="692" text-anchor="middle" fill="#0b0b0b">MIA advantage max(TPR−FPR)</text>
+<text transform="translate(16,535.0) rotate(-90)" text-anchor="middle" fill="#0b0b0b">holdout pass rate</text>
+<g><title>standard/independent: size 9 kB, holdout pass 0.737, MIA adv 0.017</title><circle cx="148.9" cy="579.6" r="6.0" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>standard/vine_copula: size 10 kB, holdout pass 0.868, MIA adv 0.029</title><circle cx="296.3" cy="505.2" r="6.0" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/independent: size 24 kB, holdout pass 0.737, MIA adv 0.017</title><polygon points="148.9,572.6 155.9,585.6 141.9,585.6" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/gaussian_copula: size 24 kB, holdout pass 1.000, MIA adv 0.028</title><polygon points="288.6,423.8 295.6,436.8 281.6,436.8" fill="#eb6834" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/gaussian_mixture_copula: size 25 kB, holdout pass 0.947, MIA adv 0.014</title><polygon points="102.3,453.6 109.3,466.6 95.3,466.6" fill="#1baf7a" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/vine_copula: size 24 kB, holdout pass 0.868, MIA adv 0.029</title><polygon points="296.3,498.2 303.3,511.2 289.3,511.2" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q50/vine_copula: size 9 kB, holdout pass 0.868, MIA adv 0.027</title><polygon points="273.0,498.2 280.0,505.2 273.0,512.2 266.0,505.2" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/gaussian_copula: size 11 kB, holdout pass 1.000, MIA adv 0.028</title><polygon points="288.6,423.8 295.6,430.8 288.6,437.8 281.6,430.8" fill="#eb6834" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/vine_copula: size 11 kB, holdout pass 0.868, MIA adv 0.029</title><polygon points="296.3,498.2 303.3,505.2 296.3,512.2 289.3,505.2" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/independent: size 10 kB, holdout pass 0.737, MIA adv 0.017</title><polygon points="148.9,572.6 155.9,579.6 148.9,586.6 141.9,579.6" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/gaussian_mixture_copula: size 12 kB, holdout pass 0.947, MIA adv 0.014</title><polygon points="102.3,453.6 109.3,460.6 102.3,467.6 95.3,460.6" fill="#1baf7a" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>strict/independent: size 8 kB, holdout pass 0.737, MIA adv 0.013 (Pareto)</title><rect x="80.8" y="573.6" width="12" height="12" rx="1.5" fill="#2a78d6" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>strict/gaussian_copula: size 9 kB, holdout pass 1.000, MIA adv 0.032 (Pareto)</title><rect x="329.1" y="424.8" width="12" height="12" rx="1.5" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>strict/gaussian_mixture_copula: size 10 kB, holdout pass 0.921, MIA adv 0.022 (Pareto)</title><rect x="197.2" y="469.5" width="12" height="12" rx="1.5" fill="#1baf7a" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>strict/vine_copula: size 9 kB, holdout pass 0.868, MIA adv 0.027 (Pareto)</title><rect x="267.0" y="499.2" width="12" height="12" rx="1.5" fill="#eda100" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>standard/gaussian_copula: size 10 kB, holdout pass 1.000, MIA adv 0.028 (Pareto)</title><circle cx="288.6" cy="430.8" r="6.0" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>standard/gaussian_mixture_copula: size 11 kB, holdout pass 0.947, MIA adv 0.014 (Pareto)</title><circle cx="102.3" cy="460.6" r="6.0" fill="#1baf7a" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q10/gaussian_copula: size 8 kB, holdout pass 0.816, MIA adv 0.037 (Pareto)</title><polygon points="397.2,528.0 404.2,535.0 397.2,542.0 390.2,535.0" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q10/vine_copula: size 8 kB, holdout pass 0.763, MIA adv 0.031 (Pareto)</title><polygon points="327.3,557.8 334.3,564.8 327.3,571.8 320.3,564.8" fill="#eda100" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q50/gaussian_copula: size 9 kB, holdout pass 1.000, MIA adv 0.029 (Pareto)</title><polygon points="296.3,423.8 303.3,430.8 296.3,437.8 289.3,430.8" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q10/independent: size 8 kB, holdout pass 0.632, MIA adv 0.022 (Pareto)</title><polygon points="211.0,632.2 218.0,639.2 211.0,646.2 204.0,639.2" fill="#2a78d6" stroke="#0b0b0b" stroke-width="2"/></g>
+<text x="498" y="400" font-size="13" font-weight="600" fill="#0b0b0b">mixed_types</text>
+<line x1="498" x2="858" y1="585.8" y2="585.8" stroke="#e4e3df"/>
+<text x="492" y="589.8" text-anchor="end" fill="#52514e">0.6</text>
+<line x1="498" x2="858" y1="495.8" y2="495.8" stroke="#e4e3df"/>
+<text x="492" y="499.8" text-anchor="end" fill="#52514e">0.8</text>
+<line x1="539.0" x2="539.0" y1="410" y2="660" stroke="#e4e3df"/>
+<text x="539.0" y="675" text-anchor="middle" fill="#52514e">0.01</text>
+<line x1="640.4" x2="640.4" y1="410" y2="660" stroke="#e4e3df"/>
+<text x="640.4" y="675" text-anchor="middle" fill="#52514e">0.02</text>
+<line x1="741.8" x2="741.8" y1="410" y2="660" stroke="#e4e3df"/>
+<text x="741.8" y="675" text-anchor="middle" fill="#52514e">0.03</text>
+<line x1="843.2" x2="843.2" y1="410" y2="660" stroke="#e4e3df"/>
+<text x="843.2" y="675" text-anchor="middle" fill="#52514e">0.04</text>
+<line x1="498" x2="858" y1="660" y2="660" stroke="#52514e"/>
+<line x1="498" x2="498" y1="410" y2="660" stroke="#52514e"/>
+<text x="678.0" y="692" text-anchor="middle" fill="#0b0b0b">MIA advantage max(TPR−FPR)</text>
+<text transform="translate(452,535.0) rotate(-90)" text-anchor="middle" fill="#0b0b0b">holdout pass rate</text>
+<g><title>strict/independent: size 11 kB, holdout pass 0.556, MIA adv 0.024</title><rect x="675.0" y="599.8" width="12" height="12" rx="1.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>standard/independent: size 13 kB, holdout pass 0.556, MIA adv 0.022</title><circle cx="656.7" cy="605.8" r="6.0" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>standard/gaussian_copula: size 13 kB, holdout pass 0.944, MIA adv 0.025</title><circle cx="693.2" cy="430.8" r="6.0" fill="#eb6834" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>standard/vine_copula: size 13 kB, holdout pass 0.852, MIA adv 0.038</title><circle cx="821.0" cy="472.5" r="6.0" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/independent: size 31 kB, holdout pass 0.556, MIA adv 0.023</title><polygon points="668.9,598.8 675.9,611.8 661.9,611.8" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/gaussian_copula: size 31 kB, holdout pass 0.944, MIA adv 0.029</title><polygon points="735.8,423.8 742.8,436.8 728.8,436.8" fill="#eb6834" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/vine_copula: size 31 kB, holdout pass 0.852, MIA adv 0.029</title><polygon points="735.8,465.5 742.8,478.5 728.8,478.5" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q10/vine_copula: size 11 kB, holdout pass 0.667, MIA adv 0.039</title><polygon points="833.2,548.8 840.2,555.8 833.2,562.8 826.2,555.8" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/vine_copula: size 15 kB, holdout pass 0.852, MIA adv 0.037</title><polygon points="814.9,465.5 821.9,472.5 814.9,479.5 807.9,472.5" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/independent: size 15 kB, holdout pass 0.556, MIA adv 0.021</title><polygon points="650.6,598.8 657.6,605.8 650.6,612.8 643.6,605.8" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/gaussian_mixture_copula: size 16 kB, holdout pass 0.796, MIA adv 0.012</title><polygon points="559.3,490.5 566.3,497.5 559.3,504.5 552.3,497.5" fill="#1baf7a" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>strict/gaussian_copula: size 12 kB, holdout pass 0.944, MIA adv 0.025 (Pareto)</title><rect x="687.2" y="424.8" width="12" height="12" rx="1.5" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>strict/gaussian_mixture_copula: size 13 kB, holdout pass 0.815, MIA adv 0.020 (Pareto)</title><rect x="638.5" y="483.2" width="12" height="12" rx="1.5" fill="#1baf7a" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>strict/vine_copula: size 12 kB, holdout pass 0.852, MIA adv 0.022 (Pareto)</title><rect x="650.7" y="466.5" width="12" height="12" rx="1.5" fill="#eda100" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>standard/gaussian_mixture_copula: size 14 kB, holdout pass 0.796, MIA adv 0.011 (Pareto)</title><circle cx="547.2" cy="497.5" r="6.0" fill="#1baf7a" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>research/gaussian_mixture_copula: size 32 kB, holdout pass 0.796, MIA adv 0.008 (Pareto)</title><polygon points="522.8,490.5 529.8,503.5 515.8,503.5" fill="#1baf7a" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q10/gaussian_copula: size 11 kB, holdout pass 0.833, MIA adv 0.022 (Pareto)</title><polygon points="656.7,473.8 663.7,480.8 656.7,487.8 649.7,480.8" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q50/gaussian_copula: size 12 kB, holdout pass 0.944, MIA adv 0.024 (Pareto)</title><polygon points="681.0,423.8 688.0,430.8 681.0,437.8 674.0,430.8" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q50/vine_copula: size 12 kB, holdout pass 0.870, MIA adv 0.023 (Pareto)</title><polygon points="675.0,457.2 682.0,464.2 675.0,471.2 668.0,464.2" fill="#eda100" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q200/gaussian_copula: size 15 kB, holdout pass 0.944, MIA adv 0.024 (Pareto)</title><polygon points="681.0,423.8 688.0,430.8 681.0,437.8 674.0,430.8" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q10/independent: size 10 kB, holdout pass 0.481, MIA adv 0.019 (Pareto)</title><polygon points="626.3,632.2 633.3,639.2 626.3,646.2 619.3,639.2" fill="#2a78d6" stroke="#0b0b0b" stroke-width="2"/></g>
+<text x="62" y="724" font-size="13" font-weight="600" fill="#0b0b0b">mixture</text>
+<line x1="62" x2="422" y1="904.8" y2="904.8" stroke="#e4e3df"/>
+<text x="56" y="908.8" text-anchor="end" fill="#52514e">0.7</text>
+<line x1="62" x2="422" y1="813.2" y2="813.2" stroke="#e4e3df"/>
+<text x="56" y="817.2" text-anchor="end" fill="#52514e">0.8</text>
+<line x1="150.9" x2="150.9" y1="734" y2="984" stroke="#e4e3df"/>
+<text x="150.9" y="999" text-anchor="middle" fill="#52514e">0.015</text>
+<line x1="240.1" x2="240.1" y1="734" y2="984" stroke="#e4e3df"/>
+<text x="240.1" y="999" text-anchor="middle" fill="#52514e">0.02</text>
+<line x1="329.2" x2="329.2" y1="734" y2="984" stroke="#e4e3df"/>
+<text x="329.2" y="999" text-anchor="middle" fill="#52514e">0.025</text>
+<line x1="418.4" x2="418.4" y1="734" y2="984" stroke="#e4e3df"/>
+<text x="418.4" y="999" text-anchor="middle" fill="#52514e">0.03</text>
+<line x1="62" x2="422" y1="984" y2="984" stroke="#52514e"/>
+<line x1="62" x2="62" y1="734" y2="984" stroke="#52514e"/>
+<text x="242.0" y="1016" text-anchor="middle" fill="#0b0b0b">MIA advantage max(TPR−FPR)</text>
+<text transform="translate(16,859.0) rotate(-90)" text-anchor="middle" fill="#0b0b0b">holdout pass rate</text>
+<g><title>strict/independent: size 9 kB, holdout pass 0.636, MIA adv 0.022</title><rect x="262.8" y="957.2" width="12" height="12" rx="1.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>strict/gaussian_mixture_copula: size 10 kB, holdout pass 0.818, MIA adv 0.016</title><rect x="155.7" y="790.5" width="12" height="12" rx="1.5" fill="#1baf7a" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>standard/independent: size 11 kB, holdout pass 0.636, MIA adv 0.024</title><circle cx="311.6" cy="963.2" r="6.0" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>standard/gaussian_copula: size 11 kB, holdout pass 0.727, MIA adv 0.013</title><circle cx="108.2" cy="879.8" r="6.0" fill="#eb6834" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>standard/gaussian_mixture_copula: size 12 kB, holdout pass 0.864, MIA adv 0.025</title><circle cx="333.0" cy="754.8" r="6.0" fill="#1baf7a" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/independent: size 43 kB, holdout pass 0.636, MIA adv 0.028</title><polygon points="375.8,956.2 382.8,969.2 368.8,969.2" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/gaussian_copula: size 44 kB, holdout pass 0.727, MIA adv 0.016</title><polygon points="161.7,872.8 168.7,885.8 154.7,885.8" fill="#eb6834" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/gaussian_mixture_copula: size 45 kB, holdout pass 0.818, MIA adv 0.025</title><polygon points="322.3,789.5 329.3,802.5 315.3,802.5" fill="#1baf7a" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>research/vine_copula: size 44 kB, holdout pass 0.864, MIA adv 0.014</title><polygon points="129.6,747.8 136.6,760.8 122.6,760.8" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/gaussian_copula: size 15 kB, holdout pass 0.727, MIA adv 0.015</title><polygon points="151.0,872.8 158.0,879.8 151.0,886.8 144.0,879.8" fill="#eb6834" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/vine_copula: size 15 kB, holdout pass 0.864, MIA adv 0.013</title><polygon points="118.9,747.8 125.9,754.8 118.9,761.8 111.9,754.8" fill="#eda100" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/independent: size 15 kB, holdout pass 0.636, MIA adv 0.025</title><polygon points="333.0,956.2 340.0,963.2 333.0,970.2 326.0,963.2" fill="#2a78d6" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>q200/gaussian_mixture_copula: size 16 kB, holdout pass 0.818, MIA adv 0.020</title><polygon points="247.4,789.5 254.4,796.5 247.4,803.5 240.4,796.5" fill="#1baf7a" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<g><title>strict/gaussian_copula: size 9 kB, holdout pass 0.727, MIA adv 0.014 (Pareto)</title><rect x="123.6" y="873.8" width="12" height="12" rx="1.5" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>strict/vine_copula: size 9 kB, holdout pass 0.864, MIA adv 0.015 (Pareto)</title><rect x="145.0" y="748.8" width="12" height="12" rx="1.5" fill="#eda100" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>standard/vine_copula: size 11 kB, holdout pass 0.864, MIA adv 0.011 (Pareto)</title><circle cx="86.8" cy="754.8" r="6.0" fill="#eda100" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q10/gaussian_copula: size 7 kB, holdout pass 0.727, MIA adv 0.016 (Pareto)</title><polygon points="172.4,872.8 179.4,879.8 172.4,886.8 165.4,879.8" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q10/vine_copula: size 8 kB, holdout pass 0.864, MIA adv 0.029 (Pareto)</title><polygon points="397.2,747.8 404.2,754.8 397.2,761.8 390.2,754.8" fill="#eda100" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q50/gaussian_copula: size 9 kB, holdout pass 0.727, MIA adv 0.013 (Pareto)</title><polygon points="108.2,872.8 115.2,879.8 108.2,886.8 101.2,879.8" fill="#eb6834" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q50/vine_copula: size 9 kB, holdout pass 0.864, MIA adv 0.013 (Pareto)</title><polygon points="108.2,747.8 115.2,754.8 108.2,761.8 101.2,754.8" fill="#eda100" stroke="#0b0b0b" stroke-width="2"/></g>
+<g><title>q10/independent: size 7 kB, holdout pass 0.636, MIA adv 0.019 (Pareto)</title><polygon points="215.2,956.2 222.2,963.2 215.2,970.2 208.2,963.2" fill="#2a78d6" stroke="#0b0b0b" stroke-width="2"/></g>
+<text x="16" y="1046" font-weight="600" fill="#0b0b0b">Joint model</text>
+<circle cx="104" cy="1042" r="6" fill="#2a78d6"/>
+<text x="114" y="1046" fill="#0b0b0b">independent</text>
+<circle cx="202.2" cy="1042" r="6" fill="#eb6834"/>
+<text x="212.2" y="1046" fill="#0b0b0b">gaussian_copula</text>
+<circle cx="325.2" cy="1042" r="6" fill="#1baf7a"/>
+<text x="335.2" y="1046" fill="#0b0b0b">gaussian_mixture_copula</text>
+<circle cx="497.79999999999995" cy="1042" r="6" fill="#eda100"/>
+<text x="507.79999999999995" y="1046" fill="#0b0b0b">vine_copula</text>
+<text x="16" y="1072" font-weight="600" fill="#0b0b0b">Policy</text>
+<g><title>strict</title><rect x="98.0" y="1062.0" width="12" height="12" rx="1.5" fill="#52514e" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<text x="116" y="1072" fill="#0b0b0b">strict</text>
+<g><title>standard</title><circle cx="175.2" cy="1068.0" r="6.0" fill="#52514e" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<text x="187.2" y="1072" fill="#0b0b0b">standard</text>
+<g><title>research</title><polygon points="258.8,1061.0 265.8,1074.0 251.8,1074.0" fill="#52514e" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<text x="270.79999999999995" y="1072" fill="#0b0b0b">research</text>
+<g><title>standard + quantile_resolution override</title><polygon points="342.4,1061.0 349.4,1068.0 342.4,1075.0 335.4,1068.0" fill="#52514e" stroke="#fcfcfb" stroke-width="1.5"/></g>
+<text x="354.4" y="1072" fill="#0b0b0b">standard + quantile_resolution override</text>
+<g><title>Pareto</title><circle cx="618.2" cy="1068.0" r="6.0" fill="#fcfcfb" stroke="#0b0b0b" stroke-width="2"/></g>
+<text x="630.2" y="1072" fill="#0b0b0b">Pareto-optimal</text>
+</svg>

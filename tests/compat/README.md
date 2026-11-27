@@ -1,0 +1,61 @@
+# Compatibility fingerprints
+
+This folder is the project's compatibility promise, kept as files. Every fingerprint here must
+still load, report and generate with every later engine. `test_compat_fingerprints.py` checks
+that for each file, in the ordinary test suite:
+
+- it loads with `ectype.load`, and its manifest's `fingerprint_version` is the name of its
+  folder;
+- `ectype.report(path)` renders a page with all seven sections, under 2 MB, and, for a format
+  version the engine knows, with nothing listed as not described;
+- `Generator.from_fingerprint(fp).generate(50, seed=1)` returns 50 rows with the
+  fingerprint's generated columns.
+
+## The rule
+
+- One folder per format version: `fingerprints/<FORMAT_VERSION>/`.
+- Add a folder when `FORMAT_VERSION` changes, and when a release is cut.
+- Never regenerate or edit the files of a released version. They are the evidence that a new
+  engine still reads what an old one wrote.
+- If a later engine can no longer read one of these files, that is a breaking change. It needs
+  a new major format version (see [ADR-0016](../../docs/adr/0016-profile-report.md) and the
+  "Versions" section of the [file format page](../../docs/guide/16-file-format.md)); it is not
+  a reason to write the file again.
+
+There are no files of formats older than 0.4.0. The package has not been released, and
+formats 0.1.0 to 0.3.0 were steps of its development: no engine that wrote them was ever
+published, so no genuine file of those versions exists to keep. Relabelling a 0.4.0 file as an
+older version would prove nothing, so this folder does not do it. The first folder is 0.4.0.
+
+## Adding a version at release time
+
+1. Check that `ectype._version.FORMAT_VERSION` is the version being released, and that
+   `tests/compat/fingerprints/<that version>/` does not exist yet.
+2. From the repository root, run:
+
+   ```bash
+   POLARS_MAX_THREADS=4 python tests/compat/make_fingerprints.py
+   ```
+
+   It writes the files listed below into the new folder. It refuses to overwrite a file that
+   exists (it lists them and exits with code 1). `--force` overwrites, and is only for a
+   format version that has not been released.
+3. Run `python -m pytest tests/compat -q`. Every folder, old and new, must pass.
+4. Commit the new folder with the release. From then on its files are never changed.
+
+If the feature table (`tests/report/report_table.py`) or the list of joint models changes
+later, the new files of the next version carry the change; the old folders stay as they were.
+
+## What each file contains
+
+Every value in these files is made up. They hold fingerprints only: no rows.
+
+| File | Contents |
+| --- | --- |
+| `features-gaussian_copula.dfp` | The feature table of `tests/report/report_table.py` (1,500 made-up parcel shipments, 27 columns), fitted with `joint="gaussian_copula"`. It holds every feature the profile report describes: an identifier, a constant, a pseudonymised phone number, a reference key, an ordering modeled as a gap and one enforced by redraw, two computed columns, a weekly calendar, an entity group, a sum, mixed and parametric column models, pooled rare categories, dates and timestamps, missing values and an excluded free-text column. |
+| `features-independent.dfp` | The same table fitted with `joint="independent"` (no dependence between columns). |
+| `features-chain_copula.dfp` | The same table fitted with `joint="chain_copula"`. |
+| `features-gaussian_mixture_copula.dfp` | The same table fitted with `joint="gaussian_mixture_copula"`. |
+| `features-vine_copula.dfp` | The same table fitted with `joint="vine_copula"`. |
+| `features-forest_copula.dfp` | The same table fitted with `joint="forest_copula"`. |
+| `plain.dfp` | A small plain table fitted with the defaults: 500 made-up shop orders with six columns (a date, a region with some empty cells, a count of items, an amount with some empty cells, a rating from 1 to 5 and a yes / no flag). |

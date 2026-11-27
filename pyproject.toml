@@ -1,0 +1,106 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ectype-data"
+dynamic = ["version"]
+description = "Ectype: learn a statistical fingerprint of a table, generate faithful synthetic data, and prove how faithful it is."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+authors = [{ name = "ZeroPoint Holdings LLC" }]
+keywords = ["synthetic data", "tabular", "copula", "data profiling", "drift", "fingerprint"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Information Analysis",
+  "Typing :: Typed",
+]
+dependencies = [
+  "polars>=1.0",
+  "numpy>=1.26",
+  "scipy>=1.11",
+  "pyarrow>=15",
+  "pydantic>=2.6",
+]
+
+[project.optional-dependencies]
+temporal = ["statsmodels>=0.14"]
+sql = ["duckdb>=1.0"]
+neural = ["torch>=2.2"]
+pandas = ["pandas>=2.1"]
+llm = ["anthropic>=0.40"]
+all = ["ectype-data[temporal,sql,pandas,llm]"]
+
+[project.scripts]
+ectype = "ectype.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/EctypeHQ/ectype"
+Documentation = "https://github.com/EctypeHQ/ectype/tree/main/docs/guide"
+Issues = "https://github.com/EctypeHQ/ectype/issues"
+
+[dependency-groups]
+dev = [
+  "pytest>=8",
+  "hypothesis>=6.100",
+  "ruff>=0.5",
+  "mypy>=1.10",
+  "pandas>=2.1",
+  "statsmodels>=0.14",
+  "duckdb>=1.0",
+  "fastapi>=0.110",
+  "httpx>=0.27",
+  "uvicorn>=0.29",
+  "python-multipart>=0.0.9",
+  "build>=1.2",
+  "twine>=5",
+  "anthropic>=0.40",
+]
+
+[tool.hatch.version]
+path = "src/ectype/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ectype"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "docs", "README.md", "LICENSE", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+markers = [
+  "slow: long-running statistical or benchmark tests",
+]
+filterwarnings = ["error::DeprecationWarning:ectype.*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S102", "S301", "S307", "S506"]
+ignore = ["E501", "B905"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "B"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = false
+files = ["src/ectype"]
+
+[[tool.mypy.overrides]]
+module = ["ectype.fingerprint.*"]
+disallow_untyped_defs = true

@@ -1,0 +1,212 @@
+# Concepts
+
+This page explains the ideas the rest of the guide relies on: what a fingerprint contains, why
+some of its measurements are sealed, what a disclosure policy does, when output is reproducible
+and how values are represented internally.
+
+## The workflow
+
+```mermaid
+flowchart LR
+    S[(Source table)] -->|Profiler.fit| F
+    subgraph F [Fingerprint .dfp]
+        M[Model: marginals, encodings, joint model, constraints]
+        TC[Calibration targets]
+        TS[Sealed targets, hash-committed]
+    end
+    M -->|Generator| Y[(Synthetic rows)]
+    Y --> V[validate]
+    TC --> V
+    TS --> V
+    H[(Real holdout rows)] -.->|optional| V
+    V --> R[Report: calibration, sealed and holdout kept separate]
+    TC -->|calibrate| M
+    TC --> CMP[compare]
+    TS --> CMP
+    F2[(Another fingerprint)] --> CMP
+    CMP --> D[Drift report]
+```
+
+The source table is needed only to fit. Everything after that works from the `.dfp` file: you
+can generate, validate and compare on a machine that never saw the data. Note which arrows
+reach the sealed targets: validation and comparison read them, calibration never does.
+
+## Targets versus model
+
+A fingerprint holds two separate layers.
+
+| Layer | What it is | Used by |
+| --- | --- | --- |
+| **Targets** | Measurements of the source: moments, quantiles, category frequencies, missing rates, pairwise associations (Pearson, Spearman, Kendall, mutual information, correlation ratio), tail behaviour. Each target records its metric, its value and a tolerance. | `validate`, `compare` |
+| **Model** | The generative representation: one marginal model per column, the encoding into a latent space, a joint model (a copula), missingness, identifiers, derived columns and constraints. | `Generator`, `calibrate`, scenarios |
+
+Keeping them apart has practical consequences:
+
+- **Drift comparison needs targets only.** `compare` never builds or runs a model.
+- **The model can change without invalidating the targets.** Calibration replaces model
+  parameters, and the measurements it is judged against stay the same.
+- **Every fidelity claim is auditable.** The targets a model was tuned on are listed in the file.
+
+```python
+import numpy as np
+import polars as pl
+import ectype
+
+rng = np.random.default_rng(1)
+n = 800
+x = rng.normal(50, 10, n)
+df = pl.DataFrame({
+    "x": x,
+    "y": np.round(0.8 * x + rng.normal(0, 6, n), 1),
+    "group": rng.choice(["a", "b", "c"], n, p=[0.5, 0.3, 0.2]),
+})
+fp = ectype.fit(df, name="concepts")
+
+t = fp.manifest.targets
+print("calibration:", t.n_calibration, " sealed:", t.n_sealed)
+print("sealed families:", t.sealed_families)
+print("model:", {c: m.kind for c, m in fp.manifest.model.marginals.items()},
+      fp.manifest.model.joint.kind)
+```
+
+```text
+calibration: 13  sealed: 9
+sealed families: ['bivariate.correlation_ratio', 'bivariate.kendall', 'bivariate.mutual_info', 'univariate.granularity', 'univariate.tail']
+model: {'x': 'normal', 'y': 'normal', 'group': 'categorical'} chain_copula
+```
+
+## Sealed and calibration targets
+
+At fit time the profiler measures a broad set of targets and splits them in two.
+
+- **Calibration targets** are visible to the calibrator, which may tune the model to meet them.
+  Passing them shows that the optimizer did its job. It is not evidence of fidelity.
+- **Sealed targets** are written as committed bytes. Their SHA-256 (`seal_hash`) is recorded in
+  the manifest, and only `Fingerprint.open_seal()` decodes them. The calibrator never receives
+  them. Passing them is the primary evidence that the generator reconstructs the population.
+
+The split is by property, not only by row. Whole metric families are always sealed (Kendall's
+tau, mutual information, contingency and co-missingness tables, tail behaviour, and value
+granularity: how finely a column's values are spaced). Of the remaining
+pairwise targets, a fraction of column pairs (`sealed_fraction`, 0.3 by default) is sealed as a
+group. The basic univariate families (mean and spread, Wasserstein, KS, frequencies, missing
+rate) always stay in calibration.
+
+Why bother: tuning a generator against measurements and then reporting fidelity against the same
+measurements is circular. A large gap between the calibration pass rate and the sealed pass rate
+means the generator is fitting the profile, not the population. Every validation report prints
+that gap.
+
+Opening the seal checks the committed hash, so a tampered seal is detected:
+
+```python
+sealed = fp.open_seal()
+print(len(sealed.targets), "sealed targets, hash", fp.manifest.targets.seal_hash[:12])
+```
+
+```text
+9 sealed targets, hash 21a09953f83b
+```
+
+`inspect` never prints sealed target values; they show counts and families only.
+
+## Disclosure policies
+
+Every fingerprint is fitted under a named disclosure policy. The policy is recorded in the
+manifest and is part of the fingerprint's identity: the same data under two policies gives two
+different fingerprints.
+
+| Control | `strict` | `standard` (default) | `research` |
+| --- | --- | --- | --- |
+| Minimum category support: rarer categories are pooled into `__other__` | 20 | 10 | 1 |
+| Maximum stored quantiles per marginal | 50 | 100 | 1000 |
+| Tail clip: extremes beyond these quantiles are modeled, not stored | 1% / 99% | 0.5% / 99.5% | none |
+| Rare-cell minimum for stored joint cells | 20 | 10 | 1 |
+| Significant digits of stored statistics | 4 | 6 | 10 |
+| Identifiers | regenerated | regenerated | regenerated |
+| Flagged sensitive | no | no | **yes** |
+
+```python
+for name in ("strict", "standard", "research"):
+    p = ectype.fit(df, policy=name).manifest.disclosure_policy
+    print(name, p.min_category_support, p.quantile_resolution, p.tail_clip, p.sensitive)
+```
+
+```text
+strict 20 50 (0.01, 0.99) False
+standard 10 100 (0.005, 0.995) False
+research 1 1000 (0.0, 1.0) True
+```
+
+**What a policy does.** It limits what the artifact stores: fewer, coarser quantiles; no exact
+extremes; no rare categories or rare combinations; no source identifiers; rounded statistics.
+That reduces what someone holding the `.dfp` can learn about individual rows.
+
+**What a policy does not do.** It is **not differential privacy** and gives no formal guarantee.
+A fingerprint fitted on a small table still describes that small table closely, and `research`
+can store values seen only once. The artifact never claims otherwise. To measure risk on
+generated output, use the attack suite in [Privacy](12-privacy.md); treat its results as
+empirical evidence, not proof.
+
+## The reproducibility contract
+
+Output is byte-identical when all of these are the same:
+
+- the fingerprint, by content hash (`fp.content_hash()`, which ignores the creation timestamp),
+- the seed,
+- the chunk size,
+- the engine version,
+- the dependency versions (NumPy, SciPy, Polars, PyArrow, Pydantic).
+
+The number of worker processes does not matter: parallel generation writes the same file as
+sequential generation (see [Generating](05-generating.md#parallel-generation)). The chunk size
+does matter, because random streams are keyed per chunk.
+
+Outside that boundary, for example after a NumPy upgrade, only statistical equivalence is
+promised, and the validator is how you check it. Every generation run records a manifest with
+the fingerprint hash, seed, chunk size, versions and enforcement counts, so a run can be
+reproduced or audited later.
+
+```python
+gen = ectype.Generator(fp)
+a = gen.generate(2000, seed=7)
+b = gen.generate(2000, seed=7)
+print(a.equals(b), gen.last_manifest.fingerprint_hash == fp.content_hash())
+```
+
+```text
+True True
+```
+
+## Value conventions
+
+Internally the engine models every column as numbers. You rarely see this, but it explains some
+behaviour.
+
+| Logical type | Internal value | Output |
+| --- | --- | --- |
+| `continuous`, `discrete` | float64 | the source dtype (for example `Int64` stays `Int64`) |
+| `boolean` | integer code 0/1 | the source dtype; string-coded booleans (`"yes"`/`"no"`, `"Y"`/`"N"`) keep their original spellings |
+| `categorical` | integer code, with the pooled `__other__` bucket last | the source labels, plus `__other__` when rare labels were pooled |
+| `datetime` | epoch value: days for dates, microseconds otherwise | `Date` or `Datetime`, at the source resolution |
+| `categorical` with the role `pseudonym` | integer code, like any categorical | stand-in tokens in place of the source labels (see [Personal-looking columns](04-profiling.md#personal-looking-columns)), plus `__other__` |
+| `identifier` | not modeled | regenerated (`int_sequence`, `uuid4` or `string_token`), never copied |
+| `discrete` with the role `reference` | the number of rows that share the key (see [Reference keys](04-profiling.md#reference-keys)) | fresh keys in the source dtype, grouped as the source's are; never a source key |
+| `string`, `text` | not modeled | excluded from output, with a reason in the diagnostics |
+
+Two consequences:
+
+- **Pooled categories appear in output.** Labels rarer than the policy's minimum support are
+  stored only as `__other__`, so generated data contains the literal label `__other__`. For a
+  categorical column whose dtype cannot hold that string (for example integer codes), pooled
+  values come out as null, and the generation manifest counts them in `pooled_to_null`.
+- **Missing values are modeled jointly.** A column with nulls gets a missingness indicator in the
+  joint model, so missingness can depend on other columns.
+
+The [format specification](../format/README.md#value-conventions) has the exact rules.
+
+## Where to go next
+
+- [Profiling](04-profiling.md) shows how to control what the profiler infers.
+- [Validating](06-validating.md) shows how to read each report section.
+- [Privacy](12-privacy.md) covers the policies and the attack suite in depth.

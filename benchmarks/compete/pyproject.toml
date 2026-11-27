@@ -1,0 +1,68 @@
+# Head-to-head benchmark harness: Ectype vs established tabular synthesizers.
+#
+# This is a separate uv project with its own .venv. It is NOT part of the ectype package:
+# none of the competitor libraries below may ever become a dependency of ectype itself.
+#
+#   cd benchmarks/compete
+#   uv sync                        # Windows: CPU-only torch; Linux: CUDA 12.6 torch
+#   uv run python run.py --help
+#
+# Synthcity pins torch<2.3 and numpy<2, which cannot coexist with mostlyai, so it lives in its
+# own project under envs/synthcity/ (the harness runs those methods with that venv's python).
+#
+# Licences (local benchmarking only, nothing is vendored or redistributed):
+#   SDV, ctgan, rdt, copulas, sdmetrics: Business Source License 1.1 (DataCebo)
+#   mostlyai, mostlyai-engine: Apache-2.0
+#   arfpy: MIT;  lightgbm: MIT;  scikit-learn: BSD-3-Clause;  torch: BSD-3-Clause
+
+[project]
+name = "ectype-compete"
+version = "0.1.0"
+description = "Benchmark harness comparing Ectype with other synthetic-data engines (not part of ectype)."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "ectype-data",
+  "polars>=1.0",
+  "numpy>=1.26",
+  "pandas>=2.1",
+  "pyarrow>=15",
+  "psutil>=5.9",
+  "scikit-learn>=1.4",
+  "lightgbm>=4.0",
+  "sdmetrics>=0.15",
+  "sdv>=1.10",
+  "mostlyai[local]>=4.0",
+  "arfpy>=0.1.1",
+  # listed directly only so their wheel index can be pinned per platform below
+  "torch>=2.6",
+  "torchvision",
+  "torchaudio",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+ectype-data = { path = "../..", editable = true }
+torch = [
+  { index = "pytorch-cpu", marker = "sys_platform == 'win32'" },
+  { index = "pytorch-cu126", marker = "sys_platform == 'linux'" },
+]
+torchvision = [
+  { index = "pytorch-cpu", marker = "sys_platform == 'win32'" },
+  { index = "pytorch-cu126", marker = "sys_platform == 'linux'" },
+]
+torchaudio = [
+  { index = "pytorch-cpu", marker = "sys_platform == 'win32'" },
+  { index = "pytorch-cu126", marker = "sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true

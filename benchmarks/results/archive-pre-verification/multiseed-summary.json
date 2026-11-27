@@ -1,0 +1,1630 @@
+{
+  "versions": {
+    "ectype": "0.1.0",
+    "FORMAT_VERSION": "0.2.0",
+    "numpy": "2.5.5",
+    "polars": "2.2.0",
+    "scipy": "1.18.1",
+    "python": "3.12.2",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 165 Stepping 5, GenuineIntel",
+    "cpu_count": "20"
+  },
+  "protocol": {
+    "seeds": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "train_fraction": 0.8,
+    "synthetic_rows": 20000,
+    "synthetic_data_seed": 0,
+    "privacy_rows": 5000,
+    "privacy_bootstrap": 200,
+    "ci": "95% t-interval over seeds"
+  },
+  "datasets": {
+    "adult": {
+      "n_train": 26049,
+      "n_holdout": 6512,
+      "source": "real",
+      "configs": {
+        "independent": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.7336854081599696,
+            "ci95": 0.050335953466959835,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.7519569212505849,
+            "ci95": 0.009284103686231594,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.652458845630131,
+            "ci95": 0.05148418756998269,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.7228780459480906,
+            "ci95": 0.05508879621017859,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": 0.6666666666666666,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 0.9875,
+            "ci95": 0.02313704254331493,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 0.6972549742078114,
+            "ci95": 0.014482999125895839,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": 0.6666666666666666,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_multivariate": {
+            "mean": 0.5,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 9.63065198000113,
+            "ci95": 3.099886374531506,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.1998159599985229,
+            "ci95": 0.04483953684714949,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 57606.0,
+            "ci95": 4032.2622061865504,
+            "n": 5
+          },
+          "joint_kind": {
+            "independent": 5
+          }
+        },
+        "default": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.9446851953042736,
+            "ci95": 0.011960560509483907,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.9450058785256885,
+            "ci95": 0.010914982773403737,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.9056338785662806,
+            "ci95": 0.02216457759888999,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.9408639299101296,
+            "ci95": 0.01323082241400967,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 0.9875,
+            "ci95": 0.02313704254331493,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 0.9349930402030623,
+            "ci95": 0.014260479555626081,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_multivariate": {
+            "mean": 0.8,
+            "ci95": 0.3400436903291278,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 8.4825101800001,
+            "ci95": 1.7177761434732461,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.21225979999871925,
+            "ci95": 0.03468556576390076,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 59393.6,
+            "ci95": 4030.180985793402,
+            "n": 5
+          },
+          "joint_kind": {
+            "gaussian_copula": 5
+          },
+          "mia_auc": {
+            "mean": 0.498016768,
+            "ci95": 0.008876940103638443,
+            "n": 5
+          },
+          "mia_auc_lo": {
+            "mean": 0.4870144848,
+            "ci95": 0.008576733363946439,
+            "n": 5
+          },
+          "mia_auc_hi": {
+            "mean": 0.5092868481,
+            "ci95": 0.008629259662474884,
+            "n": 5
+          },
+          "mia_advantage": {
+            "mean": 0.011800000000000007,
+            "ci95": 0.005513882972376653,
+            "n": 5
+          },
+          "dcr_median_ratio": {
+            "mean": 1.0007286026052362,
+            "ci95": 0.002212449196519524,
+            "n": 5
+          },
+          "exact_match_rate": {
+            "mean": 0.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "exact_match_excess": {
+            "mean": 0.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "risk_level": {
+            "low": 5
+          }
+        },
+        "auto": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.9446851953042736,
+            "ci95": 0.011960560509483907,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.9450058785256885,
+            "ci95": 0.010914982773403737,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.9056338785662806,
+            "ci95": 0.02216457759888999,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.9408639299101296,
+            "ci95": 0.01323082241400967,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 0.9875,
+            "ci95": 0.02313704254331493,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 0.9349930402030623,
+            "ci95": 0.014260479555626081,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_multivariate": {
+            "mean": 0.8,
+            "ci95": 0.3400436903291278,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 46.73072193999833,
+            "ci95": 9.397908381649696,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.19125460000068414,
+            "ci95": 0.032658229236418694,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 59600.2,
+            "ci95": 4029.2956580553578,
+            "n": 5
+          },
+          "joint_kind": {
+            "gaussian_copula": 5
+          }
+        }
+      },
+      "vs_independent": {
+        "default": {
+          "sealed_pass_rate": {
+            "mean": 0.21099978714430412,
+            "ci95": 0.04203209985546713,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.19304895727510363,
+            "ci95": 0.012218584145411798,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.2531750329361495,
+            "ci95": 0.0517362418739926,
+            "n": 5
+          }
+        },
+        "auto": {
+          "sealed_pass_rate": {
+            "mean": 0.21099978714430412,
+            "ci95": 0.04203209985546713,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.19304895727510363,
+            "ci95": 0.012218584145411798,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.2531750329361495,
+            "ci95": 0.0517362418739926,
+            "n": 5
+          }
+        }
+      },
+      "auto_vs_default_sealed": {
+        "mean": 0.0,
+        "ci95": 0.0,
+        "n": 5
+      },
+      "auto_vs_default_holdout": {
+        "mean": 0.0,
+        "ci95": 0.0,
+        "n": 5
+      },
+      "n_columns": 15
+    },
+    "credit_default": {
+      "n_train": 24000,
+      "n_holdout": 6000,
+      "source": "real",
+      "configs": {
+        "independent": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.28066298342541435,
+            "ci95": 0.008797010637568964,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.38150163220892275,
+            "ci95": 0.005454844563687375,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.40160427807486626,
+            "ci95": 0.01747319691956238,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 0.7391304347826086,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.2603846153846153,
+            "ci95": 0.00918610918499992,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 0.8717948717948719,
+            "ci95": 0.007504179769957946,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 0.3095,
+            "ci95": 0.006070994192657636,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_multivariate": {
+            "mean": 0.5,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 36.96703332000179,
+            "ci95": 1.3510123507904201,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.12469676000182517,
+            "ci95": 0.033464499284623236,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 75522.2,
+            "ci95": 96.77175845440262,
+            "n": 5
+          },
+          "joint_kind": {
+            "independent": 5
+          }
+        },
+        "default": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.6983425414364641,
+            "ci95": 0.02054191968106038,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.7825897714907508,
+            "ci95": 0.01127989265442732,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.760427807486631,
+            "ci95": 0.026414010237659533,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 0.7391304347826086,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.6965384615384614,
+            "ci95": 0.02145050459003034,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 0.8717948717948719,
+            "ci95": 1.5412366411992026e-16,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 0.77025,
+            "ci95": 0.012957776686773396,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_multivariate": {
+            "mean": 0.5,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 35.98664060000446,
+            "ci95": 1.2964946049536135,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.12563377999758812,
+            "ci95": 0.018556210950533846,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 78633.2,
+            "ci95": 102.46700022398268,
+            "n": 5
+          },
+          "joint_kind": {
+            "gaussian_copula": 5
+          },
+          "mia_auc": {
+            "mean": 0.502966508,
+            "ci95": 0.009755262725360122,
+            "n": 5
+          },
+          "mia_auc_lo": {
+            "mean": 0.4922341918,
+            "ci95": 0.008977054974548116,
+            "n": 5
+          },
+          "mia_auc_hi": {
+            "mean": 0.5133160824,
+            "ci95": 0.0087343431996147,
+            "n": 5
+          },
+          "mia_advantage": {
+            "mean": 0.015400000000000016,
+            "ci95": 0.006115746666794001,
+            "n": 5
+          },
+          "dcr_median_ratio": {
+            "mean": 0.9994090185105595,
+            "ci95": 0.001759321714561345,
+            "n": 5
+          },
+          "exact_match_rate": {
+            "mean": 0.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "exact_match_excess": {
+            "mean": 0.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "risk_level": {
+            "low": 5
+          }
+        },
+        "auto": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.6983425414364641,
+            "ci95": 0.02054191968106038,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.7825897714907508,
+            "ci95": 0.01127989265442732,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.760427807486631,
+            "ci95": 0.026414010237659533,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 0.7391304347826086,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.6965384615384614,
+            "ci95": 0.02145050459003034,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 0.8717948717948719,
+            "ci95": 1.5412366411992026e-16,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 0.77025,
+            "ci95": 0.012957776686773396,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_multivariate": {
+            "mean": 0.5,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 81.53777625999938,
+            "ci95": 6.094830135422451,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.1036376800009748,
+            "ci95": 0.021575091356657156,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 78865.2,
+            "ci95": 101.18761708841694,
+            "n": 5
+          },
+          "joint_kind": {
+            "gaussian_copula": 5
+          }
+        }
+      },
+      "vs_independent": {
+        "default": {
+          "sealed_pass_rate": {
+            "mean": 0.41767955801104967,
+            "ci95": 0.026539214053841947,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.40108813928182807,
+            "ci95": 0.0080274189682392,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.3588235294117647,
+            "ci95": 0.01747319691956233,
+            "n": 5
+          }
+        },
+        "auto": {
+          "sealed_pass_rate": {
+            "mean": 0.41767955801104967,
+            "ci95": 0.026539214053841947,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.40108813928182807,
+            "ci95": 0.0080274189682392,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.3588235294117647,
+            "ci95": 0.01747319691956233,
+            "n": 5
+          }
+        }
+      },
+      "auto_vs_default_sealed": {
+        "mean": 0.0,
+        "ci95": 0.0,
+        "n": 5
+      },
+      "auto_vs_default_holdout": {
+        "mean": 0.0,
+        "ci95": 0.0,
+        "n": 5
+      },
+      "n_columns": 25
+    },
+    "mixed_types": {
+      "n_train": 16000,
+      "n_holdout": 4000,
+      "source": "synthetic",
+      "configs": {
+        "independent": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.47261538461538455,
+            "ci95": 0.04714880389449665,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.5925925925925926,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.6360805860805862,
+            "ci95": 0.05047166470921804,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.3994353472614342,
+            "ci95": 0.05002155831060301,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 0.36363636363636365,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_multivariate": {
+            "mean": 0.5,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 1.5503620600007708,
+            "ci95": 0.19805824772524008,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.049560540000675245,
+            "ci95": 0.011598956927222136,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 13142.8,
+            "ci95": 28.978958748925724,
+            "n": 5
+          },
+          "joint_kind": {
+            "independent": 5
+          }
+        },
+        "default": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.992,
+            "ci95": 0.022211560841582368,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.990909090909091,
+            "ci95": 0.025240410047252644,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_multivariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 1.543058099996415,
+            "ci95": 0.19401331666862107,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.04168593999929726,
+            "ci95": 0.002777479976463342,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 13584.4,
+            "ci95": 29.560992401777728,
+            "n": 5
+          },
+          "joint_kind": {
+            "gaussian_copula": 5
+          },
+          "mia_auc": {
+            "mean": 0.49778469999999997,
+            "ci95": 0.008274443756548363,
+            "n": 5
+          },
+          "mia_auc_lo": {
+            "mean": 0.48492539937499995,
+            "ci95": 0.007946774190783656,
+            "n": 5
+          },
+          "mia_auc_hi": {
+            "mean": 0.5094597768749999,
+            "ci95": 0.008056794953892723,
+            "n": 5
+          },
+          "mia_advantage": {
+            "mean": 0.011,
+            "ci95": 0.008711027382694473,
+            "n": 5
+          },
+          "dcr_median_ratio": {
+            "mean": 1.0022041206665044,
+            "ci95": 0.00817334163530439,
+            "n": 5
+          },
+          "exact_match_rate": {
+            "mean": 0.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "exact_match_excess": {
+            "mean": 0.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "risk_level": {
+            "low": 5
+          }
+        },
+        "auto": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.992,
+            "ci95": 0.022211560841582368,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.990909090909091,
+            "ci95": 0.025240410047252644,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_multivariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 9.772486419996131,
+            "ci95": 2.091113483829908,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.05589504000090528,
+            "ci95": 0.01103377046714337,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 13776.8,
+            "ci95": 33.34509415453463,
+            "n": 5
+          },
+          "joint_kind": {
+            "gaussian_copula": 5
+          }
+        }
+      },
+      "vs_independent": {
+        "default": {
+          "sealed_pass_rate": {
+            "mean": 0.5193846153846154,
+            "ci95": 0.041360381303201965,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.40740740740740744,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.3639194139194139,
+            "ci95": 0.05047166470921804,
+            "n": 5
+          }
+        },
+        "auto": {
+          "sealed_pass_rate": {
+            "mean": 0.5193846153846154,
+            "ci95": 0.041360381303201965,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.40740740740740744,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.3639194139194139,
+            "ci95": 0.05047166470921804,
+            "n": 5
+          }
+        }
+      },
+      "auto_vs_default_sealed": {
+        "mean": 0.0,
+        "ci95": 0.0,
+        "n": 5
+      },
+      "auto_vs_default_holdout": {
+        "mean": 0.0,
+        "ci95": 0.0,
+        "n": 5
+      },
+      "n_columns": 5
+    },
+    "mixture": {
+      "n_train": 16000,
+      "n_holdout": 4000,
+      "source": "synthetic",
+      "configs": {
+        "independent": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.27142857142857146,
+            "ci95": 0.024288835023509123,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.6090909090909091,
+            "ci95": 0.08559439492492903,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.7948717948717949,
+            "ci95": 0.043595344913990745,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 0.075,
+            "ci95": 0.2082333828898345,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_multivariate": {
+            "mean": 0.4,
+            "ci95": 0.2776445105197793,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 0.5535270199965453,
+            "ci95": 0.1420990975683291,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.029913020000094548,
+            "ci95": 0.010343833296462658,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 11322.2,
+            "ci95": 31.453581833587226,
+            "n": 5
+          },
+          "joint_kind": {
+            "independent": 5
+          }
+        },
+        "default": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.5892857142857142,
+            "ci95": 0.14369468583762426,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.8272727272727272,
+            "ci95": 0.04722048334925308,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.9666666666666666,
+            "ci95": 0.056673948388188,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.4333333333333333,
+            "ci95": 0.21104229853888762,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 0.575,
+            "ci95": 0.08501092258228196,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_multivariate": {
+            "mean": 0.8,
+            "ci95": 0.3400436903291278,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 0.6606474199972581,
+            "ci95": 0.14157052687456648,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.03804222000180744,
+            "ci95": 0.016770349661609396,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 11684.6,
+            "ci95": 30.64923775343301,
+            "n": 5
+          },
+          "joint_kind": {
+            "gaussian_copula": 5
+          },
+          "mia_auc": {
+            "mean": 0.5046089,
+            "ci95": 0.014524536696691261,
+            "n": 5
+          },
+          "mia_auc_lo": {
+            "mean": 0.49190431375,
+            "ci95": 0.013485625396142132,
+            "n": 5
+          },
+          "mia_auc_hi": {
+            "mean": 0.5175111778124999,
+            "ci95": 0.014924753915634574,
+            "n": 5
+          },
+          "mia_advantage": {
+            "mean": 0.019900000000000008,
+            "ci95": 0.01569459118825279,
+            "n": 5
+          },
+          "dcr_median_ratio": {
+            "mean": 1.0104786341838348,
+            "ci95": 0.051143131577151266,
+            "n": 5
+          },
+          "exact_match_rate": {
+            "mean": 0.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "exact_match_excess": {
+            "mean": 0.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "risk_level": {
+            "low": 5
+          }
+        },
+        "auto": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.5607142857142857,
+            "ci95": 0.17002184516456392,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.8181818181818181,
+            "ci95": 1.5412366411992026e-16,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.8871794871794872,
+            "ci95": 0.061033482879587056,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.39333333333333337,
+            "ci95": 0.2490216575511275,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 0.5,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_multivariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 7.537487140003941,
+            "ci95": 1.1785475646982995,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.10120715999801178,
+            "ci95": 0.02851701750974687,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 12948.2,
+            "ci95": 73.78451839944564,
+            "n": 5
+          },
+          "joint_kind": {
+            "gaussian_mixture_copula": 5
+          }
+        }
+      },
+      "vs_independent": {
+        "default": {
+          "sealed_pass_rate": {
+            "mean": 0.31785714285714284,
+            "ci95": 0.1632359102355622,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.21818181818181817,
+            "ci95": 0.10856310854999911,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.17179487179487174,
+            "ci95": 0.10026929330217875,
+            "n": 5
+          }
+        },
+        "auto": {
+          "sealed_pass_rate": {
+            "mean": 0.28928571428571426,
+            "ci95": 0.19099324814528543,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.20909090909090913,
+            "ci95": 0.08559439492492903,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.09230769230769231,
+            "ci95": 0.1046288277935778,
+            "n": 5
+          }
+        }
+      },
+      "auto_vs_default_sealed": {
+        "mean": -0.02857142857142857,
+        "ci95": 0.1484072333833668,
+        "n": 5
+      },
+      "auto_vs_default_holdout": {
+        "mean": -0.009090909090909061,
+        "ci95": 0.04722048334925308,
+        "n": 5
+      },
+      "n_columns": 3
+    },
+    "missing_mar": {
+      "n_train": 16000,
+      "n_holdout": 4000,
+      "source": "synthetic",
+      "configs": {
+        "independent": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.5867647058823529,
+            "ci95": 0.06500835256292148,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.7315789473684211,
+            "ci95": 0.02733817457062022,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.8378947368421052,
+            "ci95": 0.06442933079920314,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.45384615384615384,
+            "ci95": 0.07847162084518332,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 0.9882352941176471,
+            "ci95": 0.032664060061150524,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 0.5,
+            "ci95": 0.04877716850472684,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_multivariate": {
+            "mean": 0.5,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 0.9723015600029612,
+            "ci95": 0.18933629933796192,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.02995384000532795,
+            "ci95": 0.007526368109985857,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 9452.6,
+            "ci95": 35.78922820722591,
+            "n": 5
+          },
+          "joint_kind": {
+            "independent": 5
+          }
+        },
+        "default": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.9882352941176471,
+            "ci95": 0.032664060061150524,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.9846153846153847,
+            "ci95": 0.04271454007996603,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_multivariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 1.0826826800010168,
+            "ci95": 0.26470384232353894,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.034407680001459086,
+            "ci95": 0.009198587889666439,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 9951.6,
+            "ci95": 34.728878122878946,
+            "n": 5
+          },
+          "joint_kind": {
+            "gaussian_copula": 5
+          },
+          "mia_auc": {
+            "mean": 0.493187,
+            "ci95": 0.007484524173742825,
+            "n": 5
+          },
+          "mia_auc_lo": {
+            "mean": 0.4806495078125,
+            "ci95": 0.006437592489698079,
+            "n": 5
+          },
+          "mia_auc_hi": {
+            "mean": 0.505764160625,
+            "ci95": 0.00936211466850415,
+            "n": 5
+          },
+          "mia_advantage": {
+            "mean": 0.009049999999999997,
+            "ci95": 0.008756262583021628,
+            "n": 5
+          },
+          "dcr_median_ratio": {
+            "mean": 1.0022559506997328,
+            "ci95": 0.011921526106064414,
+            "n": 5
+          },
+          "exact_match_rate": {
+            "mean": 0.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "exact_match_excess": {
+            "mean": 0.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "risk_level": {
+            "low": 5
+          }
+        },
+        "auto": {
+          "n_seeds": 5,
+          "sealed_pass_rate": {
+            "mean": 0.9882352941176471,
+            "ci95": 0.032664060061150524,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_bivariate": {
+            "mean": 0.9846153846153847,
+            "ci95": 0.04271454007996603,
+            "n": 5
+          },
+          "sealed_pass_missingness": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "sealed_pass_multivariate": {
+            "mean": null,
+            "ci95": null,
+            "n": 0
+          },
+          "holdout_pass_univariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_bivariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_missingness": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "holdout_pass_multivariate": {
+            "mean": 1.0,
+            "ci95": 0.0,
+            "n": 5
+          },
+          "fit_s": {
+            "mean": 10.413647779994061,
+            "ci95": 2.8906796370654355,
+            "n": 5
+          },
+          "generate_s": {
+            "mean": 0.029322899994440377,
+            "ci95": 0.005230993962929087,
+            "n": 5
+          },
+          "size_bytes": {
+            "mean": 10143.2,
+            "ci95": 29.11165913502897,
+            "n": 5
+          },
+          "joint_kind": {
+            "gaussian_copula": 5
+          }
+        }
+      },
+      "vs_independent": {
+        "default": {
+          "sealed_pass_rate": {
+            "mean": 0.40147058823529413,
+            "ci95": 0.051887941514935164,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.26842105263157895,
+            "ci95": 0.02733817457062022,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.1621052631578947,
+            "ci95": 0.06442933079920314,
+            "n": 5
+          }
+        },
+        "auto": {
+          "sealed_pass_rate": {
+            "mean": 0.40147058823529413,
+            "ci95": 0.051887941514935164,
+            "n": 5
+          },
+          "holdout_pass_rate": {
+            "mean": 0.26842105263157895,
+            "ci95": 0.02733817457062022,
+            "n": 5
+          },
+          "calibration_pass_rate": {
+            "mean": 0.1621052631578947,
+            "ci95": 0.06442933079920314,
+            "n": 5
+          }
+        }
+      },
+      "auto_vs_default_sealed": {
+        "mean": 0.0,
+        "ci95": 0.0,
+        "n": 5
+      },
+      "auto_vs_default_holdout": {
+        "mean": 0.0,
+        "ci95": 0.0,
+        "n": 5
+      },
+      "n_columns": 4
+    }
+  }
+}

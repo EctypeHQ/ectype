@@ -1,0 +1,1390 @@
+{
+  "$defs": {
+    "CalendarSpec": {
+      "additionalProperties": false,
+      "description": "The weekly pattern of a date column, restored on generated rows (format 0.4, ADR-0012).\n\n``column`` is a generated date, timestamp or whole-number column whose values are days\n(``unit``: ``\"d\"`` for dates, ``\"us\"`` for timestamps, read as whole UTC days, ``\"num\"``\nfor day numbers). The *slot* of a value is its day number modulo ``period`` (7; day 0 is\n1970-01-01, a Thursday). Right after decoding, transforms and orderings, a row is moved\nby whole days to a slot drawn from row ``slot`` of ``kernel``, a ``period`` x ``period``\ntable of probabilities (``method``; see ``profiling.calendar.snap``). ``profile`` is the\nshare of rows per slot the kernel aims at. ``anchors`` are the columns the value is tied\nto: a row that equals an anchor before the move equals it afterwards, and a row that is\nbefore (after) an anchor stays before (after) it. ``base`` is the anchor the value was\ncomputed from (the base of its ``difference`` transform): the value first takes that\ncolumn's move along, so their gap is kept. A spec without a kernel only follows its\nanchors. Specs run in the listed order, an anchor before the columns tied to it. A reader\nthat does not know ``method`` or ``period`` rejects the fingerprint at compile time.",
+      "properties": {
+        "column": {
+          "title": "Column",
+          "type": "string"
+        },
+        "period": {
+          "default": 7,
+          "title": "Period",
+          "type": "integer"
+        },
+        "unit": {
+          "default": "d",
+          "title": "Unit",
+          "type": "string"
+        },
+        "method": {
+          "default": "transport",
+          "title": "Method",
+          "type": "string"
+        },
+        "profile": {
+          "items": {
+            "type": "number"
+          },
+          "title": "Profile",
+          "type": "array"
+        },
+        "kernel": {
+          "items": {
+            "items": {
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "title": "Kernel",
+          "type": "array"
+        },
+        "anchors": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Anchors",
+          "type": "array"
+        },
+        "base": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base"
+        }
+      },
+      "required": [
+        "column"
+      ],
+      "title": "CalendarSpec",
+      "type": "object"
+    },
+    "ColumnSchema": {
+      "additionalProperties": false,
+      "description": "Inferred (or user-overridden) structural facts about one source column.",
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "logical_type": {
+          "$ref": "#/$defs/LogicalType"
+        },
+        "role": {
+          "$ref": "#/$defs/Role",
+          "default": "feature"
+        },
+        "physical_dtype": {
+          "title": "Physical Dtype",
+          "type": "string"
+        },
+        "nullable": {
+          "default": false,
+          "title": "Nullable",
+          "type": "boolean"
+        },
+        "null_fraction": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Null Fraction",
+          "type": "number"
+        },
+        "n_unique": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "N Unique"
+        },
+        "decimals": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Decimals"
+        },
+        "min_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Value"
+        },
+        "max_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Value"
+        },
+        "integer_valued": {
+          "default": false,
+          "title": "Integer Valued",
+          "type": "boolean"
+        },
+        "datetime_unit": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Datetime Unit"
+        },
+        "timezone": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Timezone"
+        },
+        "is_date": {
+          "default": false,
+          "title": "Is Date",
+          "type": "boolean"
+        },
+        "pattern": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pattern"
+        },
+        "bool_labels": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bool Labels"
+        },
+        "confidence": {
+          "default": 1.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Confidence",
+          "type": "number"
+        },
+        "overridden": {
+          "default": false,
+          "title": "Overridden",
+          "type": "boolean"
+        },
+        "notes": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Notes",
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "logical_type",
+        "physical_dtype"
+      ],
+      "title": "ColumnSchema",
+      "type": "object"
+    },
+    "ConstraintSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "expression": {
+          "title": "Expression",
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity",
+          "default": "hard"
+        },
+        "enforcement": {
+          "$ref": "#/$defs/Enforcement",
+          "default": "rejection"
+        },
+        "tolerance": {
+          "default": 0.0,
+          "title": "Tolerance",
+          "type": "number"
+        },
+        "source": {
+          "default": "user",
+          "enum": [
+            "user",
+            "confirmed_suggestion"
+          ],
+          "title": "Source",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        }
+      },
+      "required": [
+        "id",
+        "expression"
+      ],
+      "title": "ConstraintSpec",
+      "type": "object"
+    },
+    "ConstraintsSection": {
+      "additionalProperties": false,
+      "properties": {
+        "confirmed": {
+          "items": {
+            "$ref": "#/$defs/ConstraintSpec"
+          },
+          "title": "Confirmed",
+          "type": "array"
+        },
+        "suggested": {
+          "items": {
+            "$ref": "#/$defs/SuggestedConstraint"
+          },
+          "title": "Suggested",
+          "type": "array"
+        }
+      },
+      "title": "ConstraintsSection",
+      "type": "object"
+    },
+    "DatasetInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "default": "dataset",
+          "title": "Name",
+          "type": "string"
+        },
+        "source_records": {
+          "minimum": 0,
+          "title": "Source Records",
+          "type": "integer"
+        },
+        "source_columns": {
+          "minimum": 0,
+          "title": "Source Columns",
+          "type": "integer"
+        },
+        "grain": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Grain"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        }
+      },
+      "required": [
+        "source_records",
+        "source_columns"
+      ],
+      "title": "DatasetInfo",
+      "type": "object"
+    },
+    "DerivedSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "column": {
+          "title": "Column",
+          "type": "string"
+        },
+        "expression": {
+          "title": "Expression",
+          "type": "string"
+        }
+      },
+      "required": [
+        "column",
+        "expression"
+      ],
+      "title": "DerivedSpec",
+      "type": "object"
+    },
+    "DisclosureDiagnostics": {
+      "additionalProperties": true,
+      "properties": {
+        "smallest_stored_support": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Smallest Stored Support"
+        },
+        "max_quantiles_per_row": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Quantiles Per Row"
+        },
+        "pooled_categories": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Pooled Categories",
+          "type": "object"
+        },
+        "nn_distance_ratio": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Nn Distance Ratio"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Warnings",
+          "type": "array"
+        }
+      },
+      "title": "DisclosureDiagnostics",
+      "type": "object"
+    },
+    "DisclosurePolicySpec": {
+      "additionalProperties": false,
+      "properties": {
+        "profile": {
+          "default": "standard",
+          "enum": [
+            "strict",
+            "standard",
+            "research",
+            "custom"
+          ],
+          "title": "Profile",
+          "type": "string"
+        },
+        "min_category_support": {
+          "default": 10,
+          "minimum": 1,
+          "title": "Min Category Support",
+          "type": "integer"
+        },
+        "quantile_resolution": {
+          "default": 100,
+          "minimum": 2,
+          "title": "Quantile Resolution",
+          "type": "integer"
+        },
+        "tail_clip": {
+          "default": [
+            0.005,
+            0.995
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Tail Clip",
+          "type": "array"
+        },
+        "rare_cell_min": {
+          "default": 10,
+          "minimum": 1,
+          "title": "Rare Cell Min",
+          "type": "integer"
+        },
+        "significant_digits": {
+          "default": 6,
+          "minimum": 1,
+          "title": "Significant Digits",
+          "type": "integer"
+        },
+        "identifiers": {
+          "const": "regenerate",
+          "default": "regenerate",
+          "title": "Identifiers",
+          "type": "string"
+        },
+        "sensitive": {
+          "default": false,
+          "title": "Sensitive",
+          "type": "boolean"
+        }
+      },
+      "title": "DisclosurePolicySpec",
+      "type": "object"
+    },
+    "Enforcement": {
+      "enum": [
+        "support",
+        "derivation",
+        "rejection",
+        "repair",
+        "none"
+      ],
+      "title": "Enforcement",
+      "type": "string"
+    },
+    "EntityAnchor": {
+      "additionalProperties": false,
+      "description": "The column the key of an entity group follows (:class:`EntitySpec`).\n\n``values`` and ``state`` are the anchor's value per key, as for an attribute. The anchor\nis not overwritten: a generated row whose key has an entry for *another* anchor value than\nthe row holds gets a key drawn among the keys of its own anchor value, by their\nfrequencies in the key's marginal (the pooled key ``\"__other__\"`` when no key has that\nvalue). Only where the anchor says nothing is it filled in: a row whose anchor is empty\nwhile its key has a value for it (and no key has an empty one) takes the key's entry, and\na row whose key is empty takes ``missing_value`` or an empty cell when ``missing_state``\nsays so, as an attribute does.",
+      "properties": {
+        "column": {
+          "title": "Column",
+          "type": "string"
+        },
+        "values": {
+          "title": "Values",
+          "type": "string"
+        },
+        "state": {
+          "title": "State",
+          "type": "string"
+        },
+        "missing_state": {
+          "default": 0,
+          "maximum": 2,
+          "minimum": 0,
+          "title": "Missing State",
+          "type": "integer"
+        },
+        "missing_value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Missing Value"
+        }
+      },
+      "required": [
+        "column",
+        "values",
+        "state"
+      ],
+      "title": "EntityAnchor",
+      "type": "object"
+    },
+    "EntityAttribute": {
+      "additionalProperties": false,
+      "description": "One attribute of an entity group (:class:`EntitySpec`).\n\n``values`` and ``state`` name two arrays aligned with the group's ``keys``: for key ``i``,\n``state[i]`` is ``1`` when the attribute is ``values[i]``, ``2`` when it is empty (null) and\n``0`` when the table has no entry. ``missing_state`` / ``missing_value`` are the same pair\nfor a row whose key is empty.\n\nA row without an entry keeps the value the model generated when that value is one the\nsource rows without an entry hold: a label in ``rest_levels`` (a text array), or an empty\ncell when ``rest_null`` is positive. Any other value belongs to entities that have an\nentry, and is replaced by a draw from ``rest_levels`` with the probabilities\n``rest_probs`` (an aligned array; with ``rest_null`` they sum to 1). Without\n``rest_levels`` the generated value is always kept.",
+      "properties": {
+        "column": {
+          "title": "Column",
+          "type": "string"
+        },
+        "values": {
+          "title": "Values",
+          "type": "string"
+        },
+        "state": {
+          "title": "State",
+          "type": "string"
+        },
+        "missing_state": {
+          "default": 0,
+          "maximum": 2,
+          "minimum": 0,
+          "title": "Missing State",
+          "type": "integer"
+        },
+        "missing_value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Missing Value"
+        },
+        "rest_levels": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rest Levels"
+        },
+        "rest_probs": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rest Probs"
+        },
+        "rest_null": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Rest Null",
+          "type": "number"
+        }
+      },
+      "required": [
+        "column",
+        "values",
+        "state"
+      ],
+      "title": "EntityAttribute",
+      "type": "object"
+    },
+    "EntitySpec": {
+      "additionalProperties": false,
+      "description": "A key column and the columns that are attributes of the entity it names (format 0.4,\nADR-0013): each value of ``key`` has one value of each attribute.\n\nEvery column of a group is generated by the model as it would be without the group. The\ngroup is a step after decoding: the key is made to agree with the ``anchor`` (when there\nis one), then each attribute of a row is replaced by the entry of its key in the group's\ntable (``keys`` is a text array of key labels; see :class:`EntityAttribute`), and a row\nwithout an entry is kept from carrying a value of an entity that has one. Specs are\nlisted in the order they run: the key of a group may be an attribute of an earlier one.\n``method`` is closed: a reader that does not know it rejects the fingerprint at compile\ntime.",
+      "properties": {
+        "key": {
+          "title": "Key",
+          "type": "string"
+        },
+        "keys": {
+          "title": "Keys",
+          "type": "string"
+        },
+        "attributes": {
+          "items": {
+            "$ref": "#/$defs/EntityAttribute"
+          },
+          "title": "Attributes",
+          "type": "array"
+        },
+        "anchor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EntityAnchor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "method": {
+          "default": "lookup",
+          "title": "Method",
+          "type": "string"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source"
+        }
+      },
+      "required": [
+        "key",
+        "keys"
+      ],
+      "title": "EntitySpec",
+      "type": "object"
+    },
+    "GenerationDefaults": {
+      "additionalProperties": false,
+      "properties": {
+        "default_seed": {
+          "default": 42,
+          "title": "Default Seed",
+          "type": "integer"
+        },
+        "chunk_size": {
+          "default": 100000,
+          "title": "Chunk Size",
+          "type": "integer"
+        },
+        "max_rejection_rounds": {
+          "default": 50,
+          "title": "Max Rejection Rounds",
+          "type": "integer"
+        }
+      },
+      "title": "GenerationDefaults",
+      "type": "object"
+    },
+    "LogicalType": {
+      "enum": [
+        "continuous",
+        "discrete",
+        "boolean",
+        "categorical",
+        "datetime",
+        "string",
+        "text"
+      ],
+      "title": "LogicalType",
+      "type": "string"
+    },
+    "ModelSection": {
+      "additionalProperties": false,
+      "properties": {
+        "marginals": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ModelSpec"
+          },
+          "title": "Marginals",
+          "type": "object"
+        },
+        "encodings": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ModelSpec"
+          },
+          "title": "Encodings",
+          "type": "object"
+        },
+        "joint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "conditional": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ModelSpec"
+          },
+          "title": "Conditional",
+          "type": "object"
+        },
+        "missingness": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ModelSpec"
+          },
+          "title": "Missingness",
+          "type": "object"
+        },
+        "identifiers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ModelSpec"
+          },
+          "title": "Identifiers",
+          "type": "object"
+        },
+        "constants": {
+          "additionalProperties": true,
+          "title": "Constants",
+          "type": "object"
+        },
+        "derived": {
+          "items": {
+            "$ref": "#/$defs/DerivedSpec"
+          },
+          "title": "Derived",
+          "type": "array"
+        },
+        "transforms": {
+          "items": {
+            "$ref": "#/$defs/TransformSpec"
+          },
+          "title": "Transforms",
+          "type": "array"
+        },
+        "orderings": {
+          "items": {
+            "$ref": "#/$defs/OrderingSpec"
+          },
+          "title": "Orderings",
+          "type": "array"
+        },
+        "calendars": {
+          "items": {
+            "$ref": "#/$defs/CalendarSpec"
+          },
+          "title": "Calendars",
+          "type": "array"
+        },
+        "entities": {
+          "items": {
+            "$ref": "#/$defs/EntitySpec"
+          },
+          "title": "Entities",
+          "type": "array"
+        },
+        "references": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ModelSpec"
+          },
+          "title": "References",
+          "type": "object"
+        },
+        "sums": {
+          "items": {
+            "$ref": "#/$defs/SumSpec"
+          },
+          "title": "Sums",
+          "type": "array"
+        },
+        "column_order": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Column Order",
+          "type": "array"
+        },
+        "generation_order": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Generation Order",
+          "type": "array"
+        }
+      },
+      "title": "ModelSection",
+      "type": "object"
+    },
+    "ModelSpec": {
+      "additionalProperties": false,
+      "description": "Generic serialised model. ``kind`` resolves through a registry; arrays are refs.",
+      "properties": {
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": true,
+          "title": "Params",
+          "type": "object"
+        },
+        "arrays": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Arrays",
+          "type": "object"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "ModelSpec",
+      "type": "object"
+    },
+    "OrderingSpec": {
+      "additionalProperties": false,
+      "description": "An ordering enforced on generated rows without a transform (format 0.4, ADR-0009).\n\n``target`` is at least every ``lower`` column and at most every ``upper`` column. The target\nkeeps its own marginal and its slot in the joint model; a generated row that breaks the\nordering gets a new target value from that marginal truncated to the allowed side of the\nbound (``method``; see ``profiling.structure.redraw``). ``strict`` excludes ties.\n``source`` and ``constraints`` are informational: where the ordering came from and the\nconfirmed constraints or suggestions that state it. A reader that does not know\n``method`` rejects the fingerprint at compile time.",
+      "properties": {
+        "target": {
+          "title": "Target",
+          "type": "string"
+        },
+        "lower": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Lower",
+          "type": "array"
+        },
+        "upper": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Upper",
+          "type": "array"
+        },
+        "method": {
+          "default": "reflect",
+          "title": "Method",
+          "type": "string"
+        },
+        "strict": {
+          "default": false,
+          "title": "Strict",
+          "type": "boolean"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source"
+        },
+        "constraints": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Constraints",
+          "type": "array"
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "title": "OrderingSpec",
+      "type": "object"
+    },
+    "Provenance": {
+      "additionalProperties": true,
+      "properties": {
+        "created_at": {
+          "title": "Created At",
+          "type": "string"
+        },
+        "engine_version": {
+          "default": "0.1.0",
+          "title": "Engine Version",
+          "type": "string"
+        },
+        "dependencies": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Dependencies",
+          "type": "object"
+        },
+        "config": {
+          "additionalProperties": true,
+          "title": "Config",
+          "type": "object"
+        },
+        "config_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Config Hash"
+        },
+        "fit_seed": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fit Seed"
+        },
+        "lineage": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Lineage",
+          "type": "array"
+        }
+      },
+      "title": "Provenance",
+      "type": "object"
+    },
+    "ReservedSection": {
+      "additionalProperties": true,
+      "description": "Placeholder for stage-2+ sections (temporal, population, relational).",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        }
+      },
+      "title": "ReservedSection",
+      "type": "object"
+    },
+    "Role": {
+      "enum": [
+        "feature",
+        "identifier",
+        "pseudonym",
+        "reference",
+        "constant",
+        "derived",
+        "excluded"
+      ],
+      "title": "Role",
+      "type": "string"
+    },
+    "Severity": {
+      "enum": [
+        "hard",
+        "soft"
+      ],
+      "title": "Severity",
+      "type": "string"
+    },
+    "SuggestedConstraint": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "expression": {
+          "title": "Expression",
+          "type": "string"
+        },
+        "family": {
+          "title": "Family",
+          "type": "string"
+        },
+        "support": {
+          "title": "Support",
+          "type": "integer"
+        },
+        "violations": {
+          "default": 0,
+          "title": "Violations",
+          "type": "integer"
+        },
+        "candidates_screened": {
+          "default": 1,
+          "title": "Candidates Screened",
+          "type": "integer"
+        },
+        "confidence": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Confidence",
+          "type": "number"
+        },
+        "confidence_label": {
+          "default": "low",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "title": "Confidence Label",
+          "type": "string"
+        },
+        "evidence": {
+          "additionalProperties": true,
+          "title": "Evidence",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "expression",
+        "family",
+        "support",
+        "confidence"
+      ],
+      "title": "SuggestedConstraint",
+      "type": "object"
+    },
+    "SumSpec": {
+      "additionalProperties": false,
+      "description": "A total and the parts that add up to it (format 0.4, ADR-0014).\n\n``total`` is a column, or ``None`` when the parts add up to ``constant`` (shares that sum\nto 1, percentages that sum to 100). ``mode`` says what is computed after decoding\n(``profiling.sums.apply_sums``):\n\n``\"split\"``\n    The parts are computed from the total and a composition. Each part with a latent\n    (``latents``, hidden columns named ``__share__<part>``) has its share of the total\n    modeled in place of itself: the latent has the marginal, the encoding and the slot in\n    the joint model, the part has none. With one part there is no latent (the part is a\n    copy of the total); with two, only the first part has one and the second is the\n    remainder; with more, every part has one and the shares are scaled to add up to 1.\n``\"scale\"``\n    The parts are modeled columns (they keep their marginals), and their decoded values\n    are scaled to add up to the total: the weight of a part is its own decoded value.\n``\"sum\"``\n    The total is computed as ``sum(signs[i] * parts[i])`` (``signs`` empty: all ``+1``)\n    and rounded to ``decimals``; it has no marginal of its own.\n\nIn the first two modes ``rounding`` ``\"exact\"`` allocates the total in units of\n``10 ** -decimals`` by the largest-remainder rule, so the parts add up exactly;\n``\"independent\"`` rounds each part on its own, as published percentages are, and the sum\nholds within ``tolerance``. ``fallback`` holds the mean share of each part: the weights of\na row whose own weights are all zero, and the share of the total a missing part takes\nwith it.\n\n``zero_as_null`` lists the columns of the sum in which an empty cell stands for zero: a\nnull input counts as 0 and a computed 0 is written as null. ``tolerance`` is the largest\n``abs(total - sum)`` that counts as holding when the sum is checked. ``source`` and\n``constraint`` are informational. A reader that does not know ``mode`` or ``rounding``\nrejects the fingerprint at compile time (``profiling.sums.check_sums``).",
+      "properties": {
+        "total": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Total"
+        },
+        "constant": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Constant"
+        },
+        "parts": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Parts",
+          "type": "array"
+        },
+        "signs": {
+          "items": {
+            "type": "integer"
+          },
+          "title": "Signs",
+          "type": "array"
+        },
+        "mode": {
+          "default": "split",
+          "title": "Mode",
+          "type": "string"
+        },
+        "latents": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Latents",
+          "type": "array"
+        },
+        "decimals": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Decimals"
+        },
+        "rounding": {
+          "default": "exact",
+          "title": "Rounding",
+          "type": "string"
+        },
+        "tolerance": {
+          "default": 0.0,
+          "title": "Tolerance",
+          "type": "number"
+        },
+        "zero_as_null": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Zero As Null",
+          "type": "array"
+        },
+        "fallback": {
+          "items": {
+            "type": "number"
+          },
+          "title": "Fallback",
+          "type": "array"
+        },
+        "source": {
+          "default": "detected",
+          "title": "Source",
+          "type": "string"
+        },
+        "constraint": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Constraint"
+        }
+      },
+      "required": [
+        "parts"
+      ],
+      "title": "SumSpec",
+      "type": "object"
+    },
+    "TargetsSection": {
+      "additionalProperties": false,
+      "properties": {
+        "calibration_ref": {
+          "const": "targets/calibration.json",
+          "default": "targets/calibration.json",
+          "title": "Calibration Ref",
+          "type": "string"
+        },
+        "sealed_ref": {
+          "const": "targets/sealed.json",
+          "default": "targets/sealed.json",
+          "title": "Sealed Ref",
+          "type": "string"
+        },
+        "seal_hash": {
+          "title": "Seal Hash",
+          "type": "string"
+        },
+        "n_calibration": {
+          "default": 0,
+          "title": "N Calibration",
+          "type": "integer"
+        },
+        "n_sealed": {
+          "default": 0,
+          "title": "N Sealed",
+          "type": "integer"
+        },
+        "sealed_families": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Sealed Families",
+          "type": "array"
+        },
+        "sealed_fraction": {
+          "default": 0.3,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Sealed Fraction",
+          "type": "number"
+        },
+        "partition_seed": {
+          "default": 0,
+          "title": "Partition Seed",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seal_hash"
+      ],
+      "title": "TargetsSection",
+      "type": "object"
+    },
+    "TransformSpec": {
+      "additionalProperties": false,
+      "description": "A structural relationship modeled in value space (format 0.3, ADR-0005).\n\n``kind`` is ``\"difference\"`` (``target = inputs[0] + sign * delta``; the hidden latent\n``params[\"latent\"]`` is modeled in place of the target) or ``\"identity\"``\n(``target = inputs[0] op inputs[1]``, derived and rounded to ``params[\"decimals\"]``). The\nparameters of each kind are closed: a reader that does not understand one rejects the\nfingerprint at compile time (``profiling.structure.check_transforms``).",
+      "properties": {
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "target": {
+          "title": "Target",
+          "type": "string"
+        },
+        "inputs": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Inputs",
+          "type": "array"
+        },
+        "params": {
+          "additionalProperties": true,
+          "title": "Params",
+          "type": "object"
+        }
+      },
+      "required": [
+        "kind",
+        "target",
+        "inputs"
+      ],
+      "title": "TransformSpec",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "fingerprint_version": {
+      "default": "0.4.0",
+      "title": "Fingerprint Version",
+      "type": "string"
+    },
+    "dataset": {
+      "$ref": "#/$defs/DatasetInfo"
+    },
+    "columns": {
+      "items": {
+        "$ref": "#/$defs/ColumnSchema"
+      },
+      "title": "Columns",
+      "type": "array"
+    },
+    "disclosure_policy": {
+      "$ref": "#/$defs/DisclosurePolicySpec"
+    },
+    "disclosure_diagnostics": {
+      "$ref": "#/$defs/DisclosureDiagnostics"
+    },
+    "model": {
+      "$ref": "#/$defs/ModelSection"
+    },
+    "constraints": {
+      "$ref": "#/$defs/ConstraintsSection"
+    },
+    "targets": {
+      "$ref": "#/$defs/TargetsSection"
+    },
+    "diagnostics": {
+      "additionalProperties": true,
+      "title": "Diagnostics",
+      "type": "object"
+    },
+    "provenance": {
+      "$ref": "#/$defs/Provenance"
+    },
+    "generation": {
+      "$ref": "#/$defs/GenerationDefaults"
+    },
+    "temporal": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReservedSection"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "population": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReservedSection"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "relational": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReservedSection"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "extensions": {
+      "additionalProperties": true,
+      "title": "Extensions",
+      "type": "object"
+    }
+  },
+  "required": [
+    "dataset",
+    "columns",
+    "disclosure_policy",
+    "targets"
+  ],
+  "title": "ectype fingerprint manifest",
+  "type": "object",
+  "$id": "urn:ectype:manifest:0.4.0"
+}

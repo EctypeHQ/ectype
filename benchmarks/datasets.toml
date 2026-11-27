@@ -1,0 +1,173 @@
+# Benchmark datasets, fixed before profiler implementation (design doc section 10.1).
+#
+# Each entry is downloaded by `python -m benchmarks.fetch` into benchmarks/data/ (git-ignored)
+# and pinned by the sha256 of the downloaded bytes. An empty sha256 makes fetch print the hash
+# instead of verifying it.
+#
+# Keys: url, license, format ("csv" | "xls"), sha256, target, plus format options:
+#   csv: has_header, columns (names for header-less files), null_values, strip (trim spaces)
+#   xls: sheet (0-based worksheet), header_row (0-based row holding the column names)
+
+[datasets.adult]
+title = "UCI Adult (Census Income), training split"
+url = "https://archive.ics.uci.edu/ml/machine-learning-databases/adult/adult.data"
+homepage = "https://archive.ics.uci.edu/dataset/2/adult"
+license = "CC BY 4.0"
+citation = "Becker, B. & Kohavi, R. (1996). Adult. UCI Machine Learning Repository. https://doi.org/10.24432/C5XW20"
+format = "csv"
+sha256 = "5b00264637dbfec36bdeaab5676b0b309ff9eb788d63554ca0a249491c86603d"
+target = "income"
+has_header = false
+strip = true
+null_values = ["?"]
+columns = [
+  "age", "workclass", "fnlwgt", "education", "education_num", "marital_status",
+  "occupation", "relationship", "race", "sex", "capital_gain", "capital_loss",
+  "hours_per_week", "native_country", "income",
+]
+expected_shape = [32561, 15]
+
+[datasets.credit_default]
+title = "UCI Default of Credit Card Clients (Taiwan, 2005)"
+# The UCI archive only distributes this dataset as a legacy .xls workbook. pandas cannot read
+# .xls without xlrd/calamine (not dependencies), so fetch.py parses it with the small stdlib
+# BIFF8 reader in benchmarks/_xls.py and caches a Parquet copy next to the download.
+url = "https://archive.ics.uci.edu/ml/machine-learning-databases/00350/default%20of%20credit%20card%20clients.xls"
+homepage = "https://archive.ics.uci.edu/dataset/350/default+of+credit+card+clients"
+license = "CC BY 4.0"
+citation = "Yeh, I-C. (2009). Default of Credit Card Clients. UCI Machine Learning Repository. https://doi.org/10.24432/C55S3H"
+format = "xls"
+sha256 = "30c6be3abd8dcfd3e6096c828bad8c2f011238620f5369220bd60cfc82700933"
+target = "default payment next month"
+sheet = 0
+header_row = 1
+expected_shape = [30000, 25]
+
+# ------------------------------------------------------------------------------------------
+# Datasets added for the head-to-head benchmark (benchmarks/compete/). Extra keys they use:
+#   format = "zip" | "tgz": an archive; `member` names the CSV inside it.
+#   format = "gz": a single gzip-compressed CSV.
+#   separator: CSV field separator (default ",").
+#   drop_columns: columns removed after parsing (row ids, URLs).
+#   subsample_rows / subsample_seed: keep a fixed, library-independent subsample of rows. Rows
+#     are ranked by blake2b("<seed>:<row index>") and the first `subsample_rows` are kept, in
+#     their original order.
+#   expected_shape is checked on the parsed source table, before drop_columns and subsampling.
+# The last six entries plus adult and credit_default cover the TabSyn paper's suite (Adult,
+# Default, Shoppers, Magic, Beijing, News); bank, california_housing and covertype are extra.
+
+[datasets.bank_marketing]
+title = "UCI Bank Marketing, bank-full.csv (45,211 rows, 17 columns)"
+url = "https://archive.ics.uci.edu/ml/machine-learning-databases/00222/bank.zip"
+homepage = "https://archive.ics.uci.edu/dataset/222/bank+marketing"
+license = "CC BY 4.0"
+citation = "Moro, S., Rita, P. & Cortez, P. (2014). Bank Marketing. UCI Machine Learning Repository. https://doi.org/10.24432/C5K306"
+format = "zip"
+member = "bank-full.csv"
+separator = ";"
+sha256 = "99d7e8eb12401ed278b793984423915411ea8df099e1795f9fefe254f513fe5e"
+target = "y"
+has_header = true
+expected_shape = [45211, 17]
+
+[datasets.california_housing]
+title = "California Housing (StatLib, 1990 U.S. Census block groups), original 9 columns"
+# The tarball scikit-learn's fetch_california_housing downloads; same sha256 as sklearn pins.
+url = "https://ndownloader.figshare.com/files/5976036"
+homepage = "https://www.dcc.fc.up.pt/~ltorgo/Regression/cal_housing.html"
+license = "No explicit licence: StatLib dataset derived from 1990 U.S. Census data, redistributed by scikit-learn"
+citation = "Pace, R. K. & Barry, R. (1997). Sparse spatial autoregressions. Statistics & Probability Letters 33(3), 291-297."
+format = "tgz"
+member = "CaliforniaHousing/cal_housing.data"
+sha256 = "aaa5c9a6afe2225cc2aed2723682ae403280c4a3695a2ddda4ffb5d8215ea681"
+target = "median_house_value"
+has_header = false
+columns = [
+  "longitude", "latitude", "housing_median_age", "total_rooms", "total_bedrooms",
+  "population", "households", "median_income", "median_house_value",
+]
+expected_shape = [20640, 9]
+
+[datasets.magic_gamma]
+title = "UCI MAGIC Gamma Telescope"
+url = "https://archive.ics.uci.edu/ml/machine-learning-databases/magic/magic04.data"
+homepage = "https://archive.ics.uci.edu/dataset/159/magic+gamma+telescope"
+license = "CC BY 4.0"
+citation = "Bock, R. (2004). MAGIC Gamma Telescope. UCI Machine Learning Repository. https://doi.org/10.24432/C52C8B"
+format = "csv"
+sha256 = "e9314b7ebd4b4b59a3b3d65f7316663963777b16a46786877651dbbaa640b36a"
+target = "class"
+has_header = false
+columns = [
+  "fLength", "fWidth", "fSize", "fConc", "fConc1", "fAsym", "fM3Long", "fM3Trans",
+  "fAlpha", "fDist", "class",
+]
+expected_shape = [19020, 11]
+
+[datasets.covertype]
+title = "UCI Covertype, fixed 50,000-row subsample of the 581,012 rows"
+url = "https://archive.ics.uci.edu/ml/machine-learning-databases/covtype/covtype.data.gz"
+homepage = "https://archive.ics.uci.edu/dataset/31/covertype"
+license = "CC BY 4.0"
+citation = "Blackard, J. (1998). Covertype. UCI Machine Learning Repository. https://doi.org/10.24432/C50K5N"
+format = "gz"
+sha256 = "614360d0257557dd1792834a85a1cdebfadc3c4f30b011d56afee7ffb5b15771"
+target = "Cover_Type"
+has_header = false
+columns = [
+  "Elevation", "Aspect", "Slope", "Horizontal_Distance_To_Hydrology",
+  "Vertical_Distance_To_Hydrology", "Horizontal_Distance_To_Roadways", "Hillshade_9am",
+  "Hillshade_Noon", "Hillshade_3pm", "Horizontal_Distance_To_Fire_Points",
+  "Wilderness_Area1", "Wilderness_Area2", "Wilderness_Area3", "Wilderness_Area4",
+  "Soil_Type1", "Soil_Type2", "Soil_Type3", "Soil_Type4", "Soil_Type5", "Soil_Type6",
+  "Soil_Type7", "Soil_Type8", "Soil_Type9", "Soil_Type10", "Soil_Type11", "Soil_Type12",
+  "Soil_Type13", "Soil_Type14", "Soil_Type15", "Soil_Type16", "Soil_Type17", "Soil_Type18",
+  "Soil_Type19", "Soil_Type20", "Soil_Type21", "Soil_Type22", "Soil_Type23", "Soil_Type24",
+  "Soil_Type25", "Soil_Type26", "Soil_Type27", "Soil_Type28", "Soil_Type29", "Soil_Type30",
+  "Soil_Type31", "Soil_Type32", "Soil_Type33", "Soil_Type34", "Soil_Type35", "Soil_Type36",
+  "Soil_Type37", "Soil_Type38", "Soil_Type39", "Soil_Type40", "Cover_Type",
+]
+expected_shape = [581012, 55]
+subsample_rows = 50000
+subsample_seed = 0
+
+[datasets.shoppers]
+title = "UCI Online Shoppers Purchasing Intention"
+url = "https://archive.ics.uci.edu/ml/machine-learning-databases/00468/online_shoppers_intention.csv"
+homepage = "https://archive.ics.uci.edu/dataset/468/online+shoppers+purchasing+intention+dataset"
+license = "CC BY 4.0"
+citation = "Sakar, C. & Kastro, Y. (2018). Online Shoppers Purchasing Intention Dataset. UCI Machine Learning Repository. https://doi.org/10.24432/C5F88Q"
+format = "csv"
+sha256 = "b3055ee355f59134d851d32641183cb4a8b45def7124d2f50442a042f358e0d9"
+target = "Revenue"
+has_header = true
+expected_shape = [12330, 18]
+
+[datasets.beijing_pm25]
+title = "UCI Beijing PM2.5 (hourly, 2010-2014), without the row-number column"
+url = "https://archive.ics.uci.edu/ml/machine-learning-databases/00381/PRSA_data_2010.1.1-2014.12.31.csv"
+homepage = "https://archive.ics.uci.edu/dataset/381/beijing+pm2+5+data"
+license = "CC BY 4.0"
+citation = "Chen, S. (2015). Beijing PM2.5. UCI Machine Learning Repository. https://doi.org/10.24432/C5JS49"
+format = "csv"
+sha256 = "4127f868775e31b3956522adc0ec75af8937dde6a3896e8beed3a376c6d27f1c"
+target = "pm2.5"
+has_header = true
+null_values = ["NA"]
+drop_columns = ["No"]
+expected_shape = [43824, 13]
+
+[datasets.online_news]
+title = "UCI Online News Popularity, without the non-predictive url and timedelta columns"
+url = "https://archive.ics.uci.edu/ml/machine-learning-databases/00332/OnlineNewsPopularity.zip"
+homepage = "https://archive.ics.uci.edu/dataset/332/online+news+popularity"
+license = "CC BY 4.0"
+citation = "Fernandes, K., Vinagre, P., Cortez, P. & Sernadela, P. (2015). Online News Popularity. UCI Machine Learning Repository. https://doi.org/10.24432/C5NS3V"
+format = "zip"
+member = "OnlineNewsPopularity/OnlineNewsPopularity.csv"
+sha256 = "dba2ae526f62ccef6f2f8efb53b0268319f4d0d2719bb98d88958cfe31d58a22"
+target = "shares"
+has_header = true
+strip = true
+drop_columns = ["url", "timedelta"]
+expected_shape = [39644, 61]
