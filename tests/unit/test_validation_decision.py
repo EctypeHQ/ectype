@@ -68,8 +68,26 @@ def test_one_marginal_failure_among_many_is_noise():
     assert d["sensitivity"] == "standard" and d["q"] == 0.05
     assert 0 < d["p_values"]["univariate.mean_std:c0"] < 1
     assert d["p_values"]["univariate.mean_std:c1"] == 1.0
-    assert "failed beyond sampling noise" in rep.summary()
+    assert "0 fail beyond sampling noise" in rep.summary()
     assert rep.to_dict()["sealed_decision"]["n_rejected"] == 0
+
+
+def test_summary_is_plain_and_names_the_rate_once():
+    rep = validate(_fp(), _synthetic(shifts={3: 0.6}), include_multivariate=False)
+    text = rep.summary()
+    for jargon in ("FDR", "q=", "optimizer evidence", "primary evidence", "pass-rate gap",
+                   " pts", "d=", "tol="):
+        assert jargon not in text, jargon
+    assert "false-discovery rate 0.05" in text
+    assert "statistics within tolerance" in text
+    assert (f"1 of {rep.sealed.n} sealed statistics fail beyond sampling noise: "
+            "univariate.mean_std:c3") in text
+    # the JSON report keeps its keys and its failure reasons
+    d = rep.to_dict()
+    assert set(d["sealed_decision"]) == {"rule", "sensitivity", "q", "n_tests", "n_rejected",
+                                         "p_cut", "failed", "p_values"}
+    assert d["failure_reasons"] == rep.failure_reasons()
+    assert "FDR q=0.05" in rep.failure_reasons()[0]
 
 
 def test_large_failure_fails_and_is_named():

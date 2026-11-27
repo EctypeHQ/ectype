@@ -99,7 +99,7 @@ def test_identical_fingerprints_no_drift():
     assert all(r.distance == 0 for r in rep.targets)
     assert rep.column_ranking() == [] and rep.pair_ranking() == []
     assert not rep.policy_warnings
-    assert "none" in rep.summary()
+    assert rep.summary().startswith("No drift found")
 
 
 def test_fresh_sample_is_stable():
@@ -196,7 +196,7 @@ def test_report_outputs(tmp_path):
     assert "prefers-color-scheme" in h and "<script" not in h and "<link" not in h
     assert a.content_hash() in h and "Where the drift is" in h
     s = rep.summary()
-    assert "DETECTED" in s and "categories g" in s
+    assert "DETECTED" in s and "categories of g" in s
 
 
 def test_uncomparable_targets_fail_closed():
@@ -214,7 +214,8 @@ def test_uncomparable_targets_fail_closed():
     assert not rep.drifted                      # nothing was *measured* as drifted
     text = rep.summary()
     assert text.splitlines()[0].startswith("Drift INCONCLUSIVE")
-    assert f"errors {len(rep.errors)}" in text and rep.errors[0]["id"] in text
+    assert f"{len(rep.errors)} statistic(s) could not be compared" in text
+    assert rep.errors[0]["id"] in text
     d = rep.to_dict()
     assert d["passed"] is False and d["inconclusive"] is True
     assert "INCONCLUSIVE" in rep._html_body()[1]
@@ -341,7 +342,8 @@ def test_sensitivity_changes_the_decision():
     assert compare(a, b, sensitivity="strict").drifted
     assert not compare(a, b, sensitivity="lenient").drifted
     rep = compare(a, b, sensitivity=0.2)
-    assert rep.drifted and rep.sensitivity == "q=0.2" and "q=0.2" in rep.summary()
+    assert rep.drifted and rep.sensitivity == "q=0.2"
+    assert "(false-discovery rate 0.2)" in rep.summary() and "q=" not in rep.summary()
     assert compare(a, b).sensitivity == "standard"
     with pytest.raises(ValueError):
         compare(a, b, sensitivity="nope")
@@ -367,3 +369,17 @@ def test_resolution_step_discounts_one_unit_of_integer_tails():
     assert resolution_step("univariate.tail", ref, frac) == 0.0
     assert resolution_step("univariate.tail", ref, None) == 0.0
     assert resolution_step("univariate.mean_std", ref, cand) == 0.0
+
+
+def test_summary_is_plain_and_names_the_rate_once():
+    a, b = build(data(seed=0)), build(data(seed=0, shift=0.5))
+    rep = compare(a, b)
+    text = rep.summary()
+    for jargon in ("FDR", "q=", "score=", "drifted=", "targets drifted"):
+        assert jargon not in text, jargon
+    assert "(sensitivity standard: false-discovery rate 0.05)" in text
+    assert "statistics moved beyond sampling noise" in text
+    d = rep.to_dict()                                   # the JSON keeps its keys
+    assert set(d) == {"report", "drifted", "passed", "inconclusive", "decision", "header",
+                      "schema", "policy_warnings", "targets", "localisation"}
+    assert d["decision"]["q"] == 0.05 and d["decision"]["sensitivity"] == "standard"

@@ -83,6 +83,32 @@ def test_unknown_option_is_usage_error(capsys):
     assert rc == 2
 
 
+@pytest.mark.parametrize("argv,command,suggestion", [
+    (["generate", "x.dfp", "--rows", "10", "-o", "x.csv", "--sed", "3"], "generate", "--seed"),
+    (["generate", "x.dfp", "--rwos", "10", "-o", "x.csv"], "generate", "--rows"),
+    (["profile", "x.csv", "-o", "x.dfp", "--polcy", "strict"], "profile", "--policy"),
+    (["relational", "generate", "x.dfpr", "--rows", "1", "-o", "out", "--sed", "2"],
+     "relational generate", "--seed"),
+])
+def test_misspelled_option_names_the_command_and_the_closest_option(argv, command, suggestion,
+                                                                    capsys):
+    rc, _, err = _run(argv, capsys)
+    assert rc == 2
+    assert f"usage: ectype {command} " in err
+    assert "usage: ectype [-h]" not in err
+    assert f"did you mean {suggestion}?" in err
+
+
+def test_abbreviated_option_still_accepted(fp_path, tmp_path, capsys):
+    rc, _, _ = _run(["generate", fp_path, "--row", 5, "-o", tmp_path / "a.csv"], capsys)
+    assert rc == 0
+
+
+def test_stray_argument_names_the_command(capsys):
+    rc, _, err = _run(["generate", "x.dfp", "--rows", "1", "-o", "x.csv", "extra"], capsys)
+    assert rc == 2 and "usage: ectype generate " in err and "extra" in err
+
+
 def test_schema_print_and_write(tmp_path, capsys):
     rc, out, _ = _run(["schema"], capsys)
     assert rc == 0

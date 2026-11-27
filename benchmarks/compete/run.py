@@ -336,6 +336,131 @@ def cmd_probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_devset_run(args: argparse.Namespace) -> int:
+    from harness.common import apply_env_caps, self_throttle
+
+    apply_env_caps(args.threads, False)
+    self_throttle(args.threads, args.priority)
+    from harness import devset
+
+    tables = devset.select(devset.load_registry(Path(args.registry)), args.tables)
+    return devset.run_tables(
+        tables=tables, root=devset.data_root(args.root),
+        out=Path(args.out) if args.out else None, threads=args.threads,
+        timeout_min=args.timeout_min, priority=args.priority, engine_src=args.engine_src,
+        retry_failed=args.retry_failed, allow_mixed=args.allow_mixed_engine,
+        split_seed=args.split_seed, generate_seed=args.generate_seed)
+
+
+def _utf8_stdout() -> None:
+    try:                                     # the Windows console defaults to a code page
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except (AttributeError, ValueError):
+        pass
+
+
+def cmd_devset_report(args: argparse.Namespace) -> int:
+    from harness.devset_report import load_results, render_report
+
+    _utf8_stdout()
+
+    rows, bad = load_results(args.results)
+    text = render_report(rows, source=Path(args.results).name, unreadable=bad)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"wrote {args.out}")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def cmd_devset_compare(args: argparse.Namespace) -> int:
+    from harness.devset_report import compare, load_results
+
+    _utf8_stdout()
+    base, _ = load_results(args.base)
+    new, _ = load_results(args.new)
+    text, code = compare(base, new, noise=args.noise, mia_tol=args.mia_tol,
+                         base_name=Path(args.base).name, new_name=Path(args.new).name)
+    sys.stdout.write(text)
+    return code
+
+
+def cmd_devset_tables(args: argparse.Namespace) -> int:
+    import os
+
+    from harness import devset
+
+    tables = devset.select(devset.load_registry(Path(args.registry)), args.tables)
+    raw = args.root or os.environ.get(devset.ROOT_ENV)
+    return devset.list_tables(tables, Path(raw) if raw else None, args.verify)
+
+
+def _devset_parser(sub: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    from harness.devset_report import MIA_TOL, NOISE
+
+    registry = str(HERE / "devset" / "tables.toml")
+    p = sub.add_parser(
+        "devset", help="the development set: default engine on 30 public tables",
+        description="Measure the engine's default behaviour per table of the development "
+                    "set (see benchmarks/compete/devset/README.md).")
+    dsub = p.add_subparsers(dest="devset_cmd", required=True)
+    r = dsub.add_parser("run", help="run every table (or --tables) in its own process; "
+                                    "resumes: tables already in the results file are skipped")
+    r.add_argument("--root", default=None,
+                   help="data root (default: the ECTYPE_DEVSET_ROOT environment variable)")
+    r.add_argument("--out", default=None,
+                   help="results file (default results/devset/<version>-<source hash>.jsonl)")
+    r.add_argument("--tables", nargs="+", default=None,
+                   help="a subset: table ids or a part of one that matches a single table")
+    r.add_argument("--registry", default=registry)
+    r.add_argument("--threads", type=int, default=2,
+                   help="thread cap per table process (0 = no cap); default 2")
+    r.add_argument("--timeout-min", type=float, default=60.0,
+                   help="wall-clock cap per table in minutes (0 = none); default 60")
+    r.add_argument("--priority", choices=("below_normal", "normal"), default="below_normal")
+    r.add_argument("--engine-src", default=None,
+                   help="directory holding the ectype package to measure (sets PYTHONPATH "
+                        "of the table processes; default: inherit this process's)")
+    r.add_argument("--retry-failed", action="store_true",
+                   help="run again tables whose last line is not ok")
+    r.add_argument("--allow-mixed-engine", action="store_true",
+                   help="append to a results file made by another engine source or protocol")
+    r.add_argument("--split-seed", type=int, default=0,
+                   help="shuffle seed of the split (protocol: 0; change only to measure "
+                        "seed spread)")
+    r.add_argument("--generate-seed", type=int, default=1,
+                   help="generation seed (protocol: 1; change only to measure seed spread)")
+    r.set_defaults(fn=cmd_devset_run)
+    r = dsub.add_parser("report", help="Markdown page of one results file")
+    r.add_argument("results")
+    r.add_argument("--out", default=None, help="write the page here (default: stdout)")
+    r.set_defaults(fn=cmd_devset_report)
+    r = dsub.add_parser(
+        "compare", help="per-table differences between two results files",
+        description="Exit code 1 when a table newly fails or membership AUC rises beyond "
+                    "--mia-tol on a table, 2 when the new file lacks tables of the base, "
+                    "0 otherwise. The rule is printed with the output.")
+    r.add_argument("--base", required=True, help="results file of the base engine")
+    r.add_argument("--new", required=True, help="results file of the new engine")
+    r.add_argument("--noise", type=float, default=NOISE,
+                   help=f"classifier AUC difference that counts as a move (default {NOISE})")
+    r.add_argument("--mia-tol", type=float, default=MIA_TOL,
+                   help=f"membership AUC rise that fails (default {MIA_TOL})")
+    r.set_defaults(fn=cmd_devset_compare)
+    r = dsub.add_parser("tables", help="list the registry; with a data root, check the files")
+    r.add_argument("--root", default=None)
+    r.add_argument("--registry", default=registry)
+    r.add_argument("--tables", nargs="+", default=None)
+    r.add_argument("--verify", action="store_true", help="also check SHA-256 hashes")
+    r.set_defaults(fn=cmd_devset_tables)
+    r = dsub.add_parser("_one")
+    r.add_argument("job")
+    r.set_defaults(fn=lambda a: __import__("harness.devset", fromlist=["run_one"])
+                   .run_one(Path(a.job)))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -400,6 +525,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--lanes", nargs="+", default=["cpu", "gpu-a", "gpu-b"])
     p.add_argument("--marker", default=None)
     p.set_defaults(fn=cmd_finalize)
+    _devset_parser(sub)
     p = sub.add_parser("_gen")
     p.add_argument("job")
     p.set_defaults(fn=lambda a: __import__("harness.worker", fromlist=["run_gen"])

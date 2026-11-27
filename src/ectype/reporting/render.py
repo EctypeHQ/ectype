@@ -1322,7 +1322,7 @@ def _structure(p: _Page) -> str:
         any_part = True
         out.append("<h3>Rules</h3>")
         if s.confirmed:
-            rows = [f'<tr><th scope="row">{_formula(_rule_text(c) or c.id)}</th>'
+            rows = [f'<tr><th scope="row">{_formula(_rule_text(c) or c.alias or c.id)}</th>'
                     f"<td>{_e(c.enforcement or 'not recorded')}</td></tr>" for c in s.confirmed]
             out.append(_table("Confirmed rules", ("Rule", "How it is enforced"), rows,
                               "Confirmed rules"))
@@ -1332,12 +1332,12 @@ def _structure(p: _Page) -> str:
             by = f" ({fmt.join(fams, 6)})" if fams else ""
             out.append(f"<p>The engine also suggests {fmt.plural(n_sugg, 'rule')}{by}. "
                        "Suggestions are not enforced until confirmed, with "
-                       "<code>ectype constraints FILE --confirm ID</code>.</p>")
+                       "<code>ectype constraints FILE --confirm ID</code> (the id below).</p>")
         if s.suggested:
             rows = []
             for c in s.suggested:
                 rows.append(
-                    f'<tr><td>{_e(c.id)}</td><th scope="row">'
+                    f'<tr><td>{_e(c.alias or c.id)}</td><th scope="row">'
                     f"{_formula(_rule_text(c))}</th><td>{_e(_family_word(c.family))}</td>"
                     f"<td>{_e(c.confidence)}</td>"
                     f'<td class="num">{_e(fmt.count(c.support)) if c.support is not None else ""}</td>'

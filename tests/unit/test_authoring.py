@@ -172,3 +172,50 @@ def test_hybrid_authored_then_mutated(fp):
     assert r.checks["mean_multiplier[income]"]["within_tolerance"]
     assert r.fingerprint.manifest.provenance.config["mode"] == "schema_driven"
     assert r.fingerprint.manifest.provenance.lineage[-1]["op"] == "mutate"
+
+
+# -- computed columns without float noise ----------------------------------------------------
+
+_SHOP = {"name": "shop", "columns": [
+    {"name": "price", "type": "numeric", "dist": "uniform", "low": 1, "high": 50, "decimals": 2},
+    {"name": "quantity", "type": "numeric", "dist": "poisson", "lam": 3},
+    {"name": "weight", "type": "numeric", "dist": "uniform", "low": 0, "high": 5},
+]}
+
+
+def _shop(derived) -> pl.DataFrame:
+    fp = build_from_spec({**_SHOP, "derived": derived})
+    return Generator(fp).generate(3000, seed=1)
+
+
+def test_computed_column_has_the_decimals_of_its_exact_result():
+    df = _shop({"total": "price * quantity", "plus_fee": "price + 0.5",
+                "fee_share": "price * 0.125"})
+    for col, dec in (("total", 2), ("plus_fee", 2), ("fee_share", 5)):
+        values = df[col].drop_nulls().to_list()
+        assert all(float(f"{v:.{dec}f}") == v for v in values), col
+    # what the old engine wrote, with float noise in many rows (19.31 * 3 = 57.92999999999999)
+    raw = (df["price"] * df["quantity"]).to_list()
+    noisy = [r != float(f"{r:.2f}") for r in raw]
+    assert any(noisy)
+    # a product that was already exact is unchanged
+    total = df["total"].to_list()
+    assert all(t == r for t, r, n in zip(total, raw, noisy) if not n)
+
+
+def test_computed_column_left_alone_without_bounded_decimals():
+    fp = build_from_spec({**_SHOP, "derived": {"unit": "price / quantity", "w2": "weight * 2",
+                                               "n2": "quantity * 2",
+                                               "r": "round(price * quantity, 1)"}})
+    exprs = {d.column: d.expression for d in fp.manifest.model.derived}
+    assert exprs == {"unit": "price / quantity", "w2": "weight * 2", "n2": "quantity * 2",
+                     "r": "round(price * quantity, 1)"}
+
+
+def test_computed_column_decimals_can_be_given():
+    fp = build_from_spec({**_SHOP, "derived": [
+        {"column": "w1", "expression": "weight * 2", "decimals": 1}]})
+    assert fp.manifest.model.derived[0].expression == "round(weight * 2, 1)"
+    with pytest.raises(AuthoringError, match="decimals"):
+        build_from_spec({**_SHOP, "derived": [
+            {"column": "w1", "expression": "weight * 2", "decimals": -1}]})

@@ -28,6 +28,7 @@ ADAPTER_ENGINE_IMPORTS = frozenset({
     "ectype.models.base",
     "ectype.plugins",
     "ectype.fingerprint.comparison",      # the comparison page (ADR-0016 section 7)
+    "ectype.fingerprint.aliases",         # readable constraint aliases (ADR-0016 section 1)
 })
 #: third-party packages the adapter imports today (same rule)
 ADAPTER_THIRD_PARTY = frozenset({"numpy"})

@@ -118,7 +118,7 @@ def test_calibration_failure_alone_does_not_fail():
     assert rep.calibration.n_failed == 1
     assert rep.sealed.n_failed == 0
     assert rep.passed
-    assert "optimizer evidence only" in rep.summary()
+    assert "used in tuning, so not part of the result" in rep.summary()
 
 
 def test_structural_checks(fp):

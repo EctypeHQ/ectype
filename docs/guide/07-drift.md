@@ -47,10 +47,13 @@ print(drift.summary())
 ```
 
 ```text
-Drift DETECTED  7327351ef0de -> e6808b6c5709  targets drifted 8/25  (sensitivity standard, FDR q=0.05)
-  column session_minutes      score=3.54 drifted=4
-  column pages_viewed         score=1.32 drifted=3
-  pair   device x session_minutes       score=1.54 drifted=1
+Drift DETECTED  7327351ef0de -> e6808b6c5709
+  8 of 25 statistics moved beyond sampling noise (sensitivity standard: false-discovery rate 0.05)
+  columns that moved most (score: how far beyond sampling noise, summed):
+    session_minutes      score 3.54, 4 statistics moved
+    pages_viewed         score 1.32, 3 statistics moved
+  pairs that moved most:
+    device x session_minutes       score 1.54, 1 statistic moved
 ```
 
 Only mobile sessions changed, but the summary also shows the knock-on effects: more minutes mean
@@ -143,13 +146,13 @@ holding 10% of rows must each be detected and attributed to the right columns in
 
 ```python
 for level in ("strict", "standard", "lenient"):
-    print(level, ectype.compare(fp_oct, fp_nov, sensitivity=level).summary().splitlines()[0])
+    print(level, ectype.compare(fp_oct, fp_nov, sensitivity=level).summary().splitlines()[1].strip())
 ```
 
 ```text
-strict Drift DETECTED  7327351ef0de -> e6808b6c5709  targets drifted 8/25  (sensitivity strict, FDR q=0.2)
-standard Drift DETECTED  7327351ef0de -> e6808b6c5709  targets drifted 8/25  (sensitivity standard, FDR q=0.05)
-lenient Drift DETECTED  7327351ef0de -> e6808b6c5709  targets drifted 7/25  (sensitivity lenient, FDR q=0.01)
+strict 8 of 25 statistics moved beyond sampling noise (sensitivity strict: false-discovery rate 0.2)
+standard 8 of 25 statistics moved beyond sampling noise (sensitivity standard: false-discovery rate 0.05)
+lenient 7 of 25 statistics moved beyond sampling noise (sensitivity lenient: false-discovery rate 0.01)
 ```
 
 The same names set the sealed verdict of [`validate`](06-validating.md#the-sealed-verdict).
@@ -191,13 +194,15 @@ ectype compare sessions-oct.dfp sessions-nov.dfp --sensitivity lenient --fail-on
 Comparing a fingerprint with itself prints:
 
 ```text
-Drift none  7327351ef0de -> 7327351ef0de  targets drifted 0/25  (sensitivity standard, FDR q=0.05)
+No drift found  7327351ef0de -> 7327351ef0de
+  0 of 25 statistics moved beyond sampling noise (sensitivity standard: false-discovery rate 0.05)
 RESULT: NO DRIFT
 ```
 
 `compare` prints the summary and one result line: `RESULT: DRIFT`, `RESULT: NO DRIFT`, or
 `RESULT: INCONCLUSIVE` when some targets could not be compared and the rest show no drift.
-`--sensitivity strict|standard|lenient` (or a number between 0 and 1) sets `q`; `--json` and
+`--sensitivity strict|standard|lenient` (or a number between 0 and 1) sets the false-discovery
+rate (`q` in the JSON report); `--json` and
 `--html` write the full report, including each target's p-value.
 
 ## Exit codes
@@ -237,11 +242,13 @@ wrote sessions-dec.dfp
   1500 rows x 4 columns, policy=standard, targets=15 calibration + 10 sealed
   joint model: chain_copula (effort="balanced", the default)
   …
-Drift none  7327351ef0de -> eb24fc96dace  targets drifted 0/25  (sensitivity standard, FDR q=0.05)
+No drift found  7327351ef0de -> eb24fc96dace
+  0 of 25 statistics moved beyond sampling noise (sensitivity standard: false-discovery rate 0.05)
 wrote drift.json
 RESULT: NO DRIFT
 …
-Drift DETECTED  7327351ef0de -> e6808b6c5709  targets drifted 8/25  (sensitivity standard, FDR q=0.05)
+Drift DETECTED  7327351ef0de -> e6808b6c5709
+  8 of 25 statistics moved beyond sampling noise (sensitivity standard: false-discovery rate 0.05)
 …
 RESULT: DRIFT
 ```

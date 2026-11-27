@@ -2,10 +2,17 @@
 
 Commands: profile, inspect, constraints, generate, validate, compare, schema, report.
 
-Exit codes: 0 ok; 1 validation failed (or drift found with ``--fail-on-drift``; or, for
-``mutate`` / ``calibrate``, the change was not achieved / calibration did not converge -- the
-output file is still written; ``--allow-partial`` turns this into exit 0);
-2 usage error; 3 library error (:class:`EctypeError`).
+Exit codes (the same for every command; guide page 14 lists them):
+
+* 0 -- success.
+* 1 -- a check failed: validation failed, drift found with ``--fail-on-drift``, or ``mutate`` /
+  ``calibrate`` wrote a result that did not achieve the request (``--allow-partial``: exit 0).
+* 2 -- usage error: bad arguments or option values, or a named input file that does not exist.
+* 3 -- any other error: an input that exists but cannot be read (a directory, no permission,
+  not a valid table, fingerprint or JSON file), an output that cannot be written, a library
+  error (:class:`EctypeError`), or an unexpected internal error.
+* 130 -- interrupted.
+
 Errors print one line to stderr; ``--debug`` re-raises with the full traceback.
 """
 
@@ -20,7 +27,7 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from ectype._version import FORMAT_VERSION, __version__
 from ectype.errors import EctypeError
@@ -48,6 +55,10 @@ _OUTPUT_FORMATS = {
 
 class UsageError(Exception):
     """Bad command-line usage detected after argument parsing (exit code 2)."""
+
+
+class InputError(Exception):
+    """A named file exists but cannot be read (exit code 3, like any other error)."""
 
 
 #: joint models selectable with ``ectype profile --joint`` (the ones that need no optional
@@ -115,14 +126,33 @@ def _partial(args: argparse.Namespace, message: str) -> int:
     return EXIT_FAILED
 
 
-def _parse_kv(items: list[str] | None, cast: Any = float) -> dict[str, Any]:
-    out: dict[str, Any] = {}
+def _parse_kv(items: list[str] | None, flag: str) -> dict[str, float]:
+    out: dict[str, float] = {}
     for item in items or []:
         if "=" not in item:
-            raise UsageError(f"expected COLUMN=VALUE, got {item!r}")
+            raise UsageError(f"{flag} expects COLUMN=NUMBER, got {item!r}")
         k, v = item.split("=", 1)
-        out[k.strip()] = cast(v)
+        out[k.strip()] = _number(v, f"{flag} {item!r}")
     return out
+
+
+def _number(text: str, where: str) -> float:
+    try:
+        return float(text)
+    except ValueError:
+        raise UsageError(f"{where}: {text.strip()!r} is not a number") from None
+
+
+def _seed(text: str) -> int:
+    """``--seed``: a whole number of 0 or more."""
+    try:
+        value = int(text)
+    except ValueError:
+        value = -1
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"invalid seed {text!r}: expected a whole number "
+                                         "of 0 or more")
+    return value
 
 
 def cmd_mutate(args: argparse.Namespace) -> int:
@@ -135,14 +165,14 @@ def cmd_mutate(args: argparse.Namespace) -> int:
         a, _, b = pair.partition(",")
         if not (a and b and val):
             raise UsageError(f"--correlation expects A,B=RHO, got {item!r}")
-        corr[(a.strip(), b.strip())] = float(val)
+        corr[(a.strip(), b.strip())] = _number(val, f"--correlation {item!r}")
     kwargs: dict[str, Any] = {k: v for k, v in {
-        "shift": _parse_kv(args.shift), "scale": _parse_kv(args.scale),
-        "mean_multiplier": _parse_kv(args.mean_multiplier),
-        "missing_rate": _parse_kv(args.missing_rate), "correlation": corr,
+        "shift": _parse_kv(args.shift, "--shift"), "scale": _parse_kv(args.scale, "--scale"),
+        "mean_multiplier": _parse_kv(args.mean_multiplier, "--mean-multiplier"),
+        "missing_rate": _parse_kv(args.missing_rate, "--missing-rate"), "correlation": corr,
     }.items() if v}
     if args.spec:
-        kwargs.update(json.loads(Path(_existing(args.spec, "spec")).read_text(encoding="utf-8")))
+        kwargs.update(_read_json(args.spec, "spec"))
     if not kwargs:
         raise UsageError("no changes requested")
     result = mutate(fp, seed=args.seed, **kwargs)
@@ -159,7 +189,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
     from ectype.scenarios import merge
 
     fps = [_load_fp(p) for p in args.fingerprints]
-    weights = [float(w) for w in args.weights.split(",")] if args.weights else None
+    weights = ([_number(w, f"--weights {args.weights!r}") for w in args.weights.split(",")]
+               if args.weights else None)
     out = merge(fps, weights, seed=args.seed).save(args.output)
     _out(f"wrote {out}")
     return EXIT_OK
@@ -168,7 +199,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
 def cmd_author(args: argparse.Namespace) -> int:
     from ectype.authoring import build_from_spec
 
-    spec = json.loads(Path(_existing(args.spec, "spec")).read_text(encoding="utf-8"))
+    spec = _read_json(args.spec, "spec")
     build: dict[str, Any] = {"seed": args.seed}
     if args.policy:
         build["policy"] = args.policy
@@ -178,14 +209,12 @@ def cmd_author(args: argparse.Namespace) -> int:
 
 
 def _tables_arg(items: list[str] | None) -> dict[str, Any]:
-    from ectype.io import read_table
-
     tables: dict[str, Any] = {}
     for item in items or []:
         name, sep, path = item.partition("=")
         if not sep:
             raise UsageError(f"--table expects NAME=PATH, got {item!r}")
-        tables[name.strip()] = read_table(_existing(path, "table"))
+        tables[name.strip()] = _read_table(path, "table")
     if not tables:
         raise UsageError("at least one --table NAME=PATH is required")
     return tables
@@ -195,7 +224,7 @@ def cmd_relational(args: argparse.Namespace) -> int:
     from ectype import relational as rel
 
     if args.rel_command == "profile":
-        schema = json.loads(Path(_existing(args.schema, "schema")).read_text(encoding="utf-8"))
+        schema = _read_json(args.schema, "schema")
         rfp = rel.RelationalProfiler(schema, policy=args.policy, seed=args.seed).fit(
             _tables_arg(args.table))
         _out(f"wrote {rfp.save(args.output)}")
@@ -246,11 +275,37 @@ def _out(text: str = "") -> None:
     sys.stdout.write(text + ("" if text.endswith("\n") else "\n"))
 
 
-def _existing(path: str, what: str = "file") -> Path:
+def _existing(path: str | Path, what: str = "file") -> Path:
+    """An input file named on the command line: missing is a usage error (exit 2); a directory
+    cannot be read (exit 3)."""
     p = Path(path)
     if not p.exists():
         raise UsageError(f"{what} not found: {path}")
+    if p.is_dir():
+        raise InputError(f"cannot read {what} {path}: it is a directory, not a file")
     return p
+
+
+def _read_table(path: str | Path, what: str) -> Any:
+    """Read an input table; a file that is not a readable table is an input error (exit 3)."""
+    from ectype.io import read_table
+
+    p = _existing(path, what)
+    try:
+        return read_table(p)
+    except (EctypeError, MemoryError):
+        raise
+    except Exception as exc:  # noqa: BLE001 - the reader's own error, named on one line
+        raise InputError(f"cannot read {what} {path}: {type(exc).__name__}: "
+                         f"{_one_line(exc)}") from exc
+
+
+def _read_json(path: str, what: str) -> Any:
+    p = _existing(path, what)
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InputError(f"cannot read {what} {path}: not valid JSON ({exc})") from exc
 
 
 def _load_fp(path: str) -> Any:
@@ -555,7 +610,6 @@ def _entity_line(group: Any) -> str:
 
 
 def cmd_profile(args: argparse.Namespace) -> int:
-    from ectype.io import read_table
     from ectype.profiler import Profiler
 
     if not 0.0 <= args.sealed_fraction <= 1.0:
@@ -580,7 +634,7 @@ def cmd_profile(args: argparse.Namespace) -> int:
         joint_options=dict(_joint_option(o) for o in args.joint_option) or None,
         effort=args.effort,
     )
-    fp = profiler.fit(read_table(src))
+    fp = profiler.fit(_read_table(src, "input"))
     out = fp.save(args.output)
     m = fp.manifest
     _out(f"wrote {out}")
@@ -625,6 +679,7 @@ def cmd_constraints(args: argparse.Namespace) -> int:
     fp = _load_fp(args.fingerprint)
     for cid in args.confirm:
         fp = fp.confirm_constraint(cid)
+    aliases = fp.constraint_aliases()
     if args.confirm:
         target = Path(args.fingerprint) if args.in_place else Path(args.output)
         _write_atomic(fp, target)
@@ -632,17 +687,28 @@ def cmd_constraints(args: argparse.Namespace) -> int:
         _out(f"wrote {target}")
     if args.list or not args.confirm:
         c = fp.manifest.constraints
+        width = max([len(a) for a in aliases.values()] + [12])
+        idw = max([len(x.id) for x in [*c.confirmed, *c.suggested]] + [6]) + 2
+
+        def name(cid: str) -> str:
+            alias = aliases.get(cid, cid)
+            stored = f"({cid})" if alias != cid else ""
+            return f"{alias:<{width}} {stored:<{idw}}"
+
         _out(f"Confirmed constraints ({len(c.confirmed)}):")
         if not c.confirmed:
             _out("  (none)")
         for x in c.confirmed:
-            _out(f"  {x.id:<12} {x.severity.value:<5} {x.enforcement.value:<10} {x.expression}")
+            _out(f"  {name(x.id)} {x.severity.value:<5} {x.enforcement.value:<10} "
+                 f"{x.expression}")
         _out(f"Suggested constraints ({len(c.suggested)}):")
         if not c.suggested:
             _out("  (none)")
         for s in c.suggested:
-            _out(f"  {s.id:<12} {s.family:<10} {s.confidence_label:<6} "
+            _out(f"  {name(s.id)} {s.family:<10} {s.confidence_label:<6} "
                  f"support={s.support} violations={s.violations}  {s.expression}")
+        if c.confirmed or c.suggested:
+            _out("(alias, then stored id; --confirm accepts either)")
     return EXIT_OK
 
 
@@ -706,12 +772,11 @@ def _sensitivity_kwargs(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
-    from ectype.io import read_table
     from ectype.validation.validator import validate
 
     fp = _load_fp(args.fingerprint)
-    syn = read_table(_existing(args.synthetic, "synthetic data"))
-    hold = read_table(_existing(args.holdout, "holdout data")) if args.holdout else None
+    syn = _read_table(args.synthetic, "synthetic data")
+    hold = _read_table(args.holdout, "holdout data") if args.holdout else None
     report = validate(fp, syn, holdout=hold, **_sensitivity_kwargs(args))
     _out(report.summary())
     if args.json:
@@ -860,11 +925,10 @@ def cmd_report(args: argparse.Namespace) -> int:
 
     source: Any = src
     if not is_fp:
-        from ectype.io import read_table
         from ectype.profiler import Profiler
 
         policy = {"policy": args.policy} if args.policy is not None else {}
-        source = Profiler(**policy, name=src.stem).fit(read_table(src))
+        source = Profiler(**policy, name=src.stem).fit(_read_table(src, "input"))
     kwargs: dict[str, Any] = {"detail": args.detail, "columns": columns, "title": args.title}
     if args.max_bytes is not None:
         kwargs["max_bytes"] = args.max_bytes
@@ -901,15 +965,89 @@ def cmd_report(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------------------------
 
 
+_NEGATIVE_NUMBER = re.compile(r"^-\d+$|^-\d*\.\d+$")
+
+
+class _Parser(argparse.ArgumentParser):
+    """An argument parser whose commands report an unknown option themselves.
+
+    Plain :mod:`argparse` hands options a command does not know back to the top-level parser,
+    which then prints the top-level usage ("unrecognized arguments"); and if a required option
+    was misspelled, it reports the missing option rather than the misspelled one. Here a command
+    (a parser without subcommands) names the unknown option, suggests the closest valid one and
+    prints its own usage.
+    """
+
+    _seen: list[str]
+
+    def _is_command(self) -> bool:
+        return not any(isinstance(a, argparse._SubParsersAction) for a in self._actions)
+
+    def _option_strings(self) -> list[str]:
+        return [o for a in self._actions for o in a.option_strings]
+
+    def _unknown_options(self, args: Sequence[str]) -> list[str]:
+        known = self._option_strings()
+        longs = [o for o in known if o.startswith("--")]
+        out: list[str] = []
+        for tok in args:
+            if tok == "--":
+                break
+            if not tok.startswith("-") or tok == "-" or _NEGATIVE_NUMBER.match(tok):
+                continue
+            name = tok.split("=", 1)[0]
+            if name in known:
+                continue
+            if name.startswith("--"):
+                if self.allow_abbrev and any(o.startswith(name) for o in longs):
+                    continue
+            elif name[:2] in known:  # a short option with its value attached: -ofile.dfp
+                continue
+            out.append(name)
+        return out
+
+    def _unknown_message(self, unknown: Sequence[str]) -> str:
+        import difflib
+
+        names = sorted(o for o in self._option_strings() if o.startswith("--"))
+        parts = []
+        for name in unknown:
+            close = difflib.get_close_matches(name, names, n=1, cutoff=0.6)
+            parts.append(f"{name} (did you mean {close[0]}?)" if close else name)
+        word = "option" if len(unknown) == 1 else "options"
+        return f"unknown {word}: {', '.join(parts)}"
+
+    def parse_known_args(self, args: Any = None, namespace: Any = None) -> Any:
+        if args is not None:
+            self._seen = list(args)
+        ns, extras = super().parse_known_args(args, namespace)
+        if extras and self._is_command():
+            unknown = self._unknown_options(extras)
+            if unknown:
+                self.error(self._unknown_message(unknown))
+            self.error(f"unrecognized arguments: {' '.join(extras)}")
+        return ns, extras
+
+    def error(self, message: str) -> NoReturn:
+        # a misspelled option is the likelier cause of any other complaint (a "missing"
+        # required option, a stray value), so it is the one reported
+        if self._is_command() and not message.startswith("unknown option"):
+            unknown = self._unknown_options(getattr(self, "_seen", []))
+            if unknown:
+                message = self._unknown_message(unknown)
+        super().error(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
+    common = _Parser(add_help=False)
     common.add_argument("--debug", action="store_true", default=argparse.SUPPRESS,
                         help="show full tracebacks on errors")
 
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog=PROG, parents=[common],
         description="Statistical fingerprinting and synthetic reconstruction for tables.",
-        epilog="exit codes: 0 ok, 1 validation failed / drift, 2 usage error, 3 library error",
+        epilog="exit codes: 0 ok, 1 a check failed, 2 usage error or missing input, 3 any "
+               "other error",
     )
     parser.add_argument("--version", action="version",
                         version=f"{PROG} {__version__} (format {FORMAT_VERSION})")
@@ -921,7 +1059,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("input", help="source table (.parquet, .csv, .arrow, ...)")
     p.add_argument("-o", "--output", required=True, help="output fingerprint (.dfp)")
     p.add_argument("--policy", choices=["strict", "standard", "research"], default="standard")
-    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--seed", type=_seed, default=0)
     p.add_argument("--sealed-fraction", type=float, default=0.3)
     p.add_argument("--name", default=None, help="dataset name (default: input file stem)")
     p.add_argument("--override", action="append", default=[], metavar="COL=TYPE[:ROLE]",
@@ -972,7 +1110,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("fingerprint")
     p.add_argument("--list", action="store_true", help="list constraints")
     p.add_argument("--confirm", action="append", default=[], metavar="ID",
-                   help="confirm a suggested constraint (repeatable)")
+                   help="confirm a suggested constraint by its alias or id (repeatable)")
     p.add_argument("-o", "--output", default=None, help="write the updated fingerprint here")
     p.add_argument("--in-place", action="store_true", help="overwrite the input fingerprint")
     p.set_defaults(func=cmd_constraints)
@@ -980,7 +1118,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("generate", parents=[common], help="generate synthetic rows")
     p.add_argument("fingerprint", help="fingerprint file (.dfp)")
     p.add_argument("--rows", type=int, required=True, help="number of rows to generate")
-    p.add_argument("--seed", type=int, default=None,
+    p.add_argument("--seed", type=_seed, default=None,
                    help="random seed (default: the seed stored in the fingerprint)")
     p.add_argument("--chunk-size", type=int, default=None,
                    help="rows per generated chunk (default: the fingerprint's setting); the "
@@ -1019,7 +1157,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", required=True)
     p.add_argument("--iterations", type=int, default=10)
     p.add_argument("--samples", type=int, default=None)
-    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--seed", type=_seed, default=0)
     p.add_argument("--tolerance-scale", type=float, default=1.0)
     p.add_argument("--time-budget", type=float, default=120.0)
     p.add_argument("--report", default=None, help="write the calibration report JSON here")
@@ -1041,7 +1179,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="number of entities (panels / entity event streams); default: as many "
                         "as in the source")
     p.add_argument("--count-policy", choices=["fixed", "natural"], default="fixed")
-    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--seed", type=_seed, default=None)
     p.set_defaults(func=cmd_timeseries)
 
     p = sub.add_parser("mutate", parents=[common], help="create a scenario fingerprint")
@@ -1053,7 +1191,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--missing-rate", action="append", metavar="COL=RATE")
     p.add_argument("--correlation", action="append", metavar="A,B=RHO")
     p.add_argument("--spec", default=None, help="JSON file with mutate() keyword arguments")
-    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--seed", type=_seed, default=0)
     p.add_argument("--allow-partial", action="store_true",
                    help="exit 0 even if a requested change is not achieved (the output is "
                         "written either way)")
@@ -1063,7 +1201,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("fingerprints", nargs="+")
     p.add_argument("-o", "--output", required=True)
     p.add_argument("--weights", default=None, help="comma-separated, e.g. 0.3,0.7")
-    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--seed", type=_seed, default=0)
     p.set_defaults(func=cmd_merge)
 
     p = sub.add_parser("author", parents=[common],
@@ -1072,7 +1210,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", required=True, help="write the fingerprint here (.dfp)")
     p.add_argument("--policy", default=None,
                    help="disclosure policy: strict, standard or research (default: the spec's)")
-    p.add_argument("--seed", type=int, default=0, help="random seed for the build (default 0)")
+    p.add_argument("--seed", type=_seed, default=0, help="random seed for the build (default 0)")
     p.set_defaults(func=cmd_author)
 
     p = sub.add_parser("relational", parents=[common], help="multi-table fingerprints (.dfpr)")
@@ -1082,14 +1220,14 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--table", action="append", metavar="NAME=PATH")
     rp.add_argument("-o", "--output", required=True)
     rp.add_argument("--policy", default="standard")
-    rp.add_argument("--seed", type=int, default=0)
+    rp.add_argument("--seed", type=_seed, default=0)
     rp.set_defaults(func=cmd_relational)
     rg = rsub.add_parser("generate", parents=[common], help="generate related tables")
     rg.add_argument("fingerprint")
     rg.add_argument("--rows", type=int, required=True, help="rows for each root table")
     rg.add_argument("-o", "--output", required=True, help="output directory")
     rg.add_argument("--format", choices=["parquet", "csv", "arrow"], default="parquet")
-    rg.add_argument("--seed", type=int, default=42)
+    rg.add_argument("--seed", type=_seed, default=42)
     rg.set_defaults(func=cmd_relational)
     rv = rsub.add_parser("validate", parents=[common], help="validate related tables")
     rv.add_argument("fingerprint")
@@ -1161,10 +1299,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise
         print(f"{PROG}: error: {_one_line(e)}", file=sys.stderr)
         return EXIT_USAGE
+    except InputError as e:
+        if debug:
+            raise
+        print(f"{PROG}: error: {_one_line(e)}", file=sys.stderr)
+        return EXIT_ERROR
     except EctypeError as e:
         if debug:
             raise
         print(f"{PROG}: error: {type(e).__name__}: {_one_line(e)}", file=sys.stderr)
+        return EXIT_ERROR
+    except OSError as e:  # a file that cannot be read or written: no traceback needed
+        if debug:
+            raise
+        where = f": {e.filename}" if e.filename else ""
+        print(f"{PROG}: error: {type(e).__name__}: {e.strerror or _one_line(e)}{where}",
+              file=sys.stderr)
         return EXIT_ERROR
     except KeyboardInterrupt:
         print(f"{PROG}: interrupted", file=sys.stderr)

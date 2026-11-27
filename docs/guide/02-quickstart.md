@@ -72,16 +72,17 @@ The profiler also infers rules that held in the sample. They are only suggestion
 confirm them (see [Profiling](04-profiling.md#suggested-constraints)):
 
 ```python
+aliases = fp.constraint_aliases()      # readable names of the stored ids
 for s in fp.suggested_constraints:
-    print(s.id, s.family, s.confidence_label, s.expression)
+    print(aliases[s.id], s.family, s.confidence_label, s.expression)
 ```
 
 ```text
-c_45fe3b3e795c identity high abs(total - quantity * unit_price) <= 0.01
-c_d0a668b474bc ordering high unit_price <= total
-c_1ffd29941d94 unique high true
-c_90195a0064af bound high quantity >= 1
-c_8af21673f976 ordering medium signup_date < last_order_date
+total_eq_quantity_times_unit_price identity high abs(total - quantity * unit_price) <= 0.01
+unit_price_le_total ordering high unit_price <= total
+customer_id_unique unique high true
+quantity_ge_1 bound high quantity >= 1
+signup_date_lt_last_order_date ordering medium signup_date < last_order_date
 ```
 
 Generation needs only the `.dfp` file, not the source data. You get exactly the number of rows
@@ -110,15 +111,16 @@ report.to_html("report.html")
 
 ```text
 Validation PASSED  fingerprint 19f9bc3d9701  policy=standard  rows=5000
-  structural   5/5 checks ok
-  constraints  1/1 hard constraints satisfied
-  calibration  44/46 passed (95.7%) (optimizer evidence only)
-  sealed       39/40 passed (97.5%) (primary evidence of fidelity)
-               0 failed beyond sampling noise (sensitivity standard, FDR q=0.05)
-  calibration - sealed pass-rate gap: -1.8 pts
-    worst calibration: bivariate.spearman:income|unit_price  d=0.08688 tol=0.06108
-    worst calibration: bivariate.spearman:age|unit_price  d=0.08874 tol=0.07828
-    worst sealed: bivariate.kendall:income|unit_price  d=0.05335 tol=0.05
+  structural   5/5 checks ok (columns, types, identifiers, row count)
+  constraints  1/1 hard constraints hold on every row
+  calibration  44/46 statistics within tolerance (95.7%); used in tuning, so not part of the result
+  sealed       39/40 statistics within tolerance (97.5%); never used in tuning: these decide the result
+               0 fail beyond sampling noise (sensitivity standard: false-discovery rate 0.05)
+  calibration minus sealed: -1.8 points (a large gap: fitted to the tuning targets, not the data)
+  furthest outside tolerance:
+    calibration  bivariate.spearman:income|unit_price  distance 0.08688, tolerance 0.06108
+    calibration  bivariate.spearman:age|unit_price  distance 0.08874, tolerance 0.07828
+    sealed       bivariate.kendall:income|unit_price  distance 0.05335, tolerance 0.05
 ```
 
 If you still have real rows that the profiler never saw, pass them as `holdout=` for an
@@ -150,8 +152,10 @@ print(drift.summary())
 ```
 
 ```text
-Drift DETECTED  19f9bc3d9701 -> 324a96f8f085  targets drifted 4/86  (sensitivity standard, FDR q=0.05)
-  column income               score=7.8 drifted=4
+Drift DETECTED  19f9bc3d9701 -> 324a96f8f085
+  4 of 86 statistics moved beyond sampling noise (sensitivity standard: false-discovery rate 0.05)
+  columns that moved most (score: how far beyond sampling noise, summed):
+    income               score 7.8, 4 statistics moved
 ```
 
 The report names `income`, and nothing else: the second snapshot is a different random sample

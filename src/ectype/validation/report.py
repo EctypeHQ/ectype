@@ -401,6 +401,8 @@ class ValidationReport(ReportShell):
     holdout: Section | None = None
     title: str = "Validation report"
     sealed_decision: dict[str, Any] | None = None
+    #: readable aliases of constraint ids, for display only (never in the JSON report)
+    constraint_aliases: dict[str, str] = field(default_factory=dict)
 
     # -- verdict -------------------------------------------------------------------------
     @property
@@ -481,6 +483,10 @@ class ValidationReport(ReportShell):
         })
 
     def summary(self) -> str:
+        """A plain-language summary for a reader who has not read the guide.
+
+        Each part says what it checked and whether it counts toward the result. The text is
+        for people; scripts should read :meth:`to_dict` (or ``ectype validate --json``)."""
         h = self.header
         lines = [
             f"Validation {'PASSED' if self.passed else 'FAILED'}"
@@ -489,37 +495,68 @@ class ValidationReport(ReportShell):
         ]
         n_bad = sum(not c.passed for c in self.structural)
         lines.append(f"  structural   {len(self.structural) - n_bad}/{len(self.structural)} "
-                     "checks ok")
+                     "checks ok (columns, types, identifiers, row count)")
         hard = [c for c in self.constraints if c.severity == "hard"]
         lines.append(f"  constraints  {len(hard) - len(self.hard_violations)}/{len(hard)} hard "
-                     "constraints satisfied")
+                     "constraints hold on every row")
+        role = {"calibration": "used in tuning, so not part of the result",
+                "sealed": "never used in tuning: these decide the result",
+                "holdout": "real rows the fit never saw (information only)"}
         for s in self.sections.values():
-            tag = {"calibration": f"({CALIBRATION_EVIDENCE})",
-                   "sealed": f"({SEALED_EVIDENCE})", "holdout": "(row-level)"}[s.name]
-            lines.append(f"  {s.name:<12} {s.n_passed}/{s.n} passed "
-                         f"({_pct(s.pass_rate)}) {tag}")
+            lines.append(f"  {s.name:<12} {s.n_passed}/{s.n} statistics within tolerance "
+                         f"({_pct(s.pass_rate)}); {role[s.name]}")
             if s.name == "sealed" and self.sealed_decision is not None:
-                d = self.sealed_decision
-                lines.append(f"  {'':<12} {len(self.sealed_failures)} failed beyond sampling "
-                             f"noise (sensitivity {d.get('sensitivity')}, "
-                             f"FDR q={d.get('q')})")
+                lines.append(f"  {'':<12} {len(self.sealed_failures)} {self._verdict_rule()}")
         gap = self.fidelity_gap["pass_rate_gap"]
         if gap is not None:
-            lines.append(f"  calibration - sealed pass-rate gap: {100 * gap:+.1f} pts")
-        for s in self.sections.values():
-            bad = [r for r in s.worst(3) if not r.passed]
-            for r in bad:
-                lines.append(f"    worst {s.name}: {r.id}  d={_fmt(r.distance)} "
-                             f"tol={_fmt(r.tolerance)}")
+            lines.append(f"  calibration minus sealed: {100 * gap:+.1f} points (a large gap: "
+                         "fitted to the tuning targets, not the data)")
+        worst = [(s.name, r) for s in self.sections.values() for r in s.worst(3)
+                 if not r.passed]
+        if worst:
+            lines.append("  furthest outside tolerance:")
+            for name, r in worst:
+                lines.append(f"    {name:<12} {r.id}  distance {_fmt(r.distance)}, "
+                             f"tolerance {_fmt(r.tolerance)}")
         if h.get("pseudonymised_columns"):
             lines.append("  pseudonymised columns (stand-in tokens, compared on their level "
                          "structure): " + ", ".join(h["pseudonymised_columns"]))
         if h.get("reference_columns"):
             lines.append("  reference keys (fresh keys, compared by group size): "
                          + ", ".join(h["reference_columns"]))
-        for reason in self.failure_reasons()[:5]:
+        for reason in self._summary_reasons()[:5]:
             lines.append(f"  ! {reason}")
         return "\n".join(lines)
+
+    def _verdict_rule(self) -> str:
+        """How the sealed verdict is named: by its sensitivity and false-discovery rate, the
+        one name this summary uses for ``q``."""
+        from ectype.fingerprint.comparison import rate_words
+
+        d = self.sealed_decision or {}
+        return f"fail beyond sampling noise ({rate_words(d.get('sensitivity'), d.get('q'))})"
+
+    def _name(self, cid: str) -> str:
+        """A constraint as shown to a reader: ``alias (id)`` when it has an alias."""
+        alias = self.constraint_aliases.get(cid)
+        return f"{alias} ({cid})" if alias and alias != cid else cid
+
+    def _summary_reasons(self) -> list[str]:
+        """:meth:`failure_reasons` in the summary's words. (``failure_reasons`` itself is part
+        of the JSON report and keeps its wording.)"""
+        reasons = [f"structural: {c.name}: {c.message}" for c in self.structural if not c.passed]
+        reasons += [f"hard constraint {self._name(c.id)} violated by {c.violations} rows"
+                    + (f" ({c.error})" if c.error else "") for c in self.hard_violations]
+        bad = self.sealed_failures
+        if bad:
+            if self.sealed_decision is None:
+                reasons.append(f"{len(bad)} of {self.sealed.n} sealed statistics outside "
+                               "tolerance")
+            else:
+                reasons.append(f"{len(bad)} of {self.sealed.n} sealed statistics fail beyond "
+                               "sampling noise: " + ", ".join(r.id for r in bad[:5])
+                               + (" ..." if len(bad) > 5 else ""))
+        return reasons
 
     def _html_body(self) -> tuple[str, str]:
         h = self.header
@@ -561,7 +598,7 @@ class ValidationReport(ReportShell):
 
         # structural + constraints
         srows = [[pill(c.passed), esc(c.name), esc(c.message)] for c in self.structural]
-        crows = [[pill(c.passed), f"<code>{esc(c.id)}</code>", f"<code>{esc(c.expression)}</code>",
+        crows = [[pill(c.passed), f"<code>{esc(self._name(c.id))}</code>", f"<code>{esc(c.expression)}</code>",
                   esc(c.severity), str(c.violations), _pct(c.violation_rate), esc(c.error or "")]
                  for c in self.constraints]
         parts.append('<section class="card"><h2>Structure</h2>'

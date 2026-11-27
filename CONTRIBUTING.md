@@ -32,3 +32,30 @@ uv run mypy
 - **Evidence:** fidelity claims must come from sealed targets or a real holdout, never from
   calibration targets.
 - **Polars only** internally; convert other formats at the edges in `ectype.io`.
+
+## Deprecating a name, parameter or option
+
+Anything public that is removed or renamed keeps working, with a warning, for at least one minor
+release. Use the helpers in `ectype._deprecation`; do not write the warning by hand.
+
+```python
+from ectype._deprecation import deprecated, renamed_parameter, warn_renamed_option
+
+@deprecated(since="0.2", removed_in="0.3", instead="ectype.report")
+def old_report(fp): ...
+
+def fit(data, **kwargs):
+    renamed_parameter(kwargs, "dataset_name", "name", since="0.2", removed_in="0.3",
+                      where="ectype.fit")
+    ...
+```
+
+- `since` is the first release whose users see the warning, `removed_in` the planned release
+  that removes the old form. The helpers refuse a `removed_in` that is not at least one minor
+  release after `since`.
+- For a renamed command-line option, keep the old spelling as an alias in the parser and call
+  `warn_renamed_option("--old", "--new", since=..., removed_in=..., command="generate")` when it
+  was used.
+- The warning is an `EctypeDeprecationWarning` (a `FutureWarning`, so users see it by default).
+  Test that the old form still works and warns (`pytest.warns(EctypeDeprecationWarning)`).
+- Add the deprecation to `CHANGELOG.md` under "Deprecations", with the release that removes it.

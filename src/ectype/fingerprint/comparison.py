@@ -143,6 +143,16 @@ def sensitivity_label(sensitivity: str | float) -> str:
     return f"q={q:g}"
 
 
+def rate_words(sensitivity: str | None, q: float | None) -> str:
+    """How a printed summary names the decision rule: ``sensitivity standard: false-discovery
+    rate 0.05``, or only the rate when it was given as a number. The one name the summaries
+    use for ``q``."""
+    rate = f"false-discovery rate {q:g}" if isinstance(q, (int, float)) else ""
+    if sensitivity and sensitivity in SENSITIVITY:
+        return f"sensitivity {sensitivity}: {rate}" if rate else f"sensitivity {sensitivity}"
+    return rate or f"sensitivity {sensitivity}"
+
+
 def _categories(fp: Fingerprint, column: str) -> list[str] | None:
     """Stored category labels of ``column`` (from its categorical marginal), or None."""
     spec = fp.manifest.model.marginals.get(column)
@@ -510,18 +520,19 @@ class DriftReport(ReportShell):
         })
 
     def summary(self) -> str:
+        """A plain-language summary for a reader who has not read the guide. The text is for
+        people; scripts should read :meth:`to_dict` (or ``ectype compare --json``)."""
         h = self.header
         n, nd = len(self.targets), len(self.drifted_targets)
-        verdict = ("DETECTED" if self.drifted else
-                   "INCONCLUSIVE" if self.inconclusive else "none")
-        lines = [f"Drift {verdict}"
-                 f"  {str(h.get('a_hash', ''))[:12]} -> {str(h.get('b_hash', ''))[:12]}"
-                 f"  targets drifted {nd}/{n}"
-                 f"  (sensitivity {self.sensitivity}, FDR q={self.q:g})"
-                 + (f"  errors {len(self.errors)}" if self.errors else "")]
+        verdict = ("Drift DETECTED" if self.drifted else
+                   "Drift INCONCLUSIVE" if self.inconclusive else "No drift found")
+        lines = [f"{verdict}  {str(h.get('a_hash', ''))[:12]} -> "
+                 f"{str(h.get('b_hash', ''))[:12]}",
+                 f"  {nd} of {n} statistics moved beyond sampling noise "
+                 f"({rate_words(self.sensitivity, self.q)})"]
         if self.errors:
-            lines.append(f"  ! {len(self.errors)} matched target(s) could not be compared; "
-                         "the comparison is inconclusive:")
+            lines.append(f"  ! {len(self.errors)} statistic(s) could not be compared, so the "
+                         "comparison is inconclusive:")
             for e in self.errors[:5]:
                 lines.append(f"    {e['id']}: {e['error']}")
             if len(self.errors) > 5:
@@ -531,22 +542,32 @@ class DriftReport(ReportShell):
             if s[key]:
                 lines.append(f"  columns {label}: {', '.join(s[key])}")
         for c, v in s["type_changes"].items():
-            lines.append(f"  type change {c}: {v['a']} -> {v['b']}")
+            lines.append(f"  type of {c} changed: {v['a']} -> {v['b']}")
         for c, v in s["role_changes"].items():
-            lines.append(f"  role change {c}: {v['a']} -> {v['b']}")
+            lines.append(f"  role of {c} changed: {v['a']} -> {v['b']}")
         for c, v in s["category_changes"].items():
-            lines.append(f"  categories {c}: +{v['added']} -{v['removed']}")
+            lines.append(f"  categories of {c}: {v['added']} added, {v['removed']} removed")
         if s.get("pseudonymised"):
             lines.append("  pseudonymised columns (tokens differ between fingerprints; compared "
                          "by level-frequency profile): " + ", ".join(s["pseudonymised"]))
         for w in self.policy_warnings:
             lines.append(f"  ! {w}")
-        for e in self.column_ranking()[:5]:
-            lines.append(f"  column {e['column']:<20} score={e['score']:.3g} "
-                         f"drifted={e['n_drifted']} {'/'.join(e['schema'])}")
-        for e in self.pair_ranking()[:5]:
-            lines.append(f"  pair   {' x '.join(e['columns']):<30} score={e['score']:.3g} "
-                         f"drifted={e['n_drifted']}")
+        cols = self.column_ranking()[:5]
+        if cols:
+            lines.append("  columns that moved most (score: how far beyond sampling noise, "
+                         "summed):")
+            for e in cols:
+                k = e["n_drifted"]
+                schema = f", schema: {', '.join(e['schema'])}" if e["schema"] else ""
+                lines.append(f"    {e['column']:<20} score {e['score']:.3g}, {k} "
+                             f"statistic{'' if k == 1 else 's'} moved{schema}")
+        pairs = self.pair_ranking()[:5]
+        if pairs:
+            lines.append("  pairs that moved most:")
+            for e in pairs:
+                k = e["n_drifted"]
+                lines.append(f"    {' x '.join(e['columns']):<30} score {e['score']:.3g}, {k} "
+                             f"statistic{'' if k == 1 else 's'} moved")
         return "\n".join(lines)
 
     def _html_body(self) -> tuple[str, str]:

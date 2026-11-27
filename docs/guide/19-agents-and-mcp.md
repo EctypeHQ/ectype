@@ -160,12 +160,12 @@ print(ectype.validate(fp, df).summary())
 
 ```text
 Validation PASSED  fingerprint ce45b36a45c0  policy=standard  rows=5000
-  structural   5/5 checks ok
-  constraints  2/2 hard constraints satisfied
-  calibration  43/43 passed (100.0%) (optimizer evidence only)
-  sealed       40/40 passed (100.0%) (primary evidence of fidelity)
-               0 failed beyond sampling noise (sensitivity standard, FDR q=0.05)
-  calibration - sealed pass-rate gap: +0.0 pts
+  structural   5/5 checks ok (columns, types, identifiers, row count)
+  constraints  2/2 hard constraints hold on every row
+  calibration  43/43 statistics within tolerance (100.0%); used in tuning, so not part of the result
+  sealed       40/40 statistics within tolerance (100.0%); never used in tuning: these decide the result
+               0 fail beyond sampling noise (sensitivity standard: false-discovery rate 0.05)
+  calibration minus sealed: +0.0 points (a large gap: fitted to the tuning targets, not the data)
 ```
 
 On the command line, the same spec as a JSON file:

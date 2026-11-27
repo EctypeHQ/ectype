@@ -906,7 +906,7 @@ class _Table:
                 # the coincidence guard: shuffle the total (or the most variable part)
                 idx = np.flatnonzero(active)
                 moved = total if total is not None else int(
-                    parts[int(np.argmax(self.X[np.ix_(idx, list(parts))].std(axis=0)))])
+                    parts[int(np.argmax(self.X[np.ix_(idx, np.asarray(parts, dtype=np.intp))].std(axis=0)))])
                 perm = rng.permutation(idx)
                 delta = self.X[perm, moved] - self.X[idx, moved]
                 shifted = resid[idx] + (delta if total is not None else -delta)
@@ -1601,7 +1601,7 @@ class _Planner:
                     t.n, float(rel.constant or 0))
                 ok = np.isfinite(tot) & (tot > 0)
                 with np.errstate(invalid="ignore", divide="ignore"):
-                    mean = (t.X[np.ix_(ok, rel.parts)] / tot[ok, None]).mean(axis=0) \
+                    mean = (t.X[np.ix_(ok, np.asarray(rel.parts, dtype=np.intp))] / tot[ok, None]).mean(axis=0) \
                         if ok.any() else np.ones(len(parts))
                 fallback = [max(coarsen(float(x), self.policy), 0.0) for x in mean]
         else:

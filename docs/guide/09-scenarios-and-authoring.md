@@ -398,7 +398,7 @@ when you need an integer dtype.
 | `columns` | A list of column entries, or a mapping `{name: entry}`. |
 | `correlations` | `[{"columns": [a, b], "rho": r}]` or `[a, b, r]`. Rank (Spearman) correlations by default; add `"method": "latent"` to set the copula correlation directly. |
 | `constraints` | Expression strings, or `{"id", "expression"}` dicts. |
-| `derived` | `{"col": "expression"}`, or a list of `{"column", "expression"}` dicts. |
+| `derived` | `{"col": "expression"}`, or a list of `{"column", "expression"}` dicts (optional keys `dtype`, `logical_type` and `decimals`). A float column computed by `+`, `-` and `*` from columns with known decimals and number literals is rounded to the decimals its exact result has (`price * quantity` with prices in cents gives cents, so 19.31 × 3 is 57.93 rather than 57.92999999999999); `decimals` sets the rounding yourself. A division, or an expression already wrapped in `round(...)`, is kept as written. |
 | `missing` | `{"col": rate}`, an alternative to the per-column `missing`. |
 | `build` | `policy`, `n_reference` (rows used to measure targets, default 10,000) and `seed`. |
 

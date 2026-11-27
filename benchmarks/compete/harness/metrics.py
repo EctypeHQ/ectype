@@ -176,7 +176,12 @@ def quality(real: pd.DataFrame, syn: pd.DataFrame, kinds: dict[str, str]) -> dic
 
 
 def detection(real: pd.DataFrame, syn: pd.DataFrame, kinds: dict[str, str], seed: int,
-              threads: int) -> dict[str, Any]:
+              threads: int, *, all_columns: bool = False,
+              score_columns: bool = True) -> dict[str, Any]:
+    """Classifier AUC (mean and spread over the folds) and the columns a one-feature
+    classifier separates best. ``all_columns=True`` adds ``column_aucs``: every scored column
+    as ``[name, auc]``, best separated first (the development set records the whole list).
+    ``score_columns=False`` skips the one-feature classifiers (no column fields)."""
     from lightgbm import LGBMClassifier
     from sklearn.metrics import roc_auc_score
     from sklearn.model_selection import StratifiedKFold
@@ -197,15 +202,28 @@ def detection(real: pd.DataFrame, syn: pd.DataFrame, kinds: dict[str, str], seed
                              verbose=-1)
         clf.fit(X.iloc[tr], y[tr])
         aucs.append(roc_auc_score(y[te], clf.predict_proba(X.iloc[te])[:, 1]))
-    return {"detection_auc": float(np.mean(aucs)), "detection_auc_sd": float(np.std(aucs)),
-            "detection_n": int(n),
-            "detectable_columns": _column_detectability(Xr, Xs, cols, seed, threads)}
+    out: dict[str, Any] = {
+        "detection_auc": float(np.mean(aucs)), "detection_auc_sd": float(np.std(aucs)),
+        "detection_n": int(n)}
+    if not score_columns:
+        return out
+    scores = _column_scores(Xr, Xs, cols, seed, threads)
+    out["detectable_columns"] = _column_text(scores)
+    if all_columns:
+        out["column_aucs"] = [[c, a] for a, c in scores]
+    return out
 
 
-def _column_detectability(Xr: pd.DataFrame, Xs: pd.DataFrame, cols: list[str], seed: int,
-                          threads: int, top: int = 3) -> str:
+def _column_text(scores: list[tuple[float, str]], top: int = 3) -> str:
     """Diagnostic only (not ranked): the ``top`` columns a one-feature LightGBM separates
     best (3-fold CV ROC AUC), e.g. ``"PAY_AMT2 0.78; PAY_AMT1 0.78; PAY_AMT3 0.77"``."""
+    return "; ".join(f"{c} {a:.2f}" for a, c in scores[:top])
+
+
+def _column_scores(Xr: pd.DataFrame, Xs: pd.DataFrame, cols: list[str], seed: int,
+                   threads: int) -> list[tuple[float, str]]:
+    """``(auc, column)`` for every column a one-feature LightGBM can be scored on (3-fold CV
+    ROC AUC), best separated first."""
     from lightgbm import LGBMClassifier
     from sklearn.model_selection import cross_val_score
 
@@ -221,7 +239,7 @@ def _column_detectability(Xr: pd.DataFrame, Xs: pd.DataFrame, cols: list[str], s
             continue
         scores.append((auc, c))
     scores.sort(reverse=True)
-    return "; ".join(f"{c} {a:.2f}" for a, c in scores[:top])
+    return scores
 
 
 # ---------------------------------------------------------------------------------- utility

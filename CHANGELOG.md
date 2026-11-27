@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.1.1 (2026-11-27)
+
+A patch release: clearer messages, consistent exit codes, readable constraint names and one
+authoring fix. Fitting and generation are unchanged: the same data, settings and seed give the
+same model and the same rows as 0.1.0.
+
+### Fixes
+- A computed column in an authored spec (`"derived": {"total": "price * quantity"}`) no longer
+  shows float noise such as 57.92999999999999: a float column computed by `+`, `-` and `*` from
+  columns with known decimals is rounded to the decimals of its exact result (57.93). Values
+  that were already exact are unchanged; divisions and expressions you round yourself are kept
+  as written; a derived entry's new `decimals` key sets the rounding. Fingerprints fitted from
+  data are not affected.
+- The summary printed by `ectype validate` (and `ValidationReport.summary()`) is written for a
+  reader who has not read the guide: each section says what it checked and whether it decides
+  the result, distances and tolerances are spelled out, and the sealed verdict names its
+  false-discovery rate as such (it was "FDR q"). Only the printed text changed: the JSON
+  report, including its keys and `failure_reasons`, is as before.
+- The type check (`mypy`) is clean on Python 3.11 as well as 3.12; continuous integration now
+  runs it on every supported Python version.
+- A misspelled option (`ectype generate fp.dfp --rows 10 --sed 3`) is now reported by the
+  command itself: its usage, the unknown option and the closest valid one ("did you mean
+  --seed?"), instead of the top-level usage. A misspelled required option is named as such
+  rather than reported as missing. The exit code is still 2.
+- Exit codes follow one rule in every command (guide page 14): 2 for a usage error or an input
+  file that does not exist, 3 for anything else that goes wrong. Two cases changed: a bad option
+  value found after parsing (`--seed -1`, `--shift amount=abc`, `--weights a,b`,
+  `--correlation a,b=high`) now exits 2 instead of 3. An input that exists but cannot be read
+  (a directory, a file that is not a valid table or JSON spec) or an output that cannot be
+  written still exits 3, now with a one-line message that names the file instead of an internal
+  error asking for `--debug`.
+- Constraints have readable aliases derived from their rules: `start <= end` is
+  `start_le_end`, the suggested identity `abs(total - price * quantity) <= 0.01` is
+  `total_eq_price_times_quantity`. `ectype constraints` lists each constraint by its alias with
+  the stored id in brackets, the profile report and the validation summary show them, and
+  `--confirm` and `Fingerprint.confirm_constraint` accept an alias or an id
+  (`Fingerprint.constraint_aliases()` and `constraint_id()` give the mapping). Nothing stored
+  changes: the ids stay as they were, fingerprints from 0.1.0 get aliases too, and the JSON
+  outputs still use the ids (the profile report's JSON gains an `alias` field).
+- The summary printed by `ectype compare` (and `DriftReport.summary()`) uses the same plain
+  wording: "4 of 86 statistics moved beyond sampling noise (sensitivity standard:
+  false-discovery rate 0.05)", then the columns and pairs that moved most with their score and
+  the number of statistics that moved. "No drift found" replaces "Drift none". Only the printed
+  text changed; the JSON report is as before.
+
 ## 0.1.0 (2026-11-27)
 
 The first public release of Ectype: a Python library and command-line tool that learns a

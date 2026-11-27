@@ -1488,13 +1488,22 @@ class _Builder:
             self.guard(f"model.calendars[{i}]", one)
 
     def read_constraints(self) -> None:
+        from ectype.fingerprint.aliases import constraint_aliases
+
         st = self.view.structure
         cons = self.expect_dict("constraints", _get(self.m, "constraints"))
+        every = [c for key in ("confirmed", "suggested")
+                 for c in (_get(cons, key) or []) if isinstance(c, Mapping)]
+        try:
+            aliases = constraint_aliases(every)
+        except Exception:  # noqa: BLE001 - a malformed entry: show the ids
+            aliases = {}
         for c in self.expect_list("constraints.confirmed", _get(cons, "confirmed")):
             if not isinstance(c, Mapping):
                 continue
             st.confirmed.append(v.Constraint(
-                id=_s(_get(c, "id")), expression=_text(_get(c, "expression")),
+                id=_s(_get(c, "id")), alias=aliases.get(_s(_get(c, "id")), ""),
+                expression=_text(_get(c, "expression")),
                 status="confirmed", description=_text(_get(c, "description")),
                 enforcement=_s(_get(c, "enforcement"))))
         sugg = [c for c in self.expect_list("constraints.suggested", _get(cons, "suggested"))
@@ -1506,7 +1515,8 @@ class _Builder:
         for i in order[:MAX_SUGGESTED]:
             c = sugg[i]
             st.suggested.append(v.Constraint(
-                id=_s(_get(c, "id")), expression=_text(_get(c, "expression")),
+                id=_s(_get(c, "id")), alias=aliases.get(_s(_get(c, "id")), ""),
+                expression=_text(_get(c, "expression")),
                 status="suggested", family=_s(_get(c, "family")),
                 description=_text(_get(_d(_get(c, "evidence")), "description")),
                 confidence=_s(_get(c, "confidence_label")), support=_int(_get(c, "support")),

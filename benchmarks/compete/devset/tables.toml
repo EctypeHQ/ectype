@@ -1,0 +1,188 @@
+# The development set: 30 public tables, by path relative to the data root.
+#
+# The data root is ECTYPE_DEVSET_ROOT (or `run.py devset run --root`). No data lives in the
+# repository. `bytes` and `sha256` identify the exact file the results were measured on;
+# `run` refuses a file whose size differs, `run.py devset tables --verify` checks the hashes.
+# `source` is the publisher's page for the dataset. `comment_prefix` (optional): CSV/TSV lines
+# starting with it are skipped. Order is the run order.
+
+[[table]]
+path = "time-and-linked/ghcn-daily-nyc-central-park/USW00094728.csv"
+bytes = 17847980
+sha256 = "759c4d69753cbc9c605d970de3c2598c7a8bcd951e241e0b023d4884aab7e647"
+source = "https://www.ncei.noaa.gov/products/land-based-station/global-historical-climatology-network-daily"
+
+[[table]]
+path = "health-finance/hmda-de-2022/hmda_2022_de.csv"
+bytes = 23662513
+sha256 = "87d85599f609f8741349f77b5aae5c64dba7d6555e3319ec581e370838ff3c73"
+source = "https://ffiec.cfpb.gov/data-browser/"
+
+[[table]]
+path = "small-survey-text/acs2022-pums-vermont/psam_p50.csv"
+bytes = 4799771
+sha256 = "1588c23524827f039772c158f8467cc05999a829fe30e007f62613a8e81af341"
+source = "https://www.census.gov/programs-surveys/acs/microdata.html"
+
+[[table]]
+path = "small-survey-text/hps-dec2024-puf/repwgt_puf_DECEMBER2024.csv"
+bytes = 27955042
+sha256 = "3fec6d90b56bbb2c6ca22f6556861c3e3a18459f98137c524761fc488f022ac8"
+source = "https://www.census.gov/programs-surveys/household-pulse-survey/data/datasets.2024.html"
+
+[[table]]
+path = "small-survey-text/hps-dec2024-puf/HPS_DECEMBER2024_PUF.csv"
+bytes = 4906162
+sha256 = "625cebf6d1da4dbd886311d3ab34eda2a8c94e7e50bd2870f88aca2b1c21bc43"
+source = "https://www.census.gov/programs-surveys/household-pulse-survey/data/datasets.2024.html"
+
+[[table]]
+path = "small-survey-text/acs2022-pums-vermont/psam_h50.csv"
+bytes = 2297259
+sha256 = "d058bf8c69ec5ed8b63b30db1958f879e7a0746bbdf5bbe9ac700c7bcd7d92fa"
+source = "https://www.census.gov/programs-surveys/acs/microdata.html"
+
+[[table]]
+path = "health-finance/cms-hospital-cost-report-2024/CostReport_2024_Final.csv"
+bytes = 4153389
+sha256 = "bde32414133a7b4ae0bb092654f805ad9d20335764cb4f91feeb4ca129c4e782"
+source = "https://data.cms.gov/provider-compliance/cost-report/hospital-provider-cost-report"
+
+[[table]]
+path = "time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv"
+bytes = 243337180
+sha256 = "3d26a67c290b5356c4fdbb5ec7412ed82eecd0a89084b431d5ee44c801482816"
+source = "https://www.transtats.bts.gov/DatabaseInfo.asp?QO_VQ=EFD"
+
+[[table]]
+path = "operational-records/batonrouge-purchase-orders/batonrouge-purchase-orders.csv"
+bytes = 164925571
+sha256 = "1f1b20b1152e21cec6dc049cb202024d1d603fc5b951b910e7f4f256fdccc311"
+source = "https://data.brla.gov/d/2ung-w7t4"
+
+[[table]]
+path = "small-survey-text/census-county-agesex-2023/cc-est2023-agesex-all.csv"
+bytes = 7268062
+sha256 = "b1d1e44d57372e17e98362b4fa51a3a3550bc6def53051d33e6d3e7041c6c48c"
+source = "https://www.census.gov/data/tables/time-series/demo/popest/2020s-counties-detail.html"
+
+[[table]]
+path = "health-finance/cfpb-complaints-2023q1/complaints_2023q1.csv"
+bytes = 96757626
+sha256 = "f131b02e0864fa91e95c27f3bb8b33a04255c831ff3df0ad6243f3567531b339"
+source = "https://www.consumerfinance.gov/data-research/consumer-complaints/"
+
+[[table]]
+path = "health-finance/cms-inpatient-drg-2024/MUP_INP_RY26_P03_V10_DY24_PrvSvc.csv"
+bytes = 37976130
+sha256 = "2ab6da15be4cd47c4ecc05e0f54545e4493ee4eea58df626d1aa2e6b19b65e0d"
+source = "https://data.cms.gov/provider-summary-by-type-of-service/medicare-inpatient-hospitals/medicare-inpatient-hospitals-by-provider-and-service"
+
+[[table]]
+path = "health-finance/cms-physician-hcpcs-geo-2024/MUP_PHY_R26_P05_V10_D24_Geo.csv"
+bytes = 42078094
+sha256 = "c26956788333d03c0080017121c19e8e4d9990e9fa8ff385d7e1a2849c45074a"
+source = "https://data.cms.gov/provider-summary-by-type-of-service/medicare-physician-other-practitioners/medicare-physician-other-practitioners-by-geography-and-service"
+
+[[table]]
+path = "health-finance/fdic-failed-banks/failures.csv"
+bytes = 580449
+sha256 = "90f7a4a808a338f8f0b29b93905e4b1086690dbefe11643ec4ae7ac95f0d82d7"
+source = "https://banks.data.fdic.gov/"
+
+[[table]]
+path = "health-finance/sba-7a-loans/FOIA_7a_FY2020_Present_asof_260930.csv"
+bytes = 188484797
+sha256 = "b56194df6da2c22c318fcfc9f8f087152bc54e2be391c4cc70316514c37ef8e6"
+source = "https://data.sba.gov/dataset/7a-504-foia"
+
+[[table]]
+path = "operational-records/la-parking-citations-2025q1/la-parking-citations-2025q1.csv"
+bytes = 117738225
+sha256 = "45bf42086c34938965e9792802bbbc707208cf204ccc15b22dbe06f0ac0d66b3"
+source = "https://data.lacity.org/d/4f5p-udkv"
+
+[[table]]
+path = "operational-records/montgomery-food-inspections/montgomery-food-inspections.csv"
+bytes = 152084580
+sha256 = "e80602404c5baef5b948b06792f442a96850be6f679c88e63cb10e9035afb2ca"
+source = "https://data.montgomerycountymd.gov/d/dkrp-gr48"
+
+[[table]]
+path = "operational-records/seattle-code-complaints/seattle-code-complaints.csv"
+bytes = 117430733
+sha256 = "de3a0ec3c279aad58495d97a3e71d9ba3205508cff0183065980c64fb263e58e"
+source = "https://data.seattle.gov/d/ez4a-iug7"
+
+[[table]]
+path = "operational-records/sf-311-cases-2023q1/sf-311-cases-2023q1.csv"
+bytes = 120002430
+sha256 = "5b6c3020b4c4e9ed3d3ddeaa5c28c84d8845d32a08b0de70bc34360f4a77a65c"
+source = "https://data.sfgov.org/d/vw6y-z8j6"
+
+[[table]]
+path = "operational-records/sf-fire-ems-calls-2023h1/sf-fire-ems-calls-2023h1.csv"
+bytes = 93354784
+sha256 = "97feff9bf4c9106f83a2523e62bf4d3e42395d8cfcf2facd5b2f8ce46240d2f2"
+source = "https://data.sfgov.org/d/nuek-vuh3"
+
+[[table]]
+path = "operational-records/sf-registered-businesses/sf-registered-businesses.csv"
+bytes = 145358199
+sha256 = "c047df831e3862b3be64c6109046bff69bb96de79d97e434ebecbd4badbd948c"
+source = "https://data.sfgov.org/d/g8m3-pdis"
+
+[[table]]
+path = "small-survey-text/ct-nursing-facility-registry/Nursing_Facility_Registry.csv"
+bytes = 789582
+sha256 = "29493bf7066cd93fa10bc653d63dc9943f8d2e4f0cc58c070e5dd783a7877238"
+source = "https://data.ct.gov/d/rm6f-b9qj"
+
+[[table]]
+path = "small-survey-text/ct-tax-revenue-by-month/Tax_Revenue_by_Month.csv"
+bytes = 81036
+sha256 = "b06538e31981b9a161a6c4c489194d7051902b7f79aeee7e38729ce2993b4614"
+source = "https://data.ct.gov/d/aagd-92m2"
+
+[[table]]
+path = "small-survey-text/nhtsa-complaints-slice/nhtsa_complaints_ldate2024.csv"
+bytes = 80381349
+sha256 = "3f3031afc8f1614de5846d4b54752f029ade56a343a5553ba099946ad93902cb"
+source = "https://www.nhtsa.gov/nhtsa-datasets-and-apis"
+
+[[table]]
+path = "time-and-linked/bls-laus-states-monthly/la.data.3.AllStatesS.tsv"
+bytes = 10401200
+sha256 = "b8c6981778c38781d1b5a238c09b36c37dc186ab2995180d1b3afafb6ac4c2b6"
+source = "https://www.bls.gov/lau/"
+
+[[table]]
+path = "time-and-linked/bls-laus-states-monthly/la.series.tsv"
+bytes = 4086542
+sha256 = "d36fec4341b67e6a2e9ed8f4745b0dea6204accebf267546ca411a8684d72321"
+source = "https://www.bls.gov/lau/"
+
+[[table]]
+path = "time-and-linked/bts-ontime-2023-01/L_AIRPORT_ID.csv"
+bytes = 332844
+sha256 = "cff27be77b3da705cdce87fbfe6c07d93087468d5aa0d139bb816f637e97137d"
+source = "https://www.transtats.bts.gov/DatabaseInfo.asp?QO_VQ=EFD"
+
+[[table]]
+path = "time-and-linked/epa-aqs-daily-pm25-2023/daily_88101_2023.csv"
+bytes = 319126720
+sha256 = "26356e9f4d71b42503f7e60627686fb22712e249b7e5cffb70962757fd0d9838"
+source = "https://aqs.epa.gov/aqsweb/airdata/download_files.html"
+
+[[table]]
+path = "time-and-linked/noaa-mauna-loa-co2-monthly/co2_mm_mlo.csv"
+comment_prefix = "#"     # the file opens with 40 lines of notes
+bytes = 38821
+sha256 = "163cadae3baa6dec7d3ae066108b50d1018a78447b1b6fc2b6e3936465549d16"
+source = "https://gml.noaa.gov/ccgg/trends/data.html"
+
+[[table]]
+path = "time-and-linked/usgs-earthquakes-2023/usgs_m2p5_2023.csv"
+bytes = 5182531
+sha256 = "f5695c56c6464b5fc9a860c536f968c316618fd21a24b6fb9ecedf90c2dc16e2"
+source = "https://earthquake.usgs.gov/fdsnws/event/1/"

@@ -700,6 +700,7 @@ def validate(fp: Fingerprint, synthetic: Any, *, holdout: Any = None, seed: int 
         sealed=sealed,
         holdout=hold_sec,
         sealed_decision=decision,
+        constraint_aliases=fp.constraint_aliases(),
     )
 
 

@@ -398,6 +398,8 @@ class Constraint:
     support: int | None = None
     violations: int | None = None
     enforcement: str = ""
+    #: readable alias of the id, derived from the rule (``ectype.fingerprint.aliases``)
+    alias: str = ""
 
 
 @dataclass

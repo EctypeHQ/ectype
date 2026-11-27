@@ -41,22 +41,23 @@ print(report.summary())
 
 ```text
 Validation FAILED  fingerprint 0ded67a9ceef  policy=standard  rows=2000
-  structural   5/5 checks ok
-  constraints  0/0 hard constraints satisfied
-  calibration  24/26 passed (92.3%) (optimizer evidence only)
-  sealed       24/29 passed (82.8%) (primary evidence of fidelity)
-               4 failed beyond sampling noise (sensitivity standard, FDR q=0.05)
-  holdout      51/57 passed (89.5%) (row-level)
-  calibration - sealed pass-rate gap: +9.5 pts
-    worst calibration: bivariate.correlation_ratio:plan|lifetime_spend  d=0.08759 tol=0.05
-    worst calibration: univariate.mean_std:lifetime_spend  d=0.09781 tol=0.06086
-    worst sealed: univariate.tail:lifetime_spend  d=0.1288 tol=0.05
-    worst sealed: bivariate.pearson:monthly_fee|lifetime_spend  d=0.1142 tol=0.05
-    worst sealed: bivariate.mutual_info:monthly_fee|lifetime_spend  d=0.05517 tol=0.05
-    worst holdout: multivariate.c2st:*  d=0.1895 tol=0.05
-    worst holdout: bivariate.pearson:monthly_fee|lifetime_spend  d=0.1447 tol=0.06124
-    worst holdout: bivariate.correlation_ratio:plan|lifetime_spend  d=0.1193 tol=0.06124
-  ! 4 of 29 sealed targets failed beyond sampling noise (sensitivity standard, FDR q=0.05): univariate.tail:lifetime_spend, bivariate.pearson:monthly_fee|lifetime_spend, bivariate.mutual_info:monthly_fee|lifetime_spend, bivariate.mutual_info:plan|lifetime_spend
+  structural   5/5 checks ok (columns, types, identifiers, row count)
+  constraints  0/0 hard constraints hold on every row
+  calibration  24/26 statistics within tolerance (92.3%); used in tuning, so not part of the result
+  sealed       24/29 statistics within tolerance (82.8%); never used in tuning: these decide the result
+               4 fail beyond sampling noise (sensitivity standard: false-discovery rate 0.05)
+  holdout      51/57 statistics within tolerance (89.5%); real rows the fit never saw (information only)
+  calibration minus sealed: +9.5 points (a large gap: fitted to the tuning targets, not the data)
+  furthest outside tolerance:
+    calibration  bivariate.correlation_ratio:plan|lifetime_spend  distance 0.08759, tolerance 0.05
+    calibration  univariate.mean_std:lifetime_spend  distance 0.09781, tolerance 0.06086
+    sealed       univariate.tail:lifetime_spend  distance 0.1288, tolerance 0.05
+    sealed       bivariate.pearson:monthly_fee|lifetime_spend  distance 0.1142, tolerance 0.05
+    sealed       bivariate.mutual_info:monthly_fee|lifetime_spend  distance 0.05517, tolerance 0.05
+    holdout      multivariate.c2st:*  distance 0.1895, tolerance 0.05
+    holdout      bivariate.pearson:monthly_fee|lifetime_spend  distance 0.1447, tolerance 0.06124
+    holdout      bivariate.correlation_ratio:plan|lifetime_spend  distance 0.1193, tolerance 0.06124
+  ! 4 of 29 sealed statistics fail beyond sampling noise: univariate.tail:lifetime_spend, bivariate.pearson:monthly_fee|lifetime_spend, bivariate.mutual_info:monthly_fee|lifetime_spend, bivariate.mutual_info:plan|lifetime_spend
 ```
 
 This report fails, and it is a useful one to learn from. `lifetime_spend` is roughly
@@ -67,6 +68,8 @@ of 29 sealed targets pass, and the one failure beyond sampling noise is the tail
 `lifetime_spend`. The [common failure patterns](#common-failure-patterns) below list what
 helps in other cases.)
 
+In the summary, each target is called a statistic: one measured property of the table, such
+as a column's tail or the correlation of two columns, with its id (`univariate.tail:lifetime_spend`).
 The report has five parts:
 
 | Section | What it checks | Effect on `report.passed` |
@@ -123,7 +126,7 @@ Every target stores its own tolerance, set at fit time:
 
 A target passes when the distance between the synthetic value and the stored value is at most
 its tolerance. Small tables have noisier statistics and therefore wider tolerances; the
-`d=… tol=…` pairs in the summary show both numbers. For the holdout section, tolerances are
+summary's "furthest outside tolerance" lines show both numbers. For the holdout section, tolerances are
 rescaled for the holdout's size, and never made tighter than the stored ones.
 
 To look at individual targets:
@@ -158,9 +161,14 @@ pass. The verdict corrects for that, while the per-target `passed` flags keep th
    of categories minus one), not zero, so a 5,000-row source and a million generated rows
    differ by about that much without anything being wrong. A real association that the
    generated rows lose is still reported.
-2. The Benjamini-Hochberg procedure runs over all sealed targets at a false-discovery rate `q`.
-   The sealed section fails when it rejects any target. A target that could not be measured (a
-   missing column or a metric error) always fails.
+2. The Benjamini-Hochberg procedure runs over all sealed targets at a chosen false-discovery
+   rate, written `q` in `report.sealed_decision` and in the JSON report. The sealed section fails
+   when it rejects any target. A target that could not be measured (a missing column or a
+   metric error) always fails.
+
+In `report.sealed_decision`, `p_values` holds each sealed target's p-value as computed in
+step 1 (not adjusted), and `p_cut` the largest p-value that the procedure still rejects; a
+failed target whose p-value is at most `p_cut` fails beyond sampling noise.
 
 Calibration and holdout targets do not take part: they stay informational. With the standard
 setting, a fresh real sample of the source population fails validation in about 1 run in 20 or
@@ -186,7 +194,7 @@ bivariate.mutual_info:tenure_months|lifetime_spend d/tol=1.04 p=0.014 ok
 The fifth target is just past its tolerance, which is what noise looks like among 29 targets, so
 it does not count against the verdict. `report.sealed_failures` lists the targets that do.
 
-`sensitivity` sets `q`. The names are the same as for `compare`:
+`sensitivity` sets the false-discovery rate (`q`). The names are the same as for `compare`:
 
 | `sensitivity` | `q` | Use |
 | --- | --- | --- |
@@ -308,19 +316,20 @@ print(bad.summary())
 
 ```text
 Validation FAILED  fingerprint 4796a63d8b27  policy=standard  rows=2000
-  structural   5/5 checks ok
-  constraints  0/0 hard constraints satisfied
-  calibration  19/26 passed (73.1%) (optimizer evidence only)
-  sealed       15/29 passed (51.7%) (primary evidence of fidelity)
-               14 failed beyond sampling noise (sensitivity standard, FDR q=0.05)
-  calibration - sealed pass-rate gap: +21.4 pts
-    worst calibration: bivariate.correlation_ratio:plan|monthly_fee  d=0.9279 tol=0.05
-    worst calibration: bivariate.spearman:tenure_months|lifetime_spend  d=0.8486 tol=0.05
-    worst calibration: bivariate.pearson:tenure_months|lifetime_spend  d=0.7668 tol=0.05
-    worst sealed: bivariate.kendall:tenure_months|lifetime_spend  d=0.6537 tol=0.05
-    worst sealed: bivariate.mutual_info:plan|monthly_fee  d=0.5659 tol=0.05
-    worst sealed: bivariate.pearson:monthly_fee|lifetime_spend  d=0.543 tol=0.05
-  ! 14 of 29 sealed targets failed beyond sampling noise (sensitivity standard, FDR q=0.05): bivariate.kendall:tenure_months|lifetime_spend, bivariate.mutual_info:plan|monthly_fee, bivariate.pearson:monthly_fee|lifetime_spend, bivariate.spearman:monthly_fee|lifetime_spend, bivariate.kendall:monthly_fee|lifetime_spend ...
+  structural   5/5 checks ok (columns, types, identifiers, row count)
+  constraints  0/0 hard constraints hold on every row
+  calibration  19/26 statistics within tolerance (73.1%); used in tuning, so not part of the result
+  sealed       15/29 statistics within tolerance (51.7%); never used in tuning: these decide the result
+               14 fail beyond sampling noise (sensitivity standard: false-discovery rate 0.05)
+  calibration minus sealed: +21.4 points (a large gap: fitted to the tuning targets, not the data)
+  furthest outside tolerance:
+    calibration  bivariate.correlation_ratio:plan|monthly_fee  distance 0.9279, tolerance 0.05
+    calibration  bivariate.spearman:tenure_months|lifetime_spend  distance 0.8486, tolerance 0.05
+    calibration  bivariate.pearson:tenure_months|lifetime_spend  distance 0.7668, tolerance 0.05
+    sealed       bivariate.kendall:tenure_months|lifetime_spend  distance 0.6537, tolerance 0.05
+    sealed       bivariate.mutual_info:plan|monthly_fee  distance 0.5659, tolerance 0.05
+    sealed       bivariate.pearson:monthly_fee|lifetime_spend  distance 0.543, tolerance 0.05
+  ! 14 of 29 sealed statistics fail beyond sampling noise: bivariate.kendall:tenure_months|lifetime_spend, bivariate.mutual_info:plan|monthly_fee, bivariate.pearson:monthly_fee|lifetime_spend, bivariate.spearman:monthly_fee|lifetime_spend, bivariate.kendall:monthly_fee|lifetime_spend ...
 ```
 
 Distances near 1 on association targets mean the dependence is gone entirely, compared with

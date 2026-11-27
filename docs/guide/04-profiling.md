@@ -493,6 +493,29 @@ Each suggestion records its `support` (rows tested), `violations`, the `family` 
 already guaranteed by the derivation, so there is no need to confirm them. Uniqueness suggestions have the expression `true`: the expression grammar cannot
 state uniqueness, so they are evidence only.
 
+Every constraint also has an **alias**, a readable name derived from its rule:
+`unit_price <= revenue` is `unit_price_le_revenue`, and an identity stored as
+`abs(revenue - quantity * unit_price) <= 0.01` is `revenue_eq_quantity_times_unit_price`. An id
+you chose yourself (`max_discount`) is its own alias. Aliases are worked out when they are shown
+and never stored, so the fingerprint does not change and fingerprints from earlier releases have
+them too. No two constraints share one: when two rules give the same alias, the one whose stored
+id sorts first keeps it and the others get `_2`, `_3` in the order of their ids. Wherever an id
+is accepted, so is its alias.
+
+```python
+for cid, alias in fp.constraint_aliases().items():
+    print(f"{cid:<15} {alias}")
+```
+
+```text
+user_1          unit_price_gt_0
+user_2          channel_eq_store_implies_discount_le_0_2
+max_discount    max_discount
+c_5678074bd0be  revenue_eq_quantity_times_unit_price
+c_0a488763f5e1  unit_price_le_revenue
+c_90195a0064af  quantity_ge_1
+```
+
 Confirm a suggestion to make it binding. `confirm_constraint` returns a new fingerprint; the
 original is unchanged.
 
@@ -507,8 +530,8 @@ fp2.save("orders.dfp")
 3 -> 4
 ```
 
-On the command line, list the constraints and confirm by id. `--confirm` needs `-o` or
-`--in-place`:
+On the command line, list the constraints and confirm by alias (or stored id). `--confirm` needs
+`-o` or `--in-place`:
 
 ```bash
 ectype constraints orders.dfp --list
@@ -516,17 +539,18 @@ ectype constraints orders.dfp --list
 
 ```text
 Confirmed constraints (4):
-  user_1       hard  rejection  unit_price > 0
-  user_2       hard  rejection  channel == 'store' implies discount <= 0.2
-  max_discount hard  repair     discount <= 0.25
-  c_90195a0064af hard  rejection  quantity >= 1
+  unit_price_gt_0                          (user_1)         hard  rejection  unit_price > 0
+  channel_eq_store_implies_discount_le_0_2 (user_2)         hard  rejection  channel == 'store' implies discount <= 0.2
+  max_discount                                              hard  repair     discount <= 0.25
+  quantity_ge_1                            (c_90195a0064af) hard  rejection  quantity >= 1
 Suggested constraints (2):
-  c_5678074bd0be identity   high   support=1000 violations=0  abs(revenue - quantity * unit_price) <= 0.01
-  c_0a488763f5e1 ordering   high   support=1000 violations=0  unit_price <= revenue
+  revenue_eq_quantity_times_unit_price     (c_5678074bd0be) identity   high   support=1000 violations=0  abs(revenue - quantity * unit_price) <= 0.01
+  unit_price_le_revenue                    (c_0a488763f5e1) ordering   high   support=1000 violations=0  unit_price <= revenue
+(alias, then stored id; --confirm accepts either)
 ```
 
 ```bash
-ectype constraints orders.dfp --confirm c_0a488763f5e1 -o orders-confirmed.dfp
+ectype constraints orders.dfp --confirm unit_price_le_revenue -o orders-confirmed.dfp
 ```
 
 The CLI writes the new file atomically (through a temporary file), so an interrupted run never
@@ -1171,7 +1195,7 @@ ectype inspect orders.dfp --format yaml
 ```text
 Fingerprint: orders
   format version : 0.4.0
-  engine version : 0.1.0
+  engine version : 0.1.1
   created        : …
   source         : 1000 rows x 8 columns
   policy         : standard

@@ -55,7 +55,7 @@ import hashlib
 import inspect
 import math
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import polars as pl
@@ -288,9 +288,16 @@ def normalize_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
         col, expr = str(d["column"]), str(d["expression"])
         if col in by_name or col in [x["column"] for x in derived]:
             raise AuthoringError(f"derived column {col!r} clashes with another column")
-        derived.append({"column": col, "expression": expr,
-                        "dtype": str(d.get("dtype", "Float64")),
-                        "logical_type": str(d.get("logical_type", "continuous"))})
+        entry = {"column": col, "expression": expr,
+                 "dtype": str(d.get("dtype", "Float64")),
+                 "logical_type": str(d.get("logical_type", "continuous"))}
+        if d.get("decimals") is not None:
+            dec = d["decimals"]
+            if isinstance(dec, bool) or not isinstance(dec, int) or dec < 0:
+                raise AuthoringError(f"derived column {col!r}: decimals must be a whole "
+                                     f"number >= 0, got {dec!r}")
+            entry["decimals"] = dec
+        derived.append(entry)
 
     features = {c["name"] for c in columns if c["type"] != "identifier"}
     corrs: list[dict[str, Any]] = []
@@ -438,6 +445,70 @@ def _latent_matrix(latent: list[str], corrs: list[dict[str, Any]]) -> np.ndarray
     return r
 
 
+def _decimals(node: Any, by_name: Mapping[str, ColumnSchema]) -> int | None:
+    """Decimal places of an arithmetic expression's exact result, or ``None`` when they are
+    not bounded or not known: a sum or difference has as many as its most precise term, a
+    product the sum of its factors' (``price * quantity`` with two and none: two). Division,
+    other operators and functions (but ``abs``, ``round``) give ``None``."""
+    from decimal import Decimal
+
+    from ectype.fingerprint import expressions as ex
+
+    if isinstance(node, ex.Literal):
+        if node.kind == "int":
+            return 0
+        if node.kind == "float" and isinstance(node.value, float) and math.isfinite(node.value):
+            exp = Decimal(repr(node.value)).as_tuple().exponent
+            return max(0, -exp) if isinstance(exp, int) else None
+        return None
+    if isinstance(node, ex.Column):
+        col = by_name.get(node.name)
+        if col is None or col.logical_type not in (LogicalType.CONTINUOUS, LogicalType.DISCRETE):
+            return None
+        if col.decimals is not None:
+            return int(col.decimals)
+        return 0 if col.integer_valued else None
+    if isinstance(node, ex.Unary):
+        return _decimals(node.operand, by_name) if node.op == "-" else None
+    if isinstance(node, ex.Binary) and node.op in ("+", "-", "*"):
+        a, b = _decimals(node.left, by_name), _decimals(node.right, by_name)
+        if a is None or b is None:
+            return None
+        return max(a, b) if node.op in ("+", "-") else a + b
+    if isinstance(node, ex.Call):
+        if node.name == "abs" and len(node.args) == 1:
+            return _decimals(node.args[0], by_name)
+        if node.name == "round" and len(node.args) == 2                 and isinstance(node.args[1], ex.Literal) and node.args[1].kind == "int":
+            return int(cast(int, node.args[1].value))
+    return None
+
+
+#: above this many decimal places a computed column is left as computed
+_MAX_DERIVED_DECIMALS = 12
+
+
+def _rounded(d: Mapping[str, Any], by_name: Mapping[str, ColumnSchema]) -> str:
+    """The expression of an authored derived column, rounded to the decimal places its exact
+    result has (or to its ``decimals``), so that float arithmetic adds no noise:
+    ``price * quantity`` gives 57.93, not 57.92999999999999. Values that are already exact are
+    unchanged. A column whose result has no bounded number of decimals (a division), an
+    integer result and a non-float column keep the expression as written."""
+    from ectype.fingerprint import expressions as ex
+
+    expr = str(d["expression"])
+    if not str(d.get("dtype", "Float64")).startswith("Float"):
+        return expr
+    node = ex.parse(expr)
+    if isinstance(node, ex.Call) and node.name == "round":
+        return expr                         # rounded as written
+    dec = d.get("decimals")
+    if dec is None:
+        dec = _decimals(node, by_name)
+        if dec is None or dec == 0 or dec > _MAX_DERIVED_DECIMALS:
+            return expr
+    return f"round({expr}, {int(dec)})"
+
+
 def compile_spec(spec: Mapping[str, Any], *, policy: Any = "standard",
                  n_reference: int = DEFAULT_N_REFERENCE, seed: int = 0,
                  sealed_fraction: float = 0.3) -> Fingerprint:
@@ -525,7 +596,8 @@ def compile_spec(spec: Mapping[str, Any], *, policy: Any = "standard",
     msec.missingness = miss_specs
     msec.joint = joint
     msec.identifiers = identifiers
-    msec.derived = [DerivedSpec(column=d["column"], expression=d["expression"])
+    msec.derived = [DerivedSpec(column=d["column"],
+                                expression=_rounded(d, by_name))
                     for d in norm["derived"]]
     msec.column_order = [s.name for s in schemas]
     manifest.constraints.confirmed = constraints

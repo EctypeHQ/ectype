@@ -212,16 +212,45 @@ class Fingerprint:
     def suggested_constraints(self) -> list[Any]:
         return list(self.manifest.constraints.suggested)
 
-    def confirm_constraint(self, constraint_id: str) -> Fingerprint:
-        """Promote a suggested constraint to a confirmed hard constraint (returns a copy)."""
+    def constraint_aliases(self) -> dict[str, str]:
+        """``{stored id: readable alias}`` for every confirmed and suggested constraint, e.g.
+        ``{"user_1": "start_le_end"}``. Aliases are derived from the rules when asked for and
+        are never stored; no two are equal (``ectype.fingerprint.aliases``)."""
+        from ectype.fingerprint.aliases import constraint_aliases
+
+        c = self.manifest.constraints
+        return constraint_aliases([*c.confirmed, *c.suggested])
+
+    def constraint_id(self, name: str) -> str:
+        """The stored id of the constraint named by ``name``: its id or its alias."""
         from ectype.errors import ConstraintError
+        from ectype.fingerprint.aliases import resolve_constraint_id
+
+        c = self.manifest.constraints
+        found = resolve_constraint_id([*c.confirmed, *c.suggested], name)
+        if found is None:
+            raise ConstraintError(f"no constraint with id or alias {name!r}")
+        return found
+
+    def confirm_constraint(self, constraint_id: str) -> Fingerprint:
+        """Promote a suggested constraint to a confirmed hard constraint (returns a copy).
+
+        ``constraint_id`` is the suggestion's stored id or its alias
+        (:meth:`constraint_aliases`); the confirmed constraint keeps the stored id."""
+        from ectype.errors import ConstraintError
+        from ectype.fingerprint.aliases import resolve_constraint_id
         from ectype.fingerprint.schema import ConstraintSpec
         from ectype.types import Enforcement, Severity
 
+        cons = self.manifest.constraints
+        resolved = resolve_constraint_id([*cons.confirmed, *cons.suggested], constraint_id)
+        if resolved is not None and resolved in {s.id for s in cons.suggested}:
+            constraint_id = resolved
         fp = self.copy()
         sugg = {s.id: s for s in fp.manifest.constraints.suggested}
         if constraint_id not in sugg:
-            raise ConstraintError(f"no suggested constraint with id {constraint_id!r}")
+            raise ConstraintError(f"no suggested constraint with id or alias "
+                                  f"{constraint_id!r}")
         s = sugg[constraint_id]
         if s.expression.strip() == "true":
             raise ConstraintError(

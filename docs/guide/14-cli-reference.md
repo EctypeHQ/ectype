@@ -7,16 +7,19 @@ If the `ectype` script is not on your `PATH`, use `python -m ectype.cli`.
 
 ## Exit codes
 
+Every command uses the same codes.
+
 | Code | Meaning |
 | --- | --- |
 | 0 | Success. |
 | 1 | A check failed: `validate` failed, `compare --fail-on-drift` found drift or was inconclusive, `relational validate` failed, or `mutate`/`calibrate` wrote a result that did not achieve the request (unless `--allow-partial`). |
-| 2 | Usage error: bad arguments, a missing input file, an unsupported output extension. |
-| 3 | Library error: a corrupt or tampered fingerprint, an infeasible constraint, any other `EctypeError`. |
+| 2 | Usage error: an unknown option, a missing or bad argument or option value (`--seed -1`, `--shift amount=abc`), an unsupported output extension, or an input file that does not exist. |
+| 3 | Any other error. An input file that exists but cannot be read (a directory, no permission, not a valid table, fingerprint or JSON file); an output that cannot be written; a library error such as a corrupt or tampered fingerprint or an infeasible constraint (any `EctypeError`); or an unexpected internal error, whose message asks you to rerun with `--debug`. |
 | 130 | Interrupted (Ctrl+C). |
 
-Errors print one line to stderr, starting with `ectype: error:`. Add `--debug` (to
-any command) for the full traceback.
+Errors print one line to stderr, starting with `ectype: error:`; an error in the arguments
+prints the command's usage first, and an unknown option is named with the closest valid one.
+Add `--debug` (to any command) for the full traceback.
 
 ## Commands
 
@@ -24,7 +27,7 @@ any command) for the full traceback.
 | --- | --- |
 | [`profile`](#profile) | Fit a fingerprint to a table and write a `.dfp`. |
 | [`inspect`](#inspect) | Print a fingerprint: a human summary (default), or the manifest as YAML or JSON. |
-| [`constraints`](#constraints) | List confirmed and suggested constraints (the default action), or confirm suggestions by id. |
+| [`constraints`](#constraints) | List confirmed and suggested constraints (the default action), or confirm suggestions by alias or id. |
 | [`generate`](#generate) | Generate exactly `--rows` rows. |
 | [`validate`](#validate) | Validate a synthetic table against a fingerprint, optionally with a real holdout. |
 | [`compare`](#compare) | Drift between two fingerprints (`a` is the reference). |
@@ -69,7 +72,7 @@ options:
   --debug      show full tracebacks on errors
   --version    show program's version number and exit
 
-exit codes: 0 ok, 1 validation failed / drift, 2 usage error, 3 library error
+exit codes: 0 ok, 1 a check failed, 2 usage error or missing input, 3 any other error
 ```
 
 ## profile
@@ -147,7 +150,7 @@ options:
 
 ## constraints
 
-List confirmed and suggested constraints (the default action), or confirm suggestions by id. `--confirm` is repeatable and needs `-o OUT.dfp` or `--in-place`; the file is written atomically. See [Suggested constraints](04-profiling.md#suggested-constraints).
+List confirmed and suggested constraints (the default action), or confirm suggestions by id. Each constraint is listed by its readable alias (`unit_price_le_revenue`), derived from its rule, with its stored id in brackets; `--confirm` takes either. `--confirm` is repeatable and needs `-o OUT.dfp` or `--in-place`; the file is written atomically. See [Suggested constraints](04-profiling.md#suggested-constraints).
 
 ```text
 usage: ectype constraints [-h] [--debug] [--list] [--confirm ID] [-o OUTPUT] [--in-place]
@@ -160,7 +163,7 @@ options:
   -h, --help            show this help message and exit
   --debug               show full tracebacks on errors
   --list                list constraints
-  --confirm ID          confirm a suggested constraint (repeatable)
+  --confirm ID          confirm a suggested constraint by its alias or id (repeatable)
   -o OUTPUT, --output OUTPUT
                         write the updated fingerprint here
   --in-place            overwrite the input fingerprint
