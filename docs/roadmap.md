@@ -16,7 +16,9 @@ What Ectype does today, what is coming next, and where it is heading. Updated wi
   - columns computed from another column: weekday, month, year, fiscal year, bands;
   - parts that add up to their total, and shares that sum to 100;
   - attributes of a repeated entity, so a company keeps its phone number and city;
-  - the working-week pattern of dates.
+  - the working-week pattern of dates;
+  - latitude and longitude modelled as one place, so generated points keep the outline of
+    the map and the other columns follow where a row is.
 - **Privacy by default:**
   - personal columns (names, phone numbers, e-mail and postal addresses) replaced with
     consistent stand-ins;
@@ -38,14 +40,14 @@ What Ectype does today, what is coming next, and where it is heading. Updated wi
   byte-identical to sequential.
 
 Measured results against established synthesizers are in the
-[benchmark report](results/compete.md).
+[benchmark report](results/compete.md). Privacy measured with outside tools (Anonymeter and NIST
+SDNist) is in [privacy reference points](results/privacy-reference.md).
 
 ## Next
 
 - **An MCP server,** `ectype-mcp`, released as a separate package, so AI agents can create a
   table from a spec, profile a real one, generate more rows and check the result themselves.
   Tested with Claude Code; see [Using Ectype from an AI agent](guide/19-agents-and-mcp.md).
-- **Coordinates as a pair,** so latitude and longitude keep the outline of a map.
 - **Panels detected automatically,** with time series and keys offered as suggestions.
 - **A second public benchmark** on government, health and finance tables.
 

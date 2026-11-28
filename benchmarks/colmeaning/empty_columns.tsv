@@ -1,0 +1,36 @@
+table	column	training_rows
+health-finance/hmda-de-2022/hmda_2022_de.csv	co-applicant_ethnicity-4	48000
+health-finance/hmda-de-2022/hmda_2022_de.csv	co-applicant_ethnicity-5	48000
+health-finance/cms-hospital-cost-report-2024/CostReport_2024_Final.csv	DRG Amounts Other Than Outlier Payments	4888
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div2WheelsOff	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div2TailNum	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div3Airport	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div3AirportID	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div3AirportSeqID	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div3WheelsOn	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div3TotalGTime	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div3LongestGTime	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div3WheelsOff	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div3TailNum	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div4Airport	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div4AirportID	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div4AirportSeqID	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div4WheelsOn	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div4TotalGTime	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div4LongestGTime	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div4WheelsOff	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div4TailNum	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div5Airport	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div5AirportID	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div5AirportSeqID	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div5WheelsOn	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div5TotalGTime	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div5LongestGTime	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div5WheelsOff	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div5TailNum	48000
+time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv		48000
+operational-records/la-parking-citations-2025q1/la-parking-citations-2025q1.csv	vin	48000
+small-survey-text/nhtsa-complaints-slice/nhtsa_complaints_ldate2024.csv	OCCURENCES	48000
+small-survey-text/nhtsa-complaints-slice/nhtsa_complaints_ldate2024.csv	TIRE_SIZE	48000
+small-survey-text/nhtsa-complaints-slice/nhtsa_complaints_ldate2024.csv	STATE_OF_INCIDENT	48000
+small-survey-text/nhtsa-complaints-slice/nhtsa_complaints_ldate2024.csv	VEHICLE_OPERATOR	48000

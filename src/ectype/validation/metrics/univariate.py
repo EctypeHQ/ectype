@@ -23,7 +23,11 @@ compare correctly (labels unseen by the reference count as zero reference mass).
 
 from __future__ import annotations
 
-from typing import Any, ClassVar, Literal
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, ClassVar, Literal, cast
 
 import numpy as np
 import polars as pl
@@ -110,6 +114,92 @@ def category_codes_from_data(s: pl.Series, policy: DisclosurePolicySpec
     return labels_l, codes, counts
 
 
+#: what :func:`value_cache` may hold, in bytes of arrays (least recently used first out)
+VALUE_CACHE_BYTES = 256 * 2**20
+_VALUE_CACHE: ContextVar[_ValueCache | None] = ContextVar("ectype_value_cache", default=None)
+
+
+class _ValueCache:
+    """Converted columns of the frames a block of measurements reads, keyed by the frame's
+    identity and the column. An entry keeps its frame alive, so an identity is never reused
+    while it is in the cache."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = int(max_bytes)
+        self.bytes = 0
+        self.entries: OrderedDict[tuple[Any, ...], tuple[pl.DataFrame, Any, int]] = \
+            OrderedDict()
+
+    def get(self, key: tuple[Any, ...], df: pl.DataFrame, compute: Callable[[], Any]) -> Any:
+        hit = self.entries.get(key)
+        if hit is not None and hit[0] is df:
+            self.entries.move_to_end(key)
+            return hit[1]
+        out = compute()
+        size = 0
+        for a in (out if isinstance(out, tuple) else (out,)):
+            if isinstance(a, np.ndarray):
+                a.flags.writeable = False         # shared between metrics: never changed
+                size += a.nbytes
+        self.entries[key] = (df, out, size)
+        self.bytes += size
+        while self.bytes > self.max_bytes and len(self.entries) > 1:
+            _, (_, _, freed) = self.entries.popitem(last=False)
+            self.bytes -= freed
+        return out
+
+
+@contextmanager
+def value_cache(max_bytes: int = VALUE_CACHE_BYTES) -> Iterator[None]:
+    """Within the block, :func:`frame_numeric` and :func:`frame_categories` convert a column
+    of a frame once and hand every later caller the same (read-only) arrays. Measuring the
+    targets of a table reads each column of the same frames for many metrics and pairs;
+    the result is identical with or without the cache."""
+    token = _VALUE_CACHE.set(_ValueCache(max_bytes))
+    try:
+        yield
+    finally:
+        _VALUE_CACHE.reset(token)
+
+
+def frame_numeric(df: pl.DataFrame, col: ColumnSchema) -> np.ndarray:
+    """``numeric_values(df[col.name], col)``, converted once per frame inside
+    :func:`value_cache`."""
+    cache = _VALUE_CACHE.get()
+    if cache is None:
+        return numeric_values(df[col.name], col)
+    return cast(np.ndarray, cache.get(("num", id(df), col.name, col.logical_type), df,
+                                      lambda: numeric_values(df[col.name], col)))
+
+
+def frame_ranks(df: pl.DataFrame, col: ColumnSchema) -> np.ndarray | None:
+    """``scipy.stats.rankdata`` of :func:`frame_numeric` when every value is finite (else
+    ``None``), ranked once per frame inside :func:`value_cache`."""
+    from scipy import stats
+
+    def compute() -> np.ndarray | None:
+        x = frame_numeric(df, col)
+        return np.asarray(stats.rankdata(x)) if np.isfinite(x).all() else None
+
+    cache = _VALUE_CACHE.get()
+    if cache is None:
+        return compute()
+    return cast("np.ndarray | None",
+                cache.get(("rank", id(df), col.name, col.logical_type), df, compute))
+
+
+def frame_categories(df: pl.DataFrame, col: ColumnSchema, policy: DisclosurePolicySpec
+                     ) -> tuple[list[str], np.ndarray, np.ndarray]:
+    """``category_codes_from_data(df[col.name], policy)``, converted once per frame inside
+    :func:`value_cache`."""
+    cache = _VALUE_CACHE.get()
+    if cache is None:
+        return category_codes_from_data(df[col.name], policy)
+    key = ("cat", id(df), col.name, policy.model_dump_json())
+    return cast(tuple[list[str], np.ndarray, np.ndarray],
+                cache.get(key, df, lambda: category_codes_from_data(df[col.name], policy)))
+
+
 def safe_float(x: float, policy: DisclosurePolicySpec) -> float:
     x = float(x)
     if not np.isfinite(x):
@@ -190,7 +280,7 @@ class _Univariate(Metric):
     @staticmethod
     def _numeric(df: pl.DataFrame, columns: list[ColumnSchema]) -> np.ndarray:
         col = columns[0]
-        return _finite(numeric_values(df[col.name], col))
+        return _finite(frame_numeric(df, col))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -338,7 +428,7 @@ class Frequencies(_Univariate):
 
     def measure(self, df: pl.DataFrame, columns: list[ColumnSchema],
                 policy: DisclosurePolicySpec) -> Any:
-        labels, _, counts = category_codes_from_data(df[columns[0].name], policy)
+        labels, _, counts = frame_categories(df, columns[0], policy)
         total = float(counts.sum())
         probs = counts / total if total > 0 else counts.astype(float)
         return {"labels": labels, "probs": coarsen_list(probs, policy)}

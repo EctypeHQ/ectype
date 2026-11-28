@@ -1,0 +1,21 @@
+{
+ "n_train": 21802,
+ "n_holdout": 5451,
+ "n_synthetic": 5000,
+ "exact_match_rate": 3.210714613338226e-05,
+ "holdout_exact_match_rate": 0.0,
+ "excess_exact_match_rate": 3.210714613338226e-05,
+ "exact_match_noise": 5.664838094720981e-05,
+ "n_reference": 5000,
+ "n_synthetic_exact": 21802,
+ "n_train_exact": 21802,
+ "n_holdout_exact": 5451,
+ "train_match_count": 3,
+ "holdout_match_count": 0,
+ "train_match_expected": 2.39995596814619,
+ "train_match_sd": 0.6928393886508025,
+ "exact_match_z": 0.8660651251689121,
+ "exact_match_beyond_chance": null,
+ "exact_match_detectable_rate": 0.0025180668041034906,
+ "exact_match_statement": "3 of 21,802 synthetic rows (0.0138%) equal a training row on the compared columns, and 0 equal a holdout row the fit never saw. Without any copying about 2.4 training-row matches are expected, given how often these rows occur among all real rows. That is within chance (z = 0.8661). At this sample size, copies of rare training rows would be detected at a rate of about 0.252% of synthetic rows or more."
+}

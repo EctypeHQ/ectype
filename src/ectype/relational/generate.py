@@ -184,12 +184,17 @@ class _ChildSampler:
 
     # -- rows ------------------------------------------------------------------------------
     def candidates(self, z: np.ndarray, helper_rows: pl.DataFrame,
-                   decode_rng: np.random.Generator) -> pl.DataFrame:
+                   decode_rng: np.random.Generator, pools: Any = None,
+                   pool_rng: np.random.Generator | None = None) -> pl.DataFrame:
         plan = self.plan
         m = z.shape[0]
         df = pl.DataFrame({_ROW: np.zeros(m, dtype=np.int8)})
         if self.encoder is not None and len(self.latent):
             feats = self.encoder.decode(z, decode_rng)
+            if pools is not None and pool_rng is not None:
+                # pooled rows of pseudonymised columns get fresh stand-ins (ADR-0019), as in
+                # a single-table generator
+                feats = pools.expand(feats, pool_rng)
             fixed = [cast_to(feats.get_column(c), self._dtypes.get(c)) for c in feats.columns]
             df = df.hstack(fixed)
         if helper_rows.width:
@@ -305,8 +310,12 @@ class RelationalGenerator:
         parent_rows = parent[idx]
         lat_rng = stream(seed, "relational", name, "latent")
         dec_rng = stream(seed, "relational", name, "decode")
+        table_seed = _table_seed(seed, name)
+        pools = sampler.gen._stand_ins(table_seed)
+        pool_rng = stream(seed, "relational", name, "stand_in") if pools is not None else None
 
-        frame = sampler.candidates(sampler.sample_latent(zp, lat_rng), helper_rows, dec_rng)
+        frame = sampler.candidates(sampler.sample_latent(zp, lat_rng), helper_rows, dec_rng,
+                                   pools, pool_rng)
         max_rounds = max(1, int(fp.manifest.generation.max_rejection_rounds))
         rounds = 1
         while True:
@@ -321,7 +330,7 @@ class RelationalGenerator:
             rows = np.flatnonzero(bad)
             redo = sampler.candidates(sampler.sample_latent(zp[rows], lat_rng),
                                       helper_rows[rows] if helper_rows.width
-                                      else pl.DataFrame(), dec_rng)
+                                      else pl.DataFrame(), dec_rng, pools, pool_rng)
             frame = _replace_rows(frame, rows, redo)
             rounds += 1
 

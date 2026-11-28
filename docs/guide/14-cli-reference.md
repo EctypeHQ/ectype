@@ -77,15 +77,19 @@ exit codes: 0 ok, 1 a check failed, 2 usage error or missing input, 3 any other 
 
 ## profile
 
-Fit a fingerprint to a table and write a `.dfp`. Reads `.parquet`, `.csv`, `.arrow` and the other formats `read_table` accepts. `--override` sets a column's logical type and/or role (`store=categorical`, `comment=:excluded`, `zip=categorical:feature`); `name=:pseudonym` replaces a column's values by stand-in tokens and `name=:feature` keeps the real values of a column the profiler pseudonymised (see [Personal-looking columns](04-profiling.md#personal-looking-columns)). `--constraint` adds a hard constraint; `--derived` a computed column. `--structure` chooses which relationships are modeled directly, so that they hold by construction: with `auto` (the default) and `confirmed`, a constraint that orders two columns (`start <= end`) or states an identity (`total == qty * price`) is, and `auto` also takes the near-certain suggestions, computes columns that are a function of another column and keeps the weekly pattern of dates (see [Weekly patterns of dates](04-profiling.md#weekly-patterns-of-dates)); every other constraint, and every constraint with `off`, is enforced by rejection. `--effort` chooses how much fitting time to spend when you would rather not name a model (`fast`: the Gaussian copula; `balanced`, the default: the chain copula, with its tree search limited on very wide or tall tables; `best`: the chain copula in full); `--joint` names the joint model yourself and wins over `--effort`; `--joint-option` passes an option to the model's fit (see [Joint models](04-profiling.md#joint-models)). Use Python for temporal sections. Prints a summary, the joint model that was fitted and why (and what was limited to keep the fit short, if anything was), the number of suggested constraints and any disclosure warnings. See [Profiling](04-profiling.md) and [Structural relationships](04-profiling.md#structural-relationships). `name=:reference` models a repeating key by how many rows share it and generates fresh keys (see [Reference keys](04-profiling.md#reference-keys)). `--entity` declares an [entity group](04-profiling.md#entity-groups): `--entity branch=branch_town,branch_manager`.
+Fit a fingerprint to a table and write a `.dfp`. Reads `.parquet`, `.csv`, `.arrow` and the other formats `read_table` accepts. `--override` sets a column's logical type and/or role (`store=categorical`, `comment=:excluded`, `zip=categorical:feature`); `name=:pseudonym` replaces a column's values by stand-in tokens and `name=:feature` keeps the real values of a column the profiler pseudonymised (see [Personal-looking columns](04-profiling.md#personal-looking-columns)). `--constraint` adds a hard constraint; `--derived` a computed column. `--structure` chooses which relationships are modeled directly, so that they hold by construction: with `auto` (the default) and `confirmed`, a constraint that orders two columns (`start <= end`) or states an identity (`total == qty * price`) is, and `auto` also takes the near-certain suggestions, computes columns that are a function of another column and keeps the weekly pattern of dates (see [Weekly patterns of dates](04-profiling.md#weekly-patterns-of-dates)); every other constraint, and every constraint with `off`, is enforced by rejection. `--effort` chooses how much fitting time to spend when you would rather not name a model (`fast`: the Gaussian copula; `balanced`, the default: the chain copula, with its tree search limited on very wide or tall tables; `best`: the chain copula in full); `--joint` names the joint model yourself and wins over `--effort`; `--joint-option` passes an option to the model's fit (see [Joint models](04-profiling.md#joint-models)). `--temporal time=COL[,entity=COL]` (or `--temporal auto`) fits a temporal section as well (see [Time series](10-time-series.md)); without it the profiler looks for a panel or series and prints what it suggests, and `--no-temporal-suggestions` turns that off (see [Suggested panels](10-time-series.md#suggested-panels)). Prints a summary, the joint model that was fitted and why (and what was limited to keep the fit short, if anything was), the number of suggested constraints and any disclosure warnings. See [Profiling](04-profiling.md) and [Structural relationships](04-profiling.md#structural-relationships). `name=:reference` models a repeating key by how many rows share it and generates fresh keys (see [Reference keys](04-profiling.md#reference-keys)). `--entity` declares an [entity group](04-profiling.md#entity-groups): `--entity branch=branch_town,branch_manager`. `--rare-stand-ins pool` writes the rows of a pseudonymised column that hold a rare value as `__other__` instead of fresh stand-ins (see [Personal-looking columns](04-profiling.md#personal-looking-columns)). `--email-domains providers` keeps the public mail providers of an identifier column of e-mail addresses, with their shares; by default (`replace`) nothing about its domains is stored (see [Privacy](12-privacy.md)). `--no-copies` models a column that is a copy of another on most rows as two columns (see [Copies and near-copies](04-profiling.md#copies-and-near-copies)).
 
 ```text
-usage: ectype profile [-h] [--debug] -o OUTPUT [--policy {strict,standard,research}] [--seed SEED]
-                      [--sealed-fraction SEALED_FRACTION] [--name NAME]
+usage: ectype profile [-h] [--debug] -o OUTPUT [--policy {strict,standard,research}]
+                      [--seed SEED] [--sealed-fraction SEALED_FRACTION] [--name NAME]
                       [--override COL=TYPE[:ROLE]] [--constraint EXPR] [--derived COL=EXPR]
-                      [--entity KEY=ATTR[,ATTR...]] [--effort {fast,balanced,best}]
+                      [--entity KEY=ATTR[,ATTR...]] [--coordinates LAT,LON] [--no-coordinates]
+                      [--no-copies] [--temporal time=COL[,entity=COL]]
+                      [--no-temporal-suggestions] [--effort {fast,balanced,best}]
                       [--joint {chain_copula,gaussian_copula,forest_copula,gaussian_mixture_copula,vine_copula,auto,independent}]
                       [--joint-option KEY=VALUE] [--structure {auto,confirmed,off}]
+                      [--rare-stand-ins {expand,pool}] [--email-domains {replace,providers}]
+                      [--progress | --no-progress]
                       input
 
 positional arguments:
@@ -99,7 +103,8 @@ options:
   --policy {strict,standard,research}
   --seed SEED
   --sealed-fraction SEALED_FRACTION
-  --name NAME           dataset name (default: input file stem)
+  --name NAME           dataset name stored in the fingerprint (default: dataset; the input
+                        file's name is not stored unless you pass it here)
   --override COL=TYPE[:ROLE]
                         override a column's logical type and/or role (repeatable)
   --constraint EXPR     hard constraint expression (repeatable)
@@ -107,30 +112,83 @@ options:
   --entity KEY=ATTR[,ATTR...]
                         declare an entity group: every value of the key column has one value of
                         each attribute column, which is then looked up from the key (repeatable)
+  --coordinates LAT,LON
+                        declare a coordinate pair, modelled as one place (repeatable; any two
+                        numeric columns, also projected coordinates). Without it, pairs are found
+                        by name with --structure auto
+  --no-coordinates      model latitude and longitude as separate columns (no pair is detected)
+  --no-copies           do not look for copies and near-copies (a column that equals another on
+                        most rows, ADR-0021): such a pair is modeled as two columns
+  --temporal time=COL[,entity=COL]
+                        fit a temporal model as well: a panel or per-entity events with an entity
+                        column, a series without one (what the profiler suggests is printed after
+                        a fit and by inspect; 'auto' detects the shape); generate time-ordered
+                        output with the timeseries command
+  --no-temporal-suggestions
+                        do not look for a panel or series to suggest
   --effort {fast,balanced,best}
                         how much fitting time to spend, when you would rather not choose a model:
-                        fast (the Gaussian copula: the shortest fit, the least faithful), balanced
-                        (default: the chain copula, with its tree search limited to a work budget
-                        on very wide or tall tables; the output says when) or best (the chain
-                        copula in full, however long a wide table takes)
+                        fast (the Gaussian copula: the shortest fit, the least faithful),
+                        balanced (default: the chain copula, with its tree search limited to a
+                        work budget on very wide or tall tables; the output says when) or best
+                        (the chain copula in full, however long a wide table takes)
   --joint {chain_copula,gaussian_copula,forest_copula,gaussian_mixture_copula,vine_copula,auto,independent}
                         name the model of how columns move together yourself (default: chosen by
                         --effort, which fits chain_copula): chain_copula (sequential conditional
                         trees, the closest to the source), gaussian_copula (one correlation
-                        matrix: the fastest and smallest), forest_copula, gaussian_mixture_copula,
-                        vine_copula, auto (fit them all and keep the default unless another is
-                        clearly better on the calibration targets; several times slower) or
-                        independent (baseline: no dependence)
+                        matrix: the fastest and smallest), forest_copula,
+                        gaussian_mixture_copula, vine_copula, auto (fit them all and keep the
+                        default unless another is clearly better on the calibration targets;
+                        several times slower) or independent (baseline: no dependence)
   --joint-option KEY=VALUE
-                        an option of the joint model's fit (repeatable), e.g. max_predictors=32 or
-                        n_trees=3 for chain_copula; overrides what --effort sets
+                        an option of the joint model's fit (repeatable), e.g. max_predictors=32
+                        or n_trees=3 for chain_copula; overrides what --effort sets
   --structure {auto,confirmed,off}
                         model orderings (a <= b) and identities (c == a * b) directly, so they
                         hold by construction: auto (default: confirmed constraints, and
                         suggestions that are all but certain), confirmed (confirmed constraints
                         only) or off (every column modeled separately, constraints enforced by
                         rejection)
+  --rare-stand-ins {expand,pool}
+                        rows of a pseudonymised column whose value is below the support minimum:
+                        expand (default: fresh stand-ins whose sizes are not learned from the
+                        rare values) or pool (generated as __other__)
+  --email-domains {replace,providers}
+                        domains of an identifier column of e-mail addresses: replace (default:
+                        every domain replaced by one reserved example domain; nothing about the
+                        domains is stored) or providers (public mail providers held by enough
+                        addresses are kept, with their shares; every other domain is replaced by
+                        a stand-in)
+  --progress, --no-progress
+                        show the expected fit time and the step the fit is in, on standard error,
+                        when the fit is expected to take more than 10 seconds (default: only when
+                        standard error is a terminal)
 ```
+
+**Progress and quiet operation.** A fit that the engine expects to take more than 10 seconds
+announces itself on standard error when standard error is a terminal: the size of the table, the
+expected time on the reference machine, then one line as each step starts, and the time taken at
+the end. Standard output is the same as without it, and nothing is printed when standard error is
+redirected (a script, a pipe, a log), so scripts see no change. `--progress` turns the lines on
+for a redirected standard error too (still only for a fit expected to take more than 10 seconds);
+`--no-progress` turns them off on a terminal. An input file of 200 MB or more is announced while
+it is read. For a table of 4.8 million rows by 18 columns: Exit codes are not affected.
+
+```text
+ectype: fitting 4,775,651 rows x 18 columns, statistics from 500,000 rows; expected to take about 2 min 19 s (estimate for the reference machine, ADR-0024)
+ectype: [0:00] column types
+ectype: [0:03] sampling rows
+ectype: [0:03] structure
+ectype: [0:16] marginals
+ectype: [0:24] encoding
+ectype: [0:43] joint model
+ectype: [1:05] targets
+ectype: fitted in 1 min 18 s
+```
+
+When a fit used fewer rows than the table has (see [Large tables](04-profiling.md#large-tables)),
+the summary on standard output says so in a `budget:` line, and `ectype inspect` shows the same
+note.
 
 ## inspect
 
@@ -265,13 +323,13 @@ options:
   --tolerance-scale TOLERANCE_SCALE
   --time-budget TIME_BUDGET
   --report REPORT       write the calibration report JSON here
-  --allow-partial       exit 0 even if calibration does not converge (the output is written either
-                        way)
+  --allow-partial       exit 0 even if calibration does not converge (the output is written
+                        either way)
 ```
 
 ## timeseries
 
-Generate time-ordered output from a fingerprint with a temporal section. `--start` with `--end` or `--periods` sets the window; `--freq` overrides the fitted cadence; `--rows` sets a fixed row count for event models; `--count-policy natural` lets event models sample the count; `--entities` sets the number of entities for panel and entity event models (default: as many as in the source; it is ignored, with a warning, for a model without entities). See [Time series](10-time-series.md).
+Generate time-ordered output from a fingerprint with a temporal section. `--start` with `--end` or `--periods` sets the window; `--freq` overrides the fitted cadence; `--rows` sets a fixed row count for event models; `--count-policy natural` lets event models sample the count; `--entities` sets the number of entities for panel and entity event models (default: as many as in the source; it is ignored, with a warning, for a model without entities). For a panel, a command with no window or size (no `--start`, `--end`, `--periods` or `--rows`) generates the source's shape: its window and cadence, as many new entities, lifetimes drawn like the source's, one row per entity per period. See [Time series](10-time-series.md).
 
 ```text
 usage: ectype timeseries [-h] [--debug] -o OUTPUT [--start START] [--end END] [--periods PERIODS]
@@ -291,9 +349,11 @@ options:
   --periods PERIODS
   --freq FREQ           polars duration, e.g. 1d, 1h
   --rows ROWS
-  --entities ENTITIES   number of entities (panels / entity event streams); default: as many as in
-                        the source
+  --entities ENTITIES   number of entities (panels / entity event streams); default: as many as
+                        in the source
   --count-policy {fixed,natural}
+                        default: fixed; for a panel with no window or size given, natural (the
+                        source's shape)
   --seed SEED
 ```
 
@@ -453,7 +513,7 @@ options:
 
 ## report
 
-Write one self-contained HTML page that describes a table, built from its fingerprint alone: each column's distribution, how columns move together, the structure the engine found, what the disclosure policy did and the alerts worth a look. `INPUT` is a `.dfp`, or a table (any format `profile` reads), which is fitted in memory with the default settings and `--policy`, and not saved. The default output is `<input stem>-report.html` in the current folder; an existing file is only overwritten with `--force`, and the page is written atomically. `--detail auto` draws full column cards up to 200 columns, compact ones up to 1,000 and a list beyond, one level lower while the page is over `--max-bytes` (5,000,000 by default); a forced level is drawn as asked. `--columns` reports on a selection; an unknown name is a usage error. Prints the report's summary, the path, size, number of columns and level of detail, and one `warning:` line per warning. A missing input or an existing output exits 2; a corrupt fingerprint exits 3.
+Write one self-contained HTML page that describes a table, built from its fingerprint alone: each column's distribution, how columns move together, the structure the engine found, what the disclosure policy did and the alerts worth a look. `INPUT` is a `.dfp`, or a table (any format `profile` reads), which is fitted in memory with the default settings and `--policy`, and not saved. The default output is `<input stem>-report.html` in the current folder; an existing file is overwritten, as by every other command (`--force` is still accepted and changes nothing), and the page is written atomically. `--detail auto` draws full column cards up to 200 columns, compact ones up to 1,000 and a list beyond, one level lower while the page is over `--max-bytes` (5,000,000 by default); a forced level is drawn as asked. `--columns` reports on a selection; an unknown name is a usage error. Prints the report's summary, the path, size, number of columns and level of detail, and one `warning:` line per warning. A missing input exits 2; a corrupt fingerprint exits 3.
 
 Two fingerprints give a comparison page instead: the first is the reference, the second is compared with it, and the page shows what drifted, both drawn on one axis. The decision is the one `compare` makes, with the same `--sensitivity`. The default output is `<first stem>-vs-<second stem>-report.html`. `--columns`, `--detail` and `--policy` apply to one input and are a usage error with two; `--sensitivity` is a usage error with one. The command exits 0 whether or not drift is found; use `compare --fail-on-drift` to fail a pipeline on drift. When the page is over `--max-bytes`, only the most changed columns are drawn with a chart. See [Profile report](18-profile-report.md).
 
@@ -463,11 +523,11 @@ usage: ectype report [-h] [--debug] [-o OUT.html] [--force] [--detail {auto,full
                      [--policy {strict,standard,research}] [--sensitivity LEVEL] [--open]
                      INPUT [INPUT ...]
 
-Write one self-contained HTML page that describes a table: each column, how columns move together,
-the structure the engine found and what the disclosure policy did. The page is built from the
-fingerprint alone, so its size does not grow with the data and it shows nothing the fingerprint
-does not hold. Two fingerprints give a comparison page: what drifted between the first (the
-reference) and the second, side by side.
+Write one self-contained HTML page that describes a table: each column, how columns move
+together, the structure the engine found and what the disclosure policy did. The page is built
+from the fingerprint alone, so its size does not grow with the data and it shows nothing the
+fingerprint does not hold. Two fingerprints give a comparison page: what drifted between the
+first (the reference) and the second, side by side.
 
 positional arguments:
   INPUT                 a fingerprint (.dfp), or a table (.csv, .parquet, .arrow, ...) to fit in
@@ -479,7 +539,8 @@ options:
   -o OUT.html, --output OUT.html
                         the page to write (.html); default: INPUT's name with -report.html (for a
                         comparison, the two names joined by -vs-), in the current folder
-  --force               overwrite an existing output
+  --force               accepted for compatibility; an existing output is overwritten, as by
+                        every command
   --detail {auto,full,compact,list}
                         how each column is drawn: auto (default: full up to 200 columns, compact
                         up to 1,000, a list beyond, and one level lower while the page is over
@@ -492,8 +553,8 @@ options:
                         disclosure policy of the fit, for a table input only (default: the
                         profiler's default)
   --sensitivity LEVEL   for a comparison only, the false-discovery rate of the drift decision:
-                        strict (q=0.20), standard (q=0.05, default), lenient (q=0.01), or a number
-                        in (0, 1)
+                        strict (q=0.20), standard (q=0.05, default), lenient (q=0.01), or a
+                        number in (0, 1)
   --open                open the page in a browser
 ```
 

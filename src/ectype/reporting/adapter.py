@@ -75,11 +75,11 @@ ROLE_HANDLING: dict[str, str] = {
 }
 LOGICAL_TYPES = frozenset({"continuous", "discrete", "boolean", "categorical", "datetime",
                            "string", "text"})
-TRANSFORM_KINDS = frozenset({"difference", "identity"})
+TRANSFORM_KINDS = frozenset({"difference", "identity", "copy"})
 ORDERING_METHODS = frozenset({"reflect"})
 CALENDAR_METHODS = frozenset({"transport"})
 ENTITY_METHODS = frozenset({"lookup"})
-SUM_MODES = frozenset({"split", "scale", "sum"})
+SUM_MODES = frozenset({"split", "scale", "sum", "ratio"})
 SUM_ROUNDINGS = frozenset({"exact", "independent"})
 MEASURES = frozenset({"spearman", "cramers_v", "correlation_ratio"})
 
@@ -90,6 +90,7 @@ KNOWN_KEYS: dict[str, frozenset[str]] = {
         "disclosure_diagnostics", "model", "constraints", "targets", "diagnostics",
         "provenance",
         "generation",            # generation defaults (seed, chunk size): not shown
+        "requires",              # features a reader must know (ADR-0028): not shown
         "temporal", "population", "relational", "extensions",   # listed in extra_sections
     }),
     "dataset": frozenset({"name", "source_records", "source_columns", "description",
@@ -108,16 +109,27 @@ KNOWN_KEYS: dict[str, frozenset[str]] = {
         "max_quantiles_per_row"}),                       # max_quantiles_per_row: not shown
     "model": frozenset({
         "marginals", "encodings", "joint", "constants", "derived", "transforms", "orderings",
-        "calendars", "entities", "references", "sums",
-        # not shown: how missing values, identifiers and the generation order are produced
-        "conditional", "missingness", "identifiers", "column_order", "generation_order",
+        "calendars", "entities", "references", "sums", "coordinates",
+        "intraday",                                      # read_intraday (column cards)
+        # not shown: how missing values, identifiers, the stand-ins of pooled rows
+        # (ADR-0019) and the generation order are produced
+        "conditional", "missingness", "identifiers", "stand_ins", "column_order",
+        "generation_order",
+        # not shown: the list of dates written as whole numbers (ADR-0022); each such column's
+        # card shows its type, its pattern (%Y%m%d) and its note
+        "date_numbers",
     }),
     "constraints": frozenset({"confirmed", "suggested"}),
     "provenance": frozenset({
         "created_at", "engine_version", "fit_seed", "lineage",
         "dependencies", "config", "config_hash"}),      # not shown
     "diagnostics": frozenset({
-        "calendars", "entities", "functions", "structure", "sums",
+        "calendars", "copies", "entities", "functions", "structure", "sums", "coordinates",
+        "intraday",                                      # not shown (ADR-0018)
+        "temporal",                                      # suggested panels and series
+        "ratios",            # not shown: each ratio is in model.sums, on its column's card
+        "budget",            # not shown: the row limit of the fit (ADR-0024); `ectype profile`
+                             # and `ectype inspect` print its notes
         # written by mutate and merge; the page says how the fingerprint was made (lineage)
         # and does not show their detail
         "targets_source", "merge_dropped_constraints", "merge_scoped_constraints",
@@ -136,8 +148,12 @@ GROUP_FLOOR = 0.95
 SYMMETRIC_MEASURES = frozenset({"spearman", "cramers_v"})
 
 _EXTRA_SECTIONS = ("temporal", "population", "relational")
+#: units and methods of a time-of-day spec this report can describe (ADR-0018)
+INTRADAY_UNITS = frozenset({"us", "hhmm"})
+INTRADAY_METHODS = frozenset({"transport"})
 _NOT_SELECTED_KINDS = (("structure", "ordering"), ("functions", "computed"), ("sums", "sum"),
-                       ("entities", "entity"), ("calendars", "weekly"))
+                       ("entities", "entity"), ("calendars", "weekly"), ("copies", "copy"),
+                       ("temporal", "time shape"))
 
 
 # -- small, total readers ---------------------------------------------------------------------
@@ -354,7 +370,14 @@ class _Builder:
         self.identities: dict[str, tuple[int, Mapping[str, Any]]] = {}
         self.split_parts: dict[str, tuple[Mapping[str, Any], int]] = {}
         self.sum_totals: dict[str, Mapping[str, Any]] = {}
+        self.places: dict[str, tuple[str, Mapping[str, Any]]] = {}
+        #: the member of a ``ratio`` sum (ADR-0023): its base times a hidden ratio
+        self.ratio_parts: dict[str, Mapping[str, Any]] = {}
         self.fn_applied: dict[str, Mapping[str, Any]] = {}
+        #: near-copies (``copy`` transforms, ADR-0021) by target, and the copy records of the
+        #: diagnostics (computed copies and near-copies) by column
+        self.copies: dict[str, tuple[int, Mapping[str, Any]]] = {}
+        self.copy_applied: dict[str, Mapping[str, Any]] = {}
         self.pseudonyms: Mapping[str, Any] = {}
         self.unread = self.view.unread
         self._models: dict[str, Any] = {}
@@ -447,6 +470,8 @@ class _Builder:
                 continue
             if kind == "identity":
                 self.identities.setdefault(target, (i, _d(t)))
+            elif kind == "copy":
+                self.copies.setdefault(target, (i, _d(t)))
             elif kind == "difference" or kind not in TRANSFORM_KINDS:
                 self.differences.setdefault(target, (i, _d(t)))
         for s in _l(_get(self.model, "sums")):
@@ -459,10 +484,22 @@ class _Builder:
                 total = _s(_get(s, "total"))
                 if total:
                     self.sum_totals.setdefault(total, _d(s))
+            elif mode == "ratio":
+                for p in parts:
+                    self.ratio_parts.setdefault(p, _d(s))
+        for x in _l(_get(self.model, "coordinates")):
+            a, b = _s(_get(x, "latitude")), _s(_get(x, "longitude"))
+            if a and b:
+                self.places.setdefault(a, (b, _d(x)))
+                self.places.setdefault(b, (a, _d(x)))
         for rec in _l(_get(_d(_get(self.mdiag, "functions")), "applied")):
             col = _s(_get(rec, "column"))
             if col:
                 self.fn_applied.setdefault(col, _d(rec))
+        for rec in _l(_get(_d(_get(self.mdiag, "copies")), "applied")):
+            col = _s(_get(rec, "column"))
+            if col:
+                self.copy_applied.setdefault(col, _d(rec))
 
     def read_unknown_sections(self) -> None:
         m = self.m
@@ -480,8 +517,18 @@ class _Builder:
             self.unread.append(v.Unread(where="extensions", what="unexpected value",
                                         reason=f"expected an object, found {_kind_of(ext)}"))
         for name in _EXTRA_SECTIONS:
-            if _get(m, name) is not None:
-                self.view.extra_sections.append(name)
+            sec = _get(m, name)
+            if sec is None:
+                continue
+            if name == "temporal" and _s(_get(sec, "kind")) == "panel":
+                # a panel section is described in the Structure part (ADR-0026): the fit
+                # writes its description; a section of an engine before 0.2 has none
+                lines = [_text(x) for x in _l(_get(sec, "description")) if _text(x)]
+                self.view.structure.panel = lines or [
+                    "Panel model of an engine before 0.2 (section format 1): raw scale, "
+                    "generated with the generation guards of this engine."]
+                continue
+            self.view.extra_sections.append(name)
 
     # -- overview -----------------------------------------------------------------------------
     def read_overview(self) -> None:
@@ -529,10 +576,12 @@ class _Builder:
                                           what="could not be read", reason=_err(e),
                                           column=name or None))
         listed = set(self.by_name)
-        hidden = {lat for _, t in self.differences.values()
+        hidden = {lat for _, t in [*self.differences.values(), *self.copies.values()]
                   for lat in [_s(_get(_d(_get(t, "params")), "latent"))] if lat}
         for s in _l(_get(self.model, "sums")):
             hidden.update(_strs(_get(s, "latents")))
+        for x in _l(_get(self.model, "coordinates")):
+            hidden.add(_s(_get(x, "latent")))          # the place of a pair (ADR-0017)
         for key in self.marginals:
             name = _s(key, repr(key))
             if name not in listed and name not in hidden:
@@ -615,6 +664,12 @@ class _Builder:
             cv.formula = _text(_get(d, "expression"))
             cv.inputs = self.derived_inputs(name, _s(_get(d, "expression")))
             return
+        if name in self.copies:
+            _, t = self.copies[name]
+            cv.handling = "computed"
+            cv.inputs = _strs(_get(t, "inputs"))
+            cv.formula = _text(self.copy_text(name, t))
+            return
         if name in self.differences:
             i, t = self.differences[name]
             self.offset(cv, i, t)
@@ -629,6 +684,20 @@ class _Builder:
         if name in self.split_parts:
             s, j = self.split_parts[name]
             self.share(cv, s, j)
+            return
+        if name in self.places:
+            other, x = self.places[name]
+            cv.handling = "computed"
+            cv.inputs = [other]
+            cv.formula = _text(f"one place with {other} (ADR-0017): a point drawn inside a "
+                               f"cell of the source's points")
+            return
+        if name in self.ratio_parts:
+            s = self.ratio_parts[name]
+            cv.handling = "computed"
+            cv.inputs = [_s(_get(s, "total"))]
+            cv.formula = _text(f"{name} = {_s(_get(s, 'total'))} * its ratio, a hidden column "
+                               f"modeled in its place (ADR-0023, replicate weights)")
             return
         if name in self.sum_totals:
             s = self.sum_totals[name]
@@ -645,6 +714,20 @@ class _Builder:
             cv.unread.append(v.Unread(where=f"columns.{name}",
                                       what="column with no model and no known arrangement",
                                       column=name))
+
+    def copy_text(self, name: str, t: Mapping[str, Any]) -> str:
+        """``"current equals amount on 97.0% of rows; modeled where it differs"``."""
+        inputs = _strs(_get(t, "inputs"))
+        params = _d(_get(t, "params"))
+        f = inputs[0] if inputs else "?"
+        scale = _get(params, "scale")
+        if scale is not None and _num(scale) not in (None, 1.0):
+            f = f"{f} * {scale}"
+        if _get(params, "decimals") is not None:
+            f = f"round({f}, {_int(_get(params, 'decimals'))})"
+        share = _num(_get(self.copy_applied.get(name), "agreement"))
+        on = f" on {share:.1%} of rows" if share is not None else " on most rows"
+        return f"{name} equals {f}{on}; modeled where it differs (a near-copy)"
 
     def derived_inputs(self, name: str, expression: str) -> list[str]:
         rec = self.fn_applied.get(name)
@@ -1251,7 +1334,9 @@ class _Builder:
         self.guard("model.entities", self.read_entities)
         self.guard("model.references", self.read_references)
         self.guard("model.calendars", self.read_calendars)
+        self.guard("model.intraday", self.read_intraday)
         self.guard("constraints", self.read_constraints)
+        self.guard("diagnostics.temporal", self.read_temporal_suggestions)
         self.guard("diagnostics", self.read_not_applied)
 
     def read_transforms(self) -> None:
@@ -1271,6 +1356,15 @@ class _Builder:
                     st.computed.append(v.Computed(
                         column=target, formula=_text(_identity_text(target, inputs, params)),
                         inputs=inputs, family="identity", source=_s(_get(params, "source"))))
+                    return
+                if kind == "copy":
+                    rec = self.copy_applied.get(target)
+                    agree = _num(_get(rec, "agreement")) if rec is not None else None
+                    st.computed.append(v.Computed(
+                        column=target, formula=_text(self.copy_text(target, t)),
+                        inputs=inputs, family="near_copy",
+                        exceptions=None if agree is None else 1.0 - agree,
+                        source=_s(_get(params, "source"))))
                     return
                 if kind != "difference":
                     # carried as found: an ordering-like item with the raw kind as ``how``
@@ -1334,6 +1428,10 @@ class _Builder:
                 col = _s(_get(d, "column"))
                 expr = _s(_get(d, "expression"))
                 rec = self.fn_applied.get(col)
+                cp = self.copy_applied.get(col)
+                if rec is None and cp is not None:
+                    # a computed copy (ADR-0021): its record is the copy's
+                    rec = {"family": "copy", "exception_rate": _get(cp, "exception_rate")}
                 st.computed.append(v.Computed(
                     column=col, formula=_text(expr), inputs=self.derived_inputs(col, expr),
                     family=_s(_get(rec, "family")) if rec is not None else "declared",
@@ -1487,6 +1585,51 @@ class _Builder:
                                                  tied_to=_strs(_get(c, "anchors")), period=p))
             self.guard(f"model.calendars[{i}]", one)
 
+    def read_intraday(self) -> None:
+        """The time of day of timestamp columns (ADR-0018), onto their column cards."""
+        for i, d in enumerate(self.expect_list("model.intraday", _get(self.model, "intraday"))):
+            def one(i: int = i, d: Any = d) -> None:
+                d = self.expect_dict(f"model.intraday[{i}]", d)
+                if not d:
+                    return
+                col = _s(_get(d, "column"))
+                unit = _s(_get(d, "unit"), "us") if "unit" in d else "us"
+                method = _s(_get(d, "method"), "transport") if "method" in d else "transport"
+                if unit not in INTRADAY_UNITS or method not in INTRADAY_METHODS:
+                    self.unread.append(v.Unread(where=f"model.intraday[{i}]",
+                                                what=f"time of day with unit '{unit}' and "
+                                                     f"method '{method}'",
+                                                column=col or None))
+                    return
+                cv = self.view.column(col)
+                if cv is None:
+                    return
+                per = 1e-6 if unit == "us" else 60.0          # stored unit -> seconds
+                day = 86_400_000_000 if unit == "us" else 1_440
+                step = _num(_get(d, "step"))
+                heaping: list[list[float]] = []
+                for lv in _l(_get(d, "levels")):
+                    pair = [_num(x) for x in _l(lv)]
+                    a, b = (pair + [None, None])[:2]
+                    if len(pair) == 2 and a is not None and b is not None:
+                        heaping.append([a * per, b])
+                hours: list[float] = []
+                rows = [[x for x in (_num(y) for y in _l(r)) if x is not None]
+                        for r in _l(_get(d, "profile"))]
+                rows = [r for r in rows if r and len(r) % 24 == 0]
+                if rows and all(len(r) == len(rows[0]) for r in rows):
+                    k = len(rows[0]) // 24
+                    mean = [sum(r[j] for r in rows) / len(rows) for j in range(len(rows[0]))]
+                    hours = [sum(mean[h * k:(h + 1) * k]) for h in range(24)]
+                cv.time_of_day = v.TimeOfDay(
+                    clock="timestamp" if unit == "us" else "hhmm",
+                    step=None if step is None else step * per,
+                    date_only=step is not None and step >= day,
+                    heaping=heaping, hour_shares=hours,
+                    by_weekday=(_int(_get(d, "slots")) or 1) > 1 and bool(hours),
+                    follows=(_s(_get(d, "base")) or None) if not hours else None)
+            self.guard(f"model.intraday[{i}]", one)
+
     def read_constraints(self) -> None:
         from ectype.fingerprint.aliases import constraint_aliases
 
@@ -1527,6 +1670,25 @@ class _Builder:
             fams[f] = fams.get(f, 0) + 1
         st.suggested_families = [v.Fact(label=f, number=float(n), unit="constraints")
                                  for f, n in sorted(fams.items(), key=lambda x: (-x[1], x[0]))]
+
+    def read_temporal_suggestions(self) -> None:
+        st = self.view.structure
+        for rec in _l(_get(_d(_get(self.mdiag, "temporal")), "suggested")):
+            if not isinstance(rec, Mapping):
+                continue
+            time_col, entity_col = _s(_get(rec, "time_col")), _s(_get(rec, "entity_col"))
+            confirm = f"time={time_col}" + (f",entity={entity_col}" if entity_col else "")
+            st.temporal.append(v.TemporalSuggestion(
+                id=_s(_get(rec, "id")), shape=_s(_get(rec, "shape")), time_col=time_col,
+                entity_col=entity_col, spacing=_s(_get(rec, "spacing")),
+                cadence=_s(_get(rec, "cadence")), n_entities=_int(_get(rec, "n_entities")),
+                rows_per_entity=[x for x in (_num(y) for y in _l(_get(rec, "rows_per_entity")))
+                                 if x is not None],
+                attributes=sum(1 for e in _l(_get(rec, "entity_test"))
+                               if isinstance(e, Mapping) and _get(e, "passed") is True),
+                order_columns=sum(1 for e in _l(_get(rec, "order_test"))
+                                  if isinstance(e, Mapping) and _get(e, "passed") is True),
+                confirm=confirm, grid=_text(_get(rec, "grid"))))
 
     def read_not_applied(self) -> None:
         st = self.view.structure
@@ -1668,8 +1830,11 @@ def _identity_text(target: str, inputs: Sequence[str], params: Mapping[str, Any]
 
 
 def _sum_text(s: Mapping[str, Any]) -> str:
-    """``total = a + b - c`` (as the engine writes it in its diagnostics)."""
+    """``total = a + b - c`` (as the engine writes it in its diagnostics); a ``ratio``
+    (ADR-0023) is ``part = total * ratio``."""
     parts = _strs(_get(s, "parts"))
+    if _s(_get(s, "mode")) == "ratio":
+        return f"{', '.join(parts)} = {_s(_get(s, 'total'))} * ratio"
     signs = [-1 if _int(x) == -1 else 1 for x in _l(_get(s, "signs"))]
     if len(signs) != len(parts):
         signs = [1] * len(parts)
@@ -1686,7 +1851,7 @@ def _sum_text(s: Mapping[str, Any]) -> str:
 def _subject(section: str, rec: Mapping[str, Any]) -> str:
     if section == "structure":
         return _s(_get(rec, "expression"))
-    if section == "functions":
+    if section in ("functions", "copies"):
         col, base = _s(_get(rec, "column")), _s(_get(rec, "base"))
         return f"{col} from {base}" if base else col
     if section == "sums":
@@ -1694,6 +1859,9 @@ def _subject(section: str, rec: Mapping[str, Any]) -> str:
     if section == "entities":
         attr, key = _s(_get(rec, "attribute")), _s(_get(rec, "key"))
         return f"{attr} of {key}" if key else attr
+    if section == "temporal":
+        ent, time = _s(_get(rec, "entity_col")), _s(_get(rec, "time_col"))
+        return f"{ent} over {time}" if ent else time
     return _s(_get(rec, "column"))
 
 

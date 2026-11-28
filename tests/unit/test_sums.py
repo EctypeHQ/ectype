@@ -412,7 +412,7 @@ def _split(total="t", parts=("a", "b", "c"), **kw) -> SumSpec:
 
 
 @pytest.mark.parametrize("spec, problem", [
-    (_split(mode="ratio"), "unknown mode"),
+    (_split(mode="product"), "unknown mode"),
     (_split(rounding="banker"), "unknown rounding"),
     (_split(total=None), "exactly one of total and constant"),
     (_split(constant=100.0), "exactly one of total and constant"),
@@ -514,7 +514,7 @@ def fitted() -> tuple[pl.DataFrame, Fingerprint, pl.DataFrame]:
 def test_a_fitted_fingerprint_computes_its_sums(fitted, tmp_path):
     df, fp, syn = fitted
     model = fp.manifest.model
-    assert len(model.sums) == 2 and fp.manifest.fingerprint_version.startswith("0.4")
+    assert len(model.sums) == 2 and fp.manifest.fingerprint_version.startswith("0.5")
     made = computed_columns(model.sums)
     assert not set(made) & set(model.marginals) and not set(made) & set(model.encodings)
     shares = set(share_schemas(model.sums))
@@ -581,7 +581,7 @@ def test_structure_modes(fitted):
 def test_a_reader_rejects_a_sum_it_does_not_understand(fitted):
     _, fp, _ = fitted
     raw = fp.manifest.model_dump(mode="json")
-    raw["model"]["sums"][0]["mode"] = "ratio"
+    raw["model"]["sums"][0]["mode"] = "product"
     odd = Fingerprint(Manifest.model_validate(raw), fp.arrays, fp.calibration, fp._sealed_bytes) \
         if hasattr(fp, "_sealed_bytes") else None
     manifest = Manifest.model_validate(raw)
@@ -606,8 +606,9 @@ def test_scenarios_and_calibration_know_computed_columns(fitted):
     df, fp, _ = fitted
     with pytest.raises(ScenarioError, match="computed by a sum"):
         mutate(fp, shift={"male": 5.0})
-    with pytest.raises(ScenarioError, match="computes totals or parts"):
-        merge([fp, fp], [0.5, 0.5])
+    both = merge([fp, fp], [0.5, 0.5], n_sample=2000)        # the sum is kept (ADR-0025)
+    mixed = Generator(both).generate(1500, seed=4)
+    assert (mixed["residents"] == mixed["female"] + mixed["male"] + mixed["unknown_sex"]).all()
     moved = mutate(fp, shift={"noise": 5.0})
     out = Generator(moved.fingerprint if hasattr(moved, "fingerprint") else moved).generate(
         1500, seed=4)

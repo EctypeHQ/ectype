@@ -66,3 +66,11 @@ def test_generates(saved):
     assert df.height == 50
     expected = [c.name for c in fp.manifest.columns if c.role.value != "excluded"]
     assert df.columns == expected
+
+
+def test_generates_time_ordered_output(saved):
+    _, fp = saved
+    if fp.manifest.temporal is None:
+        pytest.skip("no temporal section")
+    out = ectype.generate_temporal(fp, seed=1)
+    assert out.height > 0

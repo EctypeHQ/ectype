@@ -18,6 +18,10 @@ Pipeline for every chunk ``i`` (random streams are ``rng.stream(seed, "chunk", i
    Calendars (format 0.4, ``model.calendars``, ADR-0012) run next: a date column with a
    weekly profile has its rows moved by whole days onto that profile, with one uniform number
    per row and calendar from the chunk's ``"decode"`` stream (``profiling.calendar``).
+   The time of day of timestamp columns (``model.intraday``, ADR-0018) is restored after
+   them: the day is kept, the time of day is mapped onto the source's day, rounded to its
+   heaping levels and floored to its step, with two uniform numbers per row and spec from
+   the same stream (``profiling.intraday``).
    Entity groups (format 0.4, ``model.entities``, ADR-0013) run last: the key of a group is
    made to agree with the group's anchor column (a row whose key belongs to another anchor
    value gets a key of its own value, with one uniform number per row and anchored group
@@ -34,6 +38,10 @@ Pipeline for every chunk ``i`` (random streams are ``rng.stream(seed, "chunk", i
    :class:`GenerationError` reports the acceptance rate and the violated constraint ids;
 7. identifiers are assigned to the accepted rows from the *global* output row index
    (``int_sequence`` is ``start + index``, so it is unique across chunks);
+   Pooled rows of pseudonymised columns with a pool (``model.stand_ins``, ADR-0019) get
+   fresh stand-ins right after decoding, before the cast to source dtypes (stream
+   ``(seed, "chunk", i, "stand_in")``; the pool's weights come from
+   ``(seed, "stand_in", column, "key")``, ``generation.stand_ins``);
 8. reference keys (format 0.4, ``model.references``, ADR-0013): up to here a ``reference``
    column holds the group size the model drew for the row. The accepted rows of the chunk
    that drew the same size are now grouped at random, and every group gets a fresh key
@@ -84,6 +92,8 @@ from ectype.profiling.reference import finish_references, reference_capacity
 from ectype.rng import stream
 
 #: Give up on a chunk early if no candidate at all was accepted in this many rounds.
+#: decoding rounds spent finding the template rows of a key's stand-ins (ADR-0019)
+_TEMPLATE_ROUNDS = 8
 ZERO_ACCEPTANCE_ROUNDS = 5
 #: Floor on the estimated acceptance rate when sizing top-up batches.
 _MIN_RATE = 0.01
@@ -145,6 +155,7 @@ class Generator:
         self.encoder = None
         self.joint = None
         self._perm: np.ndarray | None = None
+        self._pools: dict[int, Any] = {}
         if plan_.feature_columns:
             marginals = {c: marginal_from_spec(model.marginals[c], fp.arrays)
                          for c in plan_.feature_columns}
@@ -155,10 +166,13 @@ class Generator:
             columns = [plan_.schema_of(c) for c in plan_.feature_columns]
             inner = MixedEncoder.from_specs(specs, marginals, columns, fp.arrays)
             self.encoder = inner
-            if plan_.transforms or plan_.orderings or plan_.calendars or plan_.sums:
+            if (plan_.transforms or plan_.orderings or plan_.calendars or plan_.sums
+                    or plan_.intraday or plan_.coordinates):
                 self.encoder = StructuredEncoder(inner, plan_.transforms,
                                                  {**plan_.schemas, **plan_.latent_schemas},
-                                                 plan_.orderings, plan_.calendars, plan_.sums)
+                                                 plan_.orderings, plan_.calendars, plan_.sums,
+                                                 intraday=plan_.intraday,
+                                                 coordinates=plan_.coordinates)
             if plan_.entities:
                 from ectype.profiling.entity import EntityEncoder
                 self.encoder = EntityEncoder(self.encoder, plan_.entities)
@@ -216,8 +230,75 @@ class Generator:
         return int(n), seed, chunk
 
     # -- candidate rows --------------------------------------------------------------------
+    def _stand_ins(self, seed: int) -> Any:
+        """The pools of fresh stand-ins for pooled rows (ADR-0019) for one seed, or None."""
+        if not self.plan.stand_ins:
+            return None
+        cached = self._pools.get(seed)
+        if cached is None:
+            from ectype.generation.stand_ins import StandIns
+            direct: dict[str, list[str]] = {}
+            for g in self.fingerprint.manifest.model.entities:
+                cols = [a.column for a in g.attributes]
+                if g.anchor is not None:
+                    cols.append(g.anchor.column)
+                direct.setdefault(g.key, []).extend(cols)
+            # an attribute that is itself a group's key brings that group's attributes along
+            # (company -> ZIP code -> city)
+            carry: dict[str, list[str]] = {}
+            for key in direct:
+                seen: list[str] = []
+                todo = list(direct[key])
+                while todo:
+                    c = todo.pop(0)
+                    if c != key and c not in seen:
+                        seen.append(c)
+                        todo.extend(direct.get(c, []))
+                carry[key] = seen
+            cached = StandIns(self.plan.stand_ins, self.fingerprint.arrays, seed,
+                              self._templates(seed, carry))
+            self._pools = {seed: cached}
+        return cached
+
+    def _templates(self, seed: int, carry: dict[str, list[str]]) -> dict[str, pl.DataFrame]:
+        """One decoded pooled row per stand-in of each entity key with a pool (ADR-0019): the
+        group's columns of rows the model decodes with the key pooled, from streams of their
+        own, so they do not depend on chunks. Fewer rows than stand-ins (a key that is rarely
+        pooled) are reused in turn."""
+        out: dict[str, pl.DataFrame] = {}
+        if self.joint is None or self.encoder is None:
+            return out
+        for key, attrs in carry.items():
+            spec = self.plan.stand_ins.get(key)
+            if spec is None:
+                continue
+            count = int(spec.params["count"])
+            joint_rng = stream(seed, "stand_in", "template", key, "joint")
+            decode_rng = stream(seed, "stand_in", "template", key, "decode")
+            parts: list[pl.DataFrame] = []
+            got = 0
+            for _ in range(_TEMPLATE_ROUNDS):
+                z = self.joint.sample(2 * count + 1000, joint_rng)
+                if self._perm is not None:
+                    z = z[:, self._perm]
+                z = z[np.isfinite(z).all(axis=1)]
+                feats = self.encoder.decode(z, decode_rng)
+                cols = [a for a in attrs if a in feats.columns and a != key]
+                if key not in feats.columns or not cols:
+                    break
+                sel = feats.filter(pl.col(key).cast(pl.String) == OTHER).select(cols)
+                parts.append(sel)
+                got += sel.height
+                if got >= count:
+                    break
+            if got:
+                out[key] = pl.concat(parts).head(count)
+        return out
+
     def _candidates(self, b: int, joint_rng: np.random.Generator,
-                    decode_rng: np.random.Generator, stats: _RunStats) -> pl.DataFrame:
+                    decode_rng: np.random.Generator, stats: _RunStats,
+                    pools: Any = None, pool_rng: np.random.Generator | None = None
+                    ) -> pl.DataFrame:
         if self.encoder is not None and self.joint is not None:
             z = self.joint.sample(b, joint_rng)
             if self._perm is not None:
@@ -232,6 +313,10 @@ class Generator:
                     (~finite).sum())
                 z = z[finite]
             feats = self.encoder.decode(z, decode_rng)
+            if pools is not None and pool_rng is not None:
+                # pooled rows of pseudonymised columns get fresh stand-ins (ADR-0019), before
+                # the cast to source dtypes would turn an integer column's pool into nulls
+                feats = pools.expand(feats, pool_rng)
             df = pl.DataFrame({_ROW: np.zeros(feats.height, dtype=np.int8)})
             df = df.hstack(self._normalize(feats, stats))
         else:
@@ -289,6 +374,10 @@ class Generator:
         if features.width:
             feats = features.select([c for c in features.columns
                                      if c in plan.decoded_columns or c in plan.latent_schemas])
+            if plan.coordinates:
+                # undecoded places (rather than the pairs): draw the points
+                from ectype.profiling.coordinates import apply_coordinates
+                feats = apply_coordinates(feats, plan.coordinates, plan.schemas, None)
             if plan.steps or plan.sums:
                 # undecoded latents (rather than source columns): compute their targets; the
                 # orderings are enforced as in decoding (a no-op on rows that went through it)
@@ -330,6 +419,8 @@ class Generator:
         plan = self.plan
         joint_rng = stream(seed, "chunk", i, "joint")
         decode_rng = stream(seed, "chunk", i, "decode")
+        pools = self._stand_ins(seed)
+        pool_rng = stream(seed, "chunk", i, "stand_in") if pools is not None else None
         max_rounds = max(1, int(self.fingerprint.manifest.generation.max_rejection_rounds))
         parts: list[pl.DataFrame] = []
         accepted = sampled = 0
@@ -342,7 +433,7 @@ class Generator:
             else:
                 rate = max(accepted / max(sampled, 1), _MIN_RATE)
                 b = min(cap, math.ceil(need / rate * 1.2) + 8)
-            frame = self._candidates(b, joint_rng, decode_rng, stats)
+            frame = self._candidates(b, joint_rng, decode_rng, stats, pools, pool_rng)
             sampled += b
             rounds += 1
             if plan.constraints:

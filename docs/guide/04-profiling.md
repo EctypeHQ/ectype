@@ -43,12 +43,19 @@ orders = pl.DataFrame({
 | `joint` | `None`: the chain copula | Joint model by name: `"chain_copula"`, `"gaussian_copula"`, `"forest_copula"`, `"gaussian_mixture_copula"`, `"vine_copula"`, `"independent"` or `"auto"`. Left at `None`, `effort` chooses, and fits the chain copula unless you ask for `"fast"`. See [Joint models](#joint-models). |
 | `effort` | `"balanced"` | How much fitting time to spend, when you would rather not name a model: `"fast"`, `"balanced"` or `"best"`. An explicit `joint` wins. See [Joint models](#joint-models). |
 | `joint_options` | `None` | Options of the joint model's fit, e.g. `{"work_budget": None}` to fit a very wide table with the chain copula in full. See [Wide and tall tables](#wide-and-tall-tables). |
-| `name` | `"dataset"` | Dataset name recorded in the manifest. |
+| `name` | `"dataset"` | Dataset name recorded in the manifest, shown by `ectype inspect` and in reports. The default is `"dataset"` also when the table is given as a file path: a file name can carry a client or project name, so it is stored only when you pass it. `ectype.fit` takes it too; `ectype profile` takes `--name` and, without it, prints the file's name as a suggestion. |
+| `row_limit` | `"default"`: by `effort` | The most rows the statistics are learned from: 200,000 for `"fast"`, 500,000 for `"balanced"`, every row for `"best"`; `None` uses every row. See [Large tables](#large-tables). |
+| `progress` | `None` | A callable that receives each step of the fit and the expected fit time (`ectype.budget.FitProgress`). See [Large tables](#large-tables). |
 | `max_pairs` | `200` | Cap on the number of column pairs that get bivariate targets. |
 | `suggest_constraints` | `True` | Infer candidate constraints (never binding until confirmed). |
-| `temporal` | `None` | `"auto"` or `{"time_col": ..., "entity_col": ..., "value_cols": [...]}`. See [Time series](10-time-series.md). |
-| `structure` | `"auto"` | Model orderings and identities directly, make totals and their parts add up, compute columns that are a function of another, keep the weekly pattern of dates, and keep the attributes of a repeated entity together: `"auto"`, `"confirmed"` or `"off"`. See [Structural relationships](#structural-relationships). |
+| `temporal` | `None` | `"auto"`, `{"time_col": ..., "entity_col": ..., "value_cols": [...]}` or a suggestion from `fp.temporal_suggestions`. See [Time series](10-time-series.md). |
+| `suggest_temporal` | `True` | With `temporal` unset, look for a panel, per-entity events or a series and record it as a suggestion (never applied until confirmed). See [Suggested panels](10-time-series.md#suggested-panels). |
+| `structure` | `"auto"` | Model orderings and identities directly, make totals and their parts add up, compute columns that are a function of another, keep the weekly pattern of dates and the time of day of timestamps, and keep the attributes of a repeated entity together: `"auto"`, `"confirmed"` or `"off"`. See [Structural relationships](#structural-relationships). |
 | `entities` | `None` | Entity groups you declare, `{"key_col": ["attribute_col", ...]}`. See [Entity groups](#entity-groups). |
+| `coordinates` | `"auto"` | With `structure="auto"`, find a latitude and longitude pair by name and model it as one place (`"auto"`), declare pairs yourself, `[("lat", "lon")]` (projected coordinates too), or model them as separate columns (`"off"`). See [Coordinates](#coordinates). |
+| `rare_stand_ins` | `"expand"` | Rows of a pseudonymised column whose value is below the support minimum: fresh stand-ins whose sizes are not learned from the rare values (`"expand"`), or `"__other__"` as in 0.1.0 (`"pool"`). See [Personal-looking columns](#personal-looking-columns). |
+| `email_domains` | `"replace"` | Domains of an identifier column of e-mail addresses: `"replace"` writes every address at one reserved example domain and stores nothing about the source's domains; `"providers"` keeps public mail providers held by `min_category_support` addresses, with their shares. See [Identifier formats](#identifier-formats). |
+| `copies` | `"auto"` | With `structure="auto"`, look for copies and near-copies of a column (`"auto"`) or not (`"off"`). See [Copies and near-copies](#copies-and-near-copies). |
 
 ## What the profiler infers
 
@@ -75,7 +82,8 @@ Each column gets a logical type, a role and a confidence for the inference:
 
 - **Logical types:** `continuous`, `discrete`, `boolean`, `categorical`, `datetime`, `string`,
   `text`.
-- **Roles:** `feature` (modeled), `identifier` (regenerated, never copied), `pseudonym`
+- **Roles:** `feature` (modeled), `identifier` (regenerated in the format of its values,
+  never copied, see [Identifier formats](#identifier-formats)), `pseudonym`
   (modeled as a categorical whose labels are replaced by stand-in tokens, see
   [Personal-looking columns](#personal-looking-columns)), `reference` (a repeating key:
   modeled by how many rows share it and generated as fresh keys, see
@@ -86,6 +94,39 @@ The profiler got one thing wrong here: `store` holds numeric codes that are real
 `revenue` keeps the role `feature`, but it is not modeled on its own: the profiler found that it
 is the product of two other columns and computes it from them (see
 [Structural relationships](#structural-relationships)).
+
+### Values a column takes as they are written
+
+A few kinds of column hold values whose form matters as much as their distribution. The
+profiler recognises them from the data, and each column's notes say what was found
+([ADR-0022](../adr/0022-single-column-realism.md)):
+
+- **Times shared by many rows.** A timestamp or date that takes a few values, each on many rows
+  (the time a batch of records was exported or loaded), is generated as that set of times,
+  with their shares. It applies when the times held by at least `min_category_support` rows
+  (and at least 5) cover 98% of the rows, and there are no more of them than the policy's
+  quantile grid would store (101 under `standard`). A time is stored exactly only under that
+  rule, the rule for a category label; the few rows on rarer times take the nearest kept one.
+- **Dates with spikes.** A date column (or a timestamp whose every value is at midnight) with
+  days that hold far more rows than the days around them (a closing date, the end of a year)
+  keeps those days and their shares, with the same rule for what is stored. The other rows
+  follow the quantile model. The spikes must hold at least 5% of the rows.
+- **Dates written as whole numbers.** A whole-number column in which every value is a valid
+  date written as `YYYYMMDD` (`20240131`), with at least 30 distinct values over two months
+  or more, is modeled as a date and written back as such numbers, so every generated value
+  is a valid date. In expressions (derived columns, constraints) the column is a date:
+  `year(opened) >= 2020`, not `opened >= 20200101`.
+- **Numbers kept as text.** A text column of numbers keeps the form its values share: the
+  width and alignment of a fixed-width file, the number of decimals written in each decade
+  (`4.0` for a rate beside `123456` for a count), and the token written for a missing value
+  (`-`, `N/A`).
+
+A fitted family is also checked against the data for a point mass of its own: a normal
+fitted to a positive amount near zero would put the mass it has below zero on zero, a
+value no source row holds. Such a family is not used, and the column's notes say so.
+
+To keep a column out of these rules, override its logical type (`overrides={"opened":
+{"logical_type": "discrete"}}` keeps `YYYYMMDD` numbers as plain integers).
 
 ## Structural overrides
 
@@ -122,6 +163,7 @@ ectype profile orders.parquet -o orders.dfp --override store=categorical --overr
 
 ```text
 wrote orders.dfp
+  name: dataset (give the fingerprint a name with --name orders)
   1000 rows x 8 columns, policy=standard, targets=29 calibration + 26 sealed
   joint model: chain_copula (effort="balanced", the default)
   3 suggested constraints (review with: ectype constraints orders.dfp --list)
@@ -129,6 +171,75 @@ wrote orders.dfp
 ```
 
 `comment=:excluded` sets only the role; `store=categorical` sets only the type.
+
+## Identifier formats
+
+An identifier is never copied: every value is regenerated. A text identifier keeps the format
+its values share, so the output looks like the source:
+
+```python
+rng3 = np.random.default_rng(5)
+providers = ["gmail.com", "yahoo.com", "outlook.com"]
+syllables = ["ka", "lo", "mi", "ne", "ru", "sa", "to", "vi"]
+addresses = []
+for i in range(2000):
+    local = "".join(rng3.choice(syllables, 2)) + "." + "".join(rng3.choice(syllables, 3))
+    domain = providers[i % 3] if i % 4 else f"firm{i % 40}.example.org"
+    addresses.append(f"{local}{i}@{domain}")
+accounts = pl.DataFrame({
+    "account_id": [f"CUST-{i:06d}" for i in range(100, 2100)],
+    "email": addresses,
+    "balance": np.round(rng3.gamma(2.0, 300.0, 2000), 2),
+})
+fp_accounts = ectype.fit(accounts, name="accounts")
+for col in ("account_id", "email"):
+    print(fp_accounts.manifest.column(col).notes[-1])
+out_accounts = ectype.Generator(fp_accounts).generate(4, seed=1)
+print(out_accounts.select("account_id", "email").rows())
+```
+
+```text
+identifier generated in 1 format(s) learned from its values: 'CUST-' then 6 digits (a sequence from 'CUST-002100', above every source value); no generated value equals a source value
+e-mail addresses generated in 4 local-part form(s) learned from their run lengths (lower case; letters are pronounceable syllables, never a source local part); every domain replaced by example.com (email_domains='replace': nothing about the source's domains is stored)
+[('CUST-002100', 'buto.pizite14@example.com'), ('CUST-002101', 'bebu.saniri332@example.com'), ('CUST-002102', 'tibu.kurusu329@example.com'), ('CUST-002103', 'fami.jelumi5662@example.com')]
+```
+
+**What is learned.** Values are grouped by their skeleton (letters and digits replaced by a
+placeholder, punctuation kept). A group is a *format* when at least `min_category_support`
+distinct values (10 under `standard`, 20 under `strict`) and 5% of the values have it. Inside a
+format, a run of letters or digits is kept as written only when every value of the format has
+it: `CUST-` and the year of `INV-2023-00012` are kept, a prefix shared by a handful of values
+is not stored at all. Every other position keeps its class: a digit, an upper- or lower-case
+letter, a hex digit.
+
+**What is generated.** Keys that count up continue above the largest source key, rounded up to
+two significant digits; random keys are drawn from a permutation of the format's space whose
+key is checked at fit time, so that no source value can come out. Either way no generated
+identifier equals a source value.
+
+**E-mail addresses** that are identifiers (one per row) are generated as e-mail addresses: the
+local part keeps its form (letter runs, digit runs and punctuation, with their lengths) and its
+case, with pronounceable letters that never spell a source local part. By default every
+address is at `example.com`, a name reserved for examples, and nothing about the source's
+domains is stored, as in 0.1.0.
+
+`email_domains="providers"` (CLI `--email-domains providers`) keeps the domains that are public
+mail providers (`gmail.com`, `outlook.com` and the like) held by `min_category_support`
+addresses, with their shares. Every other domain says where someone works or lives and is
+replaced by a stand-in under `example.com`; here the 25% of addresses at `firm*.example.org`
+come out at stand-in domains. The fingerprint then stores which public providers the source
+uses and how often:
+
+```python
+fp_providers = ectype.fit(accounts, name="accounts", email_domains="providers")
+print(fp_providers.manifest.column("email").notes[-1])
+print(ectype.Generator(fp_providers).generate(4, seed=1)["email"].to_list())
+```
+
+```text
+e-mail addresses generated in 4 local-part form(s) learned from their run lengths (lower case; letters are pronounceable syllables, never a source local part); domains kept: gmail.com, outlook.com, yahoo.com (public mail providers held by at least 10 addresses); 25.0% of the addresses had another domain, replaced by stand-in domains under example.com
+['buto.pizite14@gmail.com', 'bebu.saniri332@tefisu.example.com', 'tibu.kurusu329@tefisu.example.com', 'fami.jelumi5662@yahoo.com']
+```
 
 ## Personal-looking columns
 
@@ -168,6 +279,7 @@ plan_name      categorical feature
 spend          continuous  feature
 looks like personal data (phone number: values look like formatted phone numbers); role 'pseudonym' by default under the standard policy (override role to 'feature' to keep the real values)
 pseudonymised: every value replaced by stand-in codes that keep the column's common shape(s) '(999) 999-9999' with random digits and letters; no source value of this column is stored or generated
+values held by fewer than 10 rows (10.8% of the filled rows) are pooled by the model and generated as 180 fresh stand-ins of this column's style, with sizes of 1 to 9 rows drawn from a fixed law (not learned from the rare values); rare_stand_ins='pool' generates them as '__other__'
 attribute of 'customer_name' (detected entity group): a generated row whose key has an entry takes this column from the key
 shape: (4, 4)
 ┌────────────────────────┬────────────────┬───────────┬───────┐
@@ -175,14 +287,14 @@ shape: (4, 4)
 │ ---                    ┆ ---            ┆ ---       ┆ ---   │
 │ str                    ┆ str            ┆ str       ┆ f64   │
 ╞════════════════════════╪════════════════╪═══════════╪═══════╡
-│ customer_name_m8n5_029 ┆ (283) 259-5686 ┆ basic     ┆ 80.21 │
-│ customer_name_m8n5_037 ┆ (687) 655-5130 ┆ premium   ┆ 39.94 │
-│ customer_name_m8n5_046 ┆ (353) 793-9680 ┆ basic     ┆ 35.05 │
-│ customer_name_m8n5_044 ┆ (373) 714-3891 ┆ premium   ┆ 29.19 │
+│ customer_name_m8n5_029 ┆ (432) 241-1746 ┆ basic     ┆ 80.21 │
+│ customer_name_m8n5_037 ┆ (188) 290-2185 ┆ premium   ┆ 39.94 │
+│ customer_name_m8n5_046 ┆ (028) 419-8718 ┆ basic     ┆ 35.05 │
+│ customer_name_m8n5_044 ┆ (916) 685-6705 ┆ premium   ┆ 29.19 │
 └────────────────────────┴────────────────┴───────────┴───────┘
 ```
 
-The third note is there because each customer has one phone number: the profiler found that
+The last note is there because each customer has one phone number: the profiler found that
 the two columns form an [entity group](#entity-groups), so a generated customer keeps one phone
 token on every row.
 
@@ -200,8 +312,18 @@ and no map from real values to tokens is kept anywhere.
 The four-character tag differs in every fingerprint and column: tokens of two fingerprints (or
 of a refit with another seed) are unrelated, and the tag keeps anyone from joining on them.
 Shape-preserving codes are random, so one can coincide with somebody's real number; it is only
-guaranteed not to be a value of the source column. Empty cells stay empty, and rare values are
-pooled into `__other__` under the disclosure policy, as for any categorical.
+guaranteed not to be a value of the source column. Empty cells stay empty.
+
+**Rare values.** A value held by fewer than `min_category_support` rows is pooled by the model,
+as for any categorical, and each pooled row is then written as a fresh stand-in of the
+column's style, with 1 to `min_category_support - 1` rows each. How many stand-ins there are
+follows from the pooled share and the policy alone, their sizes follow a fixed law, and no
+stand-in is tied to a rare value: nothing about the rare values is learned beyond how many
+rows they hold together, which the pooled share already showed. When the column is the key of
+an entity group, a rare customer's stand-in keeps one phone stand-in on every row. The
+column's notes say how many stand-ins the pooled rows are spread over.
+`Profiler(rare_stand_ins="pool")` (CLI `--rare-stand-ins pool`) writes the pooled rows as
+`__other__` instead, as 0.1.0 did.
 
 **What is detected.** The profiler looks at column names and value formats; it never looks
 values up.
@@ -268,6 +390,7 @@ ectype profile visits.parquet -o visits.dfp --override customer_name=:feature
 
 ```text
 wrote visits.dfp
+  name: dataset (give the fingerprint a name with --name visits)
   3000 rows x 4 columns, policy=standard, targets=14 calibration + 13 sealed
   joint model: chain_copula (effort="balanced", the default)
   2 suggested constraints (review with: ectype constraints visits.dfp --list)
@@ -579,6 +702,15 @@ therefore models these relationships directly, so they hold by construction:
 - **Identity.** For `total == quantity * unit_price` (or `+`, `-`), `total` is not modeled at
   all: it is computed from the generated inputs and rounded to its source precision.
 
+On a wide table the suggestions screen a fixed number of candidates (5,000) in a fixed order
+of families, which used to end before the later column pairs and before any identity was
+reached: an income that is never below another income, or a balance sheet whose two sides
+agree, went unnoticed when the two columns sat far apart in a table of a hundred columns. The
+orderings and identities the budget does not reach are now looked at all at once on a sample
+of rows, and the ones that sample does not rule out are checked like any other suggestion.
+Every candidate looked at counts in the confidence of all of them, and the fingerprint still
+lists the 50 strongest suggestions; all of them are considered for the structure.
+
 `structure` decides which relationships are modeled:
 
 | `structure=` | Modeled |
@@ -587,9 +719,17 @@ therefore models these relationships directly, so they hold by construction:
 | `"confirmed"` | Your confirmed constraints only, declared sums included. |
 | `"off"` | Nothing: every column is modeled separately and rules are enforced by rejection only. |
 
+With `"confirmed"` or `"off"` the profiler still looks for what `"auto"` would model (sums,
+entity groups, orderings, identities, computed columns, near-copies) and records what it finds
+and does not model in `manifest.diagnostics["not_modelled"]`: the kind, the columns and the
+expression. `validate` then adds an informational check, `not_modelled`, that says how often
+the validated rows keep each of them; it never fails the report. The search adds about 5% to a
+fit (0.2 s on 4,000 rows, 0.8 s on 40,000 rows of a ten-column table).
+
 `structure` also governs things that are found in the data, not declared as rules:
-[computed columns](#computed-columns), [weekly patterns of dates](#weekly-patterns-of-dates)
-and [entity groups](#entity-groups), next to the sums described below. These three are
+[computed columns](#computed-columns), [weekly patterns of dates](#weekly-patterns-of-dates),
+[the time of day of timestamps](#time-of-day-of-timestamps) and
+[entity groups](#entity-groups), next to the sums described below. These four are
 detected with `"auto"` only. Each structure keeps to its own columns: a column that takes
 part in a sum, a transform or a calendar is never the key or an attribute of an entity group.
 
@@ -688,6 +828,81 @@ is left out, and a year computed from a day number stops at the last year with e
 With `structure="confirmed"` or `"off"` nothing is detected, and `derived={...}` is how you
 declare such a column yourself.
 
+### Copies and near-copies
+
+A table often carries a column that is another column with small changes: a current and an
+original amount that differ on a few rows, a weight in grams next to the weight in kilograms,
+a timestamp exported twice, a mailing state next to a state. Modeled as two dependent
+columns, the generated pair agrees far less often than the real one. With
+`structure="auto"` the profiler looks for a column that equals another, or the other times a
+power of ten, or rounded to its own decimals, on most rows:
+
+- **A copy that holds** on every row, or on all but a few dirty rows (see
+  [Dirty rows](#dirty-rows)), is a computed column like those above: `current = original`,
+  `grams = round(kg * 1000, 0)`. The rows that are not a copy are counted in the notes and not
+  reproduced.
+- **A near-copy**, one that agrees on most rows (at least half, and far more often than the
+  two columns' own distributions would by chance) but differs on more rows than the dirty-row
+  rule allows, is modeled as a copy plus a model of when and how it differs: a hidden column
+  `__copy__<column>` holds the column's value on the rows where it differs and is empty where
+  it is a copy. The joint model learns when a row differs, together with every other column,
+  and what the value is then. The generated pair agrees about as often as the source pair, and
+  differs in about the same places.
+
+```python
+rng = np.random.default_rng(7)
+n = 4000
+segment = rng.choice(["retail", "wholesale"], n, p=[0.8, 0.2])
+original = np.round(np.exp(rng.normal(6, 0.8, n)), 2)
+revised = rng.random(n) < np.where(segment == "wholesale", 0.2, 0.03)
+orders = pl.DataFrame({
+    "segment": segment, "original": original,
+    "current": np.where(revised, np.round(original * rng.uniform(0.7, 1.3, n), 2), original),
+})
+fp_orders = ectype.fit(orders, name="orders")
+for t in fp_orders.manifest.model.transforms:
+    print(t.kind, t.target, t.inputs, t.params["latent"])
+out = ectype.Generator(fp_orders).generate(n, seed=1)
+for df in (orders, out):
+    same = df.group_by("segment").agg((pl.col("original") == pl.col("current")).mean())
+    print({k: round(v, 3) for k, v in same.sort("segment").iter_rows()})
+```
+
+```text
+copy original ['current'] __copy__original
+{'retail': 0.974, 'wholesale': 0.809}
+{'retail': 0.972, 'wholesale': 0.805}
+```
+
+Either column of a pair can be the base: the one with more distinct values is (here `current`,
+which has the revised values too), and the other is a copy of it where they agree.
+
+What is found and why is in `fp.manifest.diagnostics["copies"]`: each copy with its function,
+the share of rows on which it agrees, the agreement the two columns would have by chance, and
+the candidates that were not used, with the reason. The agreeing rows must hold at least 30
+distinct values: two columns with few values that often agree (two yes/no flags) are a
+dependence the joint model already reproduces.
+
+A near-copy keeps the differing values only when there are enough of them for the disclosure
+policy: at least ten times `min_category_support` rows (200 under `strict`, 100 under
+`standard`, 10 under `research`). Its hidden column is then modeled like any other column under
+the policy, so a differing value is stored only as a policy-safe distribution, and a label only
+when that many differing rows hold it. With fewer differing rows the two columns are modeled as
+before. A column that is a near-copy is generated from its base, so `mutate` acts on the base.
+`merge` and `interpolate` keep a near-copy that every input has (see
+[Merging fingerprints with structure](09-scenarios-and-authoring.md#merging-fingerprints-with-structure)).
+Fit with `copies="off"` (`ectype profile --no-copies`) to model such pairs as two
+columns, as before. With `structure="confirmed"` or `"off"` nothing is detected either.
+
+```python
+fp_two = ectype.fit(orders, name="orders", copies="off")
+print([t.kind for t in fp_two.manifest.model.transforms])
+```
+
+```text
+[]
+```
+
 ### Totals and their parts
 
 Counts and amounts come with their sums: residents by sex and by payer, a population and its
@@ -783,8 +998,25 @@ then partly taken back when the parts are scaled to the total, so change the tot
 them all. The targets of all these columns are still measured and validated, and
 `validate` adds a structural check, `sums`, that counts how often each recorded sum holds in
 the validated rows (and in the holdout, when you pass one). `ectype inspect` lists the sums.
-Fingerprints that compute sums cannot be merged; fit with `structure="off"` for that.
+`merge` keeps a sum that every input computes, and refuses one that only some inputs compute.
 [ADR-0014](../adr/0014-sums-and-shares.md) has the rules, the search and the measurements.
+
+### Replicate weights
+
+Survey microdata carry a base weight and dozens of *replicate weights*: the base weight times
+a factor that the replication design sets per row (in successive difference replication one of
+about three values, 0.3, 1 and 1.7, before raking). Modeled as separate numbers, a replicate
+comes out as a smooth function of the base weight, and the rays the real rows lie on, one per
+factor, are smeared into a cloud. With the chain copula (the default) and `structure="auto"`,
+the profiler finds such *families* (a base column and at least eight columns whose ratio to it
+has a median between 0.8 and 1.25, a rank correlation of at least 0.5 with it, and that are zero
+where it is zero) and models each member through its ratio to the base: a hidden column
+`__ratio__<column>` takes its place in the model, and the column is the base times that ratio
+after the rows are generated. `fp.manifest.diagnostics["ratios"]` lists the families, and
+`ectype inspect` shows such a column as "`<base>` times a ratio". Nothing is stored about the
+rows beyond what any column's model stores: the ratio has a marginal under the disclosure
+policy like every other column. [ADR-0023](../adr/0023-joint-realism.md) has the
+measurements.
 
 ### Weekly patterns of dates
 
@@ -853,6 +1085,94 @@ Sunday.
 With `structure="confirmed"` or `"off"` no column gets a calendar. `ectype inspect` lists
 them, and [ADR-0012](../adr/0012-weekly-calendars.md) has the details and the measurements.
 
+### Time of day of timestamps
+
+A timestamp is modeled as one number, so a generated one lands anywhere in its day, to the
+microsecond. Real timestamps have a working day, minutes rounded to the quarter hour, seconds
+that are always zero in some sources, a spike at midnight where a date was stored as a
+timestamp, and a day that looks different at the weekend. With `structure="auto"` the time of
+day is restored after everything else is generated; the day each row got is kept.
+
+```python
+rng = np.random.default_rng(9)
+n = 12000
+days = rng.integers(0, 120, n)
+weekend = days % 7 < 2                              # 2024-03-02 was a Saturday
+hour = np.where(weekend, rng.normal(13, 2, n),
+                np.where(rng.random(n) < 0.5, rng.normal(8.5, 1, n), rng.normal(17.5, 1, n)))
+seconds = np.clip(hour * 3600, 0, 86399).astype(int)
+seconds = np.where(rng.random(n) < 0.3, (seconds // 900) * 900, seconds)   # 30% on a quarter
+start = (np.datetime64("2024-03-02T00:00:00") + days.astype("timedelta64[D]")
+         + seconds.astype("timedelta64[s]"))
+trips = pl.DataFrame({
+    "start": start.astype("datetime64[us]"),
+    "end": (start + rng.gamma(2, 300, n).astype(int).astype("timedelta64[s]")).astype(
+        "datetime64[us]"),
+    "booked": (np.datetime64("2024-01-01") + rng.integers(0, 200, n).astype(
+        "timedelta64[D]")).astype("datetime64[us]"),             # a date, stored at midnight
+})
+
+
+def quarter(df, column):
+    s = df[column]
+    return round(float(((s.dt.minute() % 15 == 0) & (s.dt.second() == 0)).mean()), 2)
+
+
+fp_trips = ectype.fit(trips, name="trips")
+for d in fp_trips.manifest.model.intraday:
+    print(d.column, d.step, d.levels, d.slots, d.base)
+out = ectype.Generator(fp_trips).generate(n, seed=1)
+smooth = ectype.Generator(ectype.fit(trips, structure="confirmed")).generate(n, seed=1)
+print("on a quarter hour:", quarter(trips, "start"), quarter(out, "start"),
+      quarter(smooth, "start"))
+print("booked at midnight:", bool((out["booked"].dt.hour() == 0).all()),
+      bool((smooth["booked"].dt.hour() == 0).all()))
+print("whole seconds:", bool((out["start"].dt.microsecond() == 0).all()))
+print("end before start:", int((out["end"] < out["start"]).sum()))
+```
+
+```text
+start 1000000 [[900000000.0, 0.300222]] 7 None
+booked 86400000000 [] 1 None
+end 1000000 [] 1 start
+on a quarter hour: 0.3 0.3 0.0
+booked at midnight: True False
+whole seconds: True
+end before start: 0
+```
+
+Steps and heaping levels are in microseconds: `start` is on whole seconds, 30% of its rows are
+rounded to 15 minutes, and its day has a shape of its own on each weekday (`slots` 7); `booked`
+is a date stored as a timestamp; `end` follows `start`.
+
+- **What is found.** The *step*: the coarsest of a microsecond, a millisecond, a second, 1, 5,
+  15, 30 and 60 minutes and a whole day that the time of every source row is a multiple of.
+  It holds on every row, so every generated value is on it too. *Heaping*: the share of rows
+  rounded to a coarser time (whole minutes, quarter hours, hours, midnight), counted so that
+  a time rounded to 15 minutes, which is on the hour one time in four, is not taken for an
+  hourly one. *The shape of the day*: the share of rows in each part of the day, kept per
+  weekday when the weekdays differ.
+- **Related timestamps stay related.** As for the weekly pattern: a timestamp computed from
+  another (`end = start + gap`) moves with it, so trip durations are what the model drew, a
+  same-second tie stays a tie, and a timestamp after its anchor stays after it. A column whose
+  base moves gets a day shape of its own only when following its base is clearly not enough.
+- **Times written as numbers.** A whole-number column in which every value is a valid time
+  written as `HHMM` (`1435` for 14:35), with enough variety, is treated the same way and
+  generates valid times only (no "minutes" from 60 to 99).
+- **Time zones.** Days are UTC days, as for the weekly pattern, so the time of day is restored
+  on naive timestamps and on timestamps in UTC. A column in another time zone (with its
+  daylight-saving changes) is left as before, and its notes say so.
+- **What is stored.** The step, the heaping shares, and the share of rows in fixed parts of
+  the day (at most 15 minutes under `standard`, 30 minutes under `strict` and 5 minutes
+  under `research`, coarser on smaller tables and per weekday), none for fewer than `min_category_support` rows; and a
+  grid fitted on rows drawn from the model. No source timestamp is stored.
+- **What is not modeled.** A time of day that depends on another column (a shop that opens
+  later on one site), changes of the day's shape over the months, and holidays.
+
+With `structure="confirmed"` or `"off"` nothing is detected. Each column's notes say what was
+found, `fp.manifest.diagnostics["intraday"]` has the statistics, and
+[ADR-0018](../adr/0018-time-of-day.md) has the details and the measurements.
+
 ### Entity groups
 
 A table often repeats an entity on many rows: the branch on every loan, the contractor on
@@ -911,11 +1231,17 @@ print(f"{mixed_up(separate):.1%} of the rows mix two branches without the group,
 ```
 
 - **What qualifies.** The key is a categorical column; an attribute is a categorical, boolean
-  or whole-number column. At least 30 key values must be seen often enough to be kept (10
+  or whole-number column, or a measured number (a census tract's population share, a site's
+  elevation) when the key is not a personal column and the number is not half of a
+  [coordinate pair](#coordinates). At least 30 key values must be seen often enough to be kept (10
   times under `standard`), holding at least half of the rows on which the key or the
   attribute is filled: a column that is mostly empty where the attribute has a value does
   not own it. The attribute must vary: a nearly constant column is a function of anything.
   `fp.manifest.diagnostics["entities"]` lists what was found and what came close.
+- **Checked when fitted.** The fit draws rows from the fitted model and checks that their
+  keys meet the stored table as the source's do: how often a key has an entry, and how often
+  a row holds another anchor value than its key's. A group that falls clearly short gets a
+  note on its key column; the figures are under `diagnostics["entities"]["checks"]`.
 - **Dirt.** Real directories are not clean. Up to 0.5% of the rows may hold another value
   than most rows of their key do, wherever they are. Up to 2% may, when the disagreement is
   confined to a few keys (a company with a second phone line, two firms under one name) and
@@ -933,7 +1259,10 @@ print(f"{mixed_up(separate):.1%} of the rows mix two branches without the group,
   keep still gets the state of its city.
 - **The anchor.** One attribute with few values (at most 64; the one with the most among
   them) is not overwritten: `branch_region` above. Other columns often depend on such a
-  column directly, and the model holds a column of few levels well. The key follows it
+  column directly, and the model holds a column of few levels well. When no attribute has
+  that few values and the joint model is the chain copula (the default), an attribute of up
+  to 255 values can be the anchor (the one whose values are shared by the fewest keys): a ZIP
+  code beside a street address, on which a city name depends. The key follows it
   instead: a generated row whose branch belongs to another region gets a branch of its own
   region, drawn by how frequent the branches are. A group may consist of a key and its
   anchor alone (`ectype inspect` then shows `key -> (no looked-up attribute) (anchor: ...)`).
@@ -970,6 +1299,7 @@ ectype profile loans.parquet -o loans.dfp
 
 ```text
 wrote loans.dfp
+  name: dataset (give the fingerprint a name with --name loans)
   8000 rows x 5 columns, policy=standard, targets=19 calibration + 21 sealed
   joint model: chain_copula (effort="balanced", the default)
   6 suggested constraints (review with: ectype constraints loans.dfp --list)
@@ -977,9 +1307,87 @@ wrote loans.dfp
 ```
 
 Scenario operations: `mutate` keeps the groups (change an entity's share through the key;
-an attribute follows it), and `merge` refuses fingerprints that have them, because a table
-belongs to one source. [ADR-0013](../adr/0013-entity-groups.md) has the details and the
+an attribute follows it), and `merge` keeps a group that every input has, with the union of
+their tables (a key the inputs give different attributes is refused). [ADR-0013](../adr/0013-entity-groups.md) has the details and the
 measurements.
+
+### Coordinates
+
+A latitude and a longitude are the two halves of one location. Modeled as two columns, each
+generated point is plausible on each axis and often not on the map: in the sea, in a lake,
+between two towns where nobody lives. With `structure="auto"` the profiler finds such a pair
+and models it as one place:
+
+- the source points are divided into cells, each holding at least `min_category_support`
+  rows and a fifth more (12 under `standard`), smaller where the points are dense;
+- the pair is replaced in the model by one hidden column, `__place__<latitude>`, that names a
+  cell. The chain copula generates it first, so every other column is generated given where
+  the row is;
+- a generated point is drawn inside its cell, from a normal density with the mean and
+  spread of the cell's rows, and rounded to the source's decimals.
+
+```python
+rng = np.random.default_rng(9)
+n = 6000
+# homes on the shore of a round lake, nobody in the water
+angle = rng.uniform(0, 2 * np.pi, n)
+radius = 0.10 + rng.gamma(2.0, 0.02, n)
+homes = pl.DataFrame({
+    "lat": np.round(46.0 + radius * np.sin(angle), 5),
+    "lon": np.round(8.0 + radius * np.cos(angle) / np.cos(np.radians(46)), 5),
+    "price": np.round(900 - 2500 * (radius - 0.1) + rng.normal(0, 40, n)),
+})
+fp_homes = ectype.fit(homes, name="homes")
+print([(x.latitude, x.longitude, x.kind) for x in fp_homes.manifest.model.coordinates])
+print(fp_homes.manifest.diagnostics["coordinates"]["applied"][0]["cells"], "cells")
+
+
+def in_lake(frame):
+    dy = frame["lat"].to_numpy() - 46.0
+    dx = (frame["lon"].to_numpy() - 8.0) * np.cos(np.radians(46))
+    return float(np.mean(np.hypot(dx, dy) < 0.095))
+
+
+paired = ectype.Generator(fp_homes).generate(n, seed=1)
+apart = ectype.Generator(ectype.fit(homes, name="homes", coordinates="off")).generate(n, seed=1)
+print(f"in the lake: source {in_lake(homes):.1%}, two columns {in_lake(apart):.1%}, "
+      f"one place {in_lake(paired):.1%}")
+```
+
+```text
+[('lat', 'lon', 'geographic')]
+368 cells
+in the lake: source 0.0%, two columns 2.3%, one place 0.0%
+```
+
+- **What qualifies.** Two numeric columns whose names read as the halves of one location:
+  `lat` or `latitude` with `lon`, `lng`, `long` or `longitude`, with the same words around
+  them (`pickup_lat` and `pickup_lng`; a table may have several pairs), or `northing` with
+  `easting`. Order and case do not matter. The data must agree on every row: both halves
+  present or both empty, latitudes within ±90 and longitudes within ±180, neither column
+  constant, and at least 30 distinct locations. `x`/`y` and other names are never guessed.
+- **What is not used, and why.** `fp.manifest.diagnostics["coordinates"]` lists each pair
+  found (`applied`, with the number of cells) and each candidate that was not used, with the
+  reason: one half missing without the other, a latitude beyond ±90 (it also says when the
+  two columns look swapped), a constant column, too few locations, or a name with no partner.
+  A pair whose columns are attributes of an [entity group](#entity-groups) (a station's
+  position on every reading) stays in the group, which gives each key one location.
+- **Declaring a pair, and turning it off.** `coordinates=[("lat", "lon")]` models the pairs you
+  name and detects no others; this works for any two numeric columns, projected coordinates
+  in metres too, with `structure="auto"` or `"confirmed"`. A declared pair must still have
+  both halves present or both empty on every row. `coordinates="off"` models every column on
+  its own, as before; so does `structure="off"`. On the command line: `--coordinates
+  LAT,LON` and `--no-coordinates`.
+- **Privacy.** Nothing in the fingerprint is a point of the source: a cell stores its share
+  of the rows, a mean rounded to the policy's precision, two spreads and a correlation, all
+  summarising at least `min_category_support` rows. A location far from every other row is
+  left out of its cell's density, so no generated point comes near it. See
+  [Privacy](12-privacy.md#coordinates).
+
+`mutate` refuses a request on either column (fit with `coordinates="off"` to mutate one), and
+`merge` keeps a pair only when every input has the same cells (a fit and the scenarios made
+from it); fingerprints of two fits are refused, since their cells differ. [ADR-0017](../adr/0017-coordinate-pairs.md) has the
+details and the measurements.
 
 ## Dirty rows
 
@@ -1135,6 +1543,69 @@ public tables measured in ADR-0015 the limited fit stayed far closer to the sour
 Gaussian copula and within about a point of the full fit's pass rates, above it as often as
 below, for a fifth less fitting time.
 
+### Large tables
+
+A fit learns its statistics from at most a fixed number of rows, set by `effort`
+([ADR-0024](../adr/0024-fit-time.md)):
+
+| `effort=` | Rows the statistics are learned from |
+| --- | --- |
+| `"fast"` | 200,000 |
+| `"balanced"` (default) | 500,000 |
+| `"best"` | every row |
+
+A table with more rows is fitted on a simple random sample of that many of them. Which rows is
+decided by a seeded hash of each row's values and its occurrence among equal rows (so a value
+held by 30% of the rows is about 30% of the sample), and the choice does not depend on the order of the rows, on the machine or
+on the number of threads: the same table, settings and seed give the same fingerprint. Some
+things are still learned from every row, because a sample would get them wrong: the column
+types, the group sizes of [reference keys](#reference-keys), the stand-in tokens of
+[personal-looking columns](#personal-looking-columns), [identifier formats](#identifier-formats)
+(a regenerated identifier must not equal any source value) and constant columns.
+
+The fit says when this happened. `fp.manifest.diagnostics["budget"]` holds the rows of the
+table, the rows used and a note, `ectype profile` prints the note in a `budget:` line and
+`ectype inspect` shows it. A fit of a table within the limit records nothing, and its
+fingerprint is the same as before the limit existed. `row_limit=` sets the limit yourself
+(`row_limit=None` uses every row; `ectype profile --effort best` does the same).
+
+How long a default fit takes, on the reference machine of ADR-0024 (a 20-thread desktop, the
+fit given 6 threads), reading the file not included:
+
+| Table (rows x columns) | Default fit | With `row_limit=None` (every row) |
+| --- | --- | --- |
+| 60,000 x 27 | 1 min | 1 min |
+| 300,000 x 82 | 9 to 11 min | 9 to 11 min |
+| 1,000,000 x 27 | 3 to 4 min | 4 to 6 min |
+| 1,000,000 x 82 | 11 to 13 min | 19 to 22 min |
+| 2,400,000 x 27 | 3 min | 9 min |
+| 2,400,000 x 82 | 12 min | 38 min |
+| 6,860 x 287 | 4 to 5 min | 4 to 5 min |
+
+As a rule of thumb, a default fit of a table of up to about 80 columns takes at most about
+12 minutes on that machine however many rows it has; more columns cost roughly with their
+square. `ectype.budget.estimate_seconds(rows, columns)` gives the engine's own estimate.
+
+A fit that is expected to take more than 10 seconds says so: `ectype profile` prints the
+estimate and each step on standard error when that is a terminal (or with `--progress`), and
+`Profiler(progress=callback)` hands the same steps to your code:
+
+```python
+from ectype.profiler import Profiler
+
+steps = []
+traced = Profiler(name="orders", progress=steps.append).fit(orders)
+print([s.stage for s in steps])
+
+limited = Profiler(name="orders", row_limit=600).fit(orders)
+print(limited.manifest.diagnostics["budget"]["notes"][0])
+```
+
+```text
+['column types', 'structure', 'marginals', 'encoding', 'joint model', 'targets', 'done']
+fitted on 600 of the 1,000 rows (the row_limit given): a simple random sample, chosen by a seeded hash of each row's values and its occurrence among equal rows. Column types, reference keys, pseudonyms, identifiers and constants are learned from every row; every other statistic from the sample. effort='best' or row_limit=None uses every row (ADR-0024)
+```
+
 ## Reading the diagnostics
 
 `fp.diagnostics` holds what the profiler decided and why:
@@ -1194,8 +1665,8 @@ ectype inspect orders.dfp --format yaml
 
 ```text
 Fingerprint: orders
-  format version : 0.4.0
-  engine version : 0.1.1
+  format version : 0.5.0
+  engine version : 0.2.0
   created        : …
   source         : 1000 rows x 8 columns
   policy         : standard

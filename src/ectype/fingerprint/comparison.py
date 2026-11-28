@@ -239,25 +239,40 @@ def noise_threshold(ta: Target, tb: Target, rows_a: float | None,
     return max([_default_tolerance(ta.metric), *tols])
 
 
-def resolution_step(metric: str, reference: Any, candidate: Any) -> float:
+def resolution_step(metric: str, reference: Any, candidate: Any, *,
+                    integer: bool | None = None) -> float:
     """Distance of one step of a lumpy statistic, discounted before testing.
 
     ``univariate.tail`` stores the 1% / 99% quantiles; on an integer-valued column they move
     in whole units, so a one-unit jump (``1 / scale``) happens between samples of one
     population far more often than a half-normal model allows, and the 10-resample noise
-    floor is often exactly 0. When all four stored quantiles are integers, one unit is
-    discounted. Every other metric: 0.
+    floor is often exactly 0. With ``integer=None`` one unit is discounted when all four
+    stored quantiles are whole numbers; ``integer=True`` discounts it in any case and
+    ``integer=False`` never (a caller that decides the step itself, as ``validate`` does for
+    whole-number columns: ``validation.validator.tail_step``, ADR-0025 section 3). Every other
+    metric: 0.
     """
-    if metric != "univariate.tail":
+    if metric != "univariate.tail" or integer is False:
         return 0.0
     try:
-        vals = [float(v[k]) for v in (reference, candidate) for k in ("q_lo", "q_hi")]
+        sides = [[float(v[k]) for k in ("q_lo", "q_hi")] for v in (reference, candidate)]
         scale = float(reference.get("scale") or 0.0) or 1.0
     except (TypeError, ValueError, KeyError, AttributeError):
         return 0.0
-    if all(math.isfinite(v) and v.is_integer() for v in vals) and scale > 0:
-        return 1.0 / scale
-    return 0.0
+    if not all(math.isfinite(v) for side in sides for v in side) or scale <= 0:
+        return 0.0
+    whole = integer or all(v.is_integer() for side in sides for v in side)
+    return 1.0 / scale if whole else 0.0
+
+
+def whole_numbers(fp: Fingerprint, column: str) -> bool | None:
+    """Whether a column holds whole numbers only (counts, whole-number amounts, dates), from
+    its schema; ``None`` for a column the fingerprint does not have."""
+    col = next((c for c in fp.manifest.columns if c.name == column), None)
+    if col is None:
+        return None
+    return bool(col.integer_valued or col.logical_type == LogicalType.DISCRETE
+                or (col.logical_type == LogicalType.DATETIME and col.is_date))
 
 
 #: Association statistics that cannot fall below zero. On two unrelated columns they do not sit
@@ -340,6 +355,7 @@ def decide_targets(pairs: list[tuple[Target, Target]], rows_a: float | None,
                    rows_b: float | None, sensitivity: str | float = "standard", *,
                    tolerance_scale: float = 1.0,
                    extra_steps: dict[str, float] | None = None,
+                   integer: dict[str, bool | None] | None = None,
                    ) -> tuple[list[TargetResult], list[dict[str, str]], dict[str, dict[str, float]]]:
     """The drift decision for matched ``(reference, candidate)`` target pairs.
 
@@ -367,7 +383,8 @@ def decide_targets(pairs: list[tuple[Target, Target]], rows_a: float | None,
             errors.append({"id": ta.id, "error": f"{type(exc).__name__}: {exc}"})
             continue
         noise = noise_threshold(ta, tb, rows_a, rows_b) * scale
-        step = resolution_step(ta.metric, ta.value, tb.value) + (extra_steps or {}).get(ta.id, 0.0)
+        step = (resolution_step(ta.metric, ta.value, tb.value, integer=(integer or {}).get(ta.id))
+                + (extra_steps or {}).get(ta.id, 0.0))
         measured.append((ta, tb, d, noise, step,
                          p_value(max(0.0, d - step), noise, _default_tolerance(ta.metric))))
     _, p_cut = bh_cutoff([m[5] for m in measured], q)

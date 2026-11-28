@@ -7,7 +7,9 @@ pandas, pyarrow and file formats. pandas is optional and imported lazily.
 from __future__ import annotations
 
 import os
+import re
 import sys
+import warnings
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -115,6 +117,51 @@ def _from_pandas(pdf: pandas.DataFrame) -> pl.DataFrame:
     return pl.from_pandas(pdf)
 
 
+class TextColumnWarning(UserWarning):
+    """A CSV column was read as text because values further down the file are not of the
+    type its first rows suggested (:func:`read_table`)."""
+
+
+_BAD_COLUMN = re.compile(r"at column '([^']*)'")
+
+
+def _read_csv(path: Path, columns: list[str] | None, fmt: str, what: str) -> pl.DataFrame:
+    """A CSV or TSV file. Polars guesses each column's type from the first rows; when a value
+    further down does not parse as that type (a code column that is numeric for thousands of
+    rows and then holds ``XX``), that column is read again as text, and one
+    :class:`TextColumnWarning` names the columns read so (names only, never a value). A
+    whole-number column whose later values have decimals is read as floats instead, without
+    a warning. Each retry reads the file again up to the failing row, so a file with ``k``
+    such columns is read at most ``2k + 1`` times; inferring the schema from the whole file
+    instead would read every file twice, also the files that parse at the first attempt."""
+    overrides: dict[str, Any] = {}
+    while True:
+        lf = pl.scan_csv(path, separator="\t" if fmt == "tsv" else ",",
+                         try_parse_dates=True, schema_overrides=overrides or None)
+        if columns is not None:
+            _check_columns(lf.collect_schema().names(), columns, what)
+            lf = lf.select(columns)
+        try:
+            out = lf.collect()
+        except pl.exceptions.ComputeError as exc:
+            m = _BAD_COLUMN.search(str(exc))
+            name = m.group(1) if m is not None else None
+            if name is None or overrides.get(name) == pl.String:
+                raise
+            # a whole-number column with decimals further down is read as floats; anything
+            # else, and floats that still do not parse, as text
+            guessed = lf.collect_schema().get(name)
+            overrides[name] = (pl.Float64 if name not in overrides and guessed is not None
+                               and guessed.is_integer() else pl.String)
+            continue
+        text = [n for n, dt in overrides.items() if dt == pl.String]
+        if text:
+            warnings.warn(f"column(s) {', '.join(repr(n) for n in text)} of {what} read as "
+                          f"text: values further down the file are not numbers",
+                          TextColumnWarning, stacklevel=4)
+        return out
+
+
 def _read_path(path: Path, columns: list[str] | None, fmt: str | None) -> pl.DataFrame:
     if not path.exists():
         raise FileNotFoundError(f"no such table file: {str(path)!r}")
@@ -123,11 +170,10 @@ def _read_path(path: Path, columns: list[str] | None, fmt: str | None) -> pl.Dat
     fmt = _normalize_format(fmt) if fmt is not None else infer_format(path)
     what = f"{str(path)!r}"
 
-    if fmt in ("csv", "tsv", "parquet", "ipc"):
-        if fmt in ("csv", "tsv"):
-            lf = pl.scan_csv(path, separator="\t" if fmt == "tsv" else ",",
-                             try_parse_dates=True)
-        elif fmt == "parquet":
+    if fmt in ("csv", "tsv"):
+        return _read_csv(path, columns, fmt, what)
+    if fmt in ("parquet", "ipc"):
+        if fmt == "parquet":
             lf = pl.scan_parquet(path)
         else:
             lf = pl.scan_ipc(path)

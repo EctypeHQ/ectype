@@ -285,6 +285,8 @@ def _describe(t: TransformSpec) -> str:
         return f"{t.target} = {t.inputs[0]} {op} delta"
     if t.kind == "identity" and len(t.inputs) == 2:
         return f"{t.target} = {t.inputs[0]} {t.params.get('op')} {t.inputs[1]}"
+    if t.kind == "copy" and t.inputs:
+        return f"{t.target} = a near-copy of {t.inputs[0]}"
     return f"{t.target} = {t.kind}({', '.join(t.inputs)})"
 
 
@@ -324,12 +326,18 @@ def _proposals(state: State, cal: Evaluation, ev: Evaluation, targets: dict[str,
             skipped[tid] = reason
 
     out: list[_Proposal] = []
+    paired = {c for x in model.coordinates for c in (x.latitude, x.longitude)}
     summed = {c: spec for spec in model.sums
-              for c in (spec.parts if spec.mode == "split"
+              for c in (spec.parts if spec.mode in ("split", "ratio")
                         else [spec.total] if spec.mode == "sum" else [])}
     for col in sorted(by_col):
         ids = by_col[col]
         schema = schemas.get(col)
+        if col in paired:
+            # one half of a coordinate pair (ADR-0017): its place is modeled, not the column
+            skip(ids, f"{col!r} is one half of a coordinate pair: it has no parameter of its "
+                      f"own")
+            continue
         if col in summed:
             # computed by a sum (ADR-0014): no marginal or indicator of its own to adjust
             skip(ids, f"{col!r} is computed by a sum (mode {summed[col].mode}): it has no "

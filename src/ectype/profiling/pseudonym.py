@@ -27,7 +27,14 @@ Tokens
   fitted fingerprints apart.
 * **Levels the policy keeps get the low numbers.** Levels below ``min_category_support`` are
   pooled into ``__other__`` by the model like any rare level; they are numbered after the kept
-  ones, so the tokens that are stored and generated do not reveal how many rare levels exist.
+  ones and after the numbers left free for the stand-ins of pooled rows (ADR-0019), so the
+  tokens that are stored and generated do not reveal how many rare levels exist, and neither
+  does their zero-padding width.
+* **Pooled rows get fresh stand-ins** (ADR-0019, ``rare_stand_ins="expand"``, the default):
+  the pool's size is set by the pooled share and the policy alone (``pool_size``), its
+  numbered stand-ins continue the kept levels' numbers, and shape-style stand-ins are drawn
+  here, checked against every source value, and stored (at most ``POOL_TOKENS_MAX``).
+  ``generation.stand_ins`` writes them.
 * **Style** (``token_style``), chosen from the column's values:
 
   ``email``    most values are e-mail addresses: ``<column>_<tag>_<number>@example.com``.
@@ -55,11 +62,13 @@ import polars as pl
 from ectype.errors import ProfilingError
 from ectype.fingerprint.disclosure import OTHER
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec
+from ectype.generation.identifiers import size_law_mean
 from ectype.io.values import category_labels
 from ectype.rng import stream
 from ectype.types import Role
 
-__all__ = ["pseudonymise", "repeat_share", "supports_pseudonym", "token_style",
+__all__ = ["pseudonymise", "pool_size", "repeat_share", "supports_pseudonym", "token_style",
+           "RARE_STAND_INS", "POOL_TOKENS_MAX",
            "EMAIL_DOMAIN", "TAG_LENGTH", "STYLE_MIN_SHARE", "CODE_MAX_LETTER_SHARE", "SHAPE_MIN_SHARE",
            "SHAPE_MAX", "CAPACITY_FACTOR"]
 
@@ -80,6 +89,10 @@ SHAPE_MIN_SHARE = 0.05
 SHAPE_MAX = 8
 #: a shape must offer this many times more strings than the column has values
 CAPACITY_FACTOR = 20
+#: how pooled rows are written (ADR-0019): fresh stand-ins, or the pooled ``__other__``
+RARE_STAND_INS = ("expand", "pool")
+#: shape-style stand-ins stored for a pool at most (a larger pool reuses them)
+POOL_TOKENS_MAX = 50_000
 #: the largest integer a float column represents exactly has 15 safe decimal digits
 _FLOAT_DIGITS = 15
 _MAX_DRAWS = 200
@@ -119,6 +132,13 @@ def repeat_share(s: pl.Series, policy: DisclosurePolicySpec) -> float:
     if total <= 0:
         return 0.0
     return float(counts[counts >= max(1, int(policy.min_category_support))].sum()) / total
+
+
+def _round_sig(x: float, digits: int = 2) -> int:
+    if x <= 0:
+        return 0
+    scale = 10 ** max(int(math.floor(math.log10(x))) + 1 - digits, 0)
+    return max(int(round(x / scale) * scale), 1)
 
 
 def _slug(name: str) -> str:
@@ -177,21 +197,28 @@ def _common_shapes(levels: pl.Series, min_levels: int, n_values: int, numeric: b
     return [shapes[i] for i in keep], (w / w.sum() if w.size else w)
 
 
-def _fill(shape: str, rng: np.random.Generator, numeric: bool) -> str:
-    out = []
+def _fill_many(shape: str, n: int, rng: np.random.Generator, numeric: bool) -> list[str]:
+    """``n`` random fillings of ``shape`` (one draw per variable position for all of them)."""
+    cols = []
     first_digit = numeric
     for ch in shape:
         if ch == "9":
             lo = 1 if first_digit else 0
             first_digit = False
-            out.append(_DIGITS[int(rng.integers(lo, 10))])
+            cols.append(np.frombuffer(_DIGITS.encode("utf-32-le"), dtype=np.uint32)[
+                rng.integers(lo, 10, size=n)])
         elif ch == "A":
-            out.append(_UPPER[int(rng.integers(0, 26))])
+            cols.append(np.frombuffer(_UPPER.encode("utf-32-le"), dtype=np.uint32)[
+                rng.integers(0, 26, size=n)])
         elif ch == "a":
-            out.append(_LOWER[int(rng.integers(0, 26))])
+            cols.append(np.frombuffer(_LOWER.encode("utf-32-le"), dtype=np.uint32)[
+                rng.integers(0, 26, size=n)])
         else:
-            out.append(ch)
-    return "".join(out)
+            cols.append(np.full(n, ord(ch), dtype=np.uint32))
+    if not cols or n == 0:
+        return [""] * n
+    chars = np.ascontiguousarray(np.stack(cols, axis=1).astype(np.uint32))
+    return chars.view(f"U{len(shape)}").ravel().tolist()
 
 
 def _int_limit(dtype: pl.DataType) -> float:
@@ -224,41 +251,55 @@ def _shape_tokens(name: str, levels: pl.Series, n: int, taken: set[str], min_lev
         weights = weights / weights.sum()
     if not shapes:
         return None
-    used = set(taken)
-    out: list[str] = []
+    roomiest = max(range(len(shapes)), key=lambda i: _capacity(shapes[i], numeric))
     picks = rng.choice(len(shapes), size=n, p=weights)
-    for k in picks:
-        for attempt in range(_MAX_DRAWS):
-            # after repeated collisions fall back to the roomiest shape
-            shape = shapes[int(k)] if attempt < _MAX_DRAWS // 2 else max(
-                shapes, key=lambda s: _capacity(s, numeric))
-            tok = _fill(shape, rng, numeric)
+    out = np.empty(n, dtype=object)
+    todo = np.arange(n)
+    used = set(taken)
+    for attempt in range(_MAX_DRAWS):
+        if todo.size == 0:
+            break
+        # after repeated collisions the remaining tokens take the roomiest shape
+        k = picks[todo] if attempt < _MAX_DRAWS // 2 else np.full(todo.size, roomiest)
+        drawn = np.empty(todo.size, dtype=object)
+        for i in np.unique(k):
+            rows = np.flatnonzero(k == i)
+            drawn[rows] = _fill_many(shapes[int(i)], rows.size, rng, numeric)
+        retry = []
+        for pos, tok in zip(todo.tolist(), drawn.tolist()):
             if tok in used or (numeric and float(tok) > limit):
+                retry.append(pos)
                 continue
             used.add(tok)
-            out.append(tok)
+            out[pos] = tok
+        todo = np.asarray(retry, dtype=np.int64)
+    if todo.size:
+        raise ProfilingError(f"cannot pseudonymise column {name!r}: no room for distinct "
+                             f"tokens in its value shapes")
+    return [str(t) for t in out]
+
+
+def _indexed_tokens(name: str, n_kept: int, n_pool: int, n_rare: int, taken: set[str],
+                    email: bool, rng: np.random.Generator
+                    ) -> tuple[list[str], dict[str, Any]]:
+    """Numbered tokens: ``1 .. n_kept`` for the kept levels, then ``n_pool`` numbers left free
+    for the stand-ins of pooled rows (ADR-0019), then the rare levels. The tag is drawn until
+    no source value starts with the prefix, so no number can be a source value. The width
+    follows the kept levels and the pool, not the number of rare values."""
+    for _ in range(_MAX_DRAWS):
+        tag = "".join(_TAG_ALPHABET[int(i)]
+                      for i in rng.integers(0, len(_TAG_ALPHABET), TAG_LENGTH))
+        prefix = f"{_slug(name)}_{tag}_"
+        if not any(t.startswith(prefix) for t in taken):
             break
-        else:
-            raise ProfilingError(f"cannot pseudonymise column {name!r}: no room for distinct "
-                                 f"tokens in its value shapes")
-    return out
-
-
-def _indexed_tokens(name: str, n: int, taken: set[str], email: bool,
-                    rng: np.random.Generator) -> list[str]:
-    tag = "".join(_TAG_ALPHABET[int(i)]
-                  for i in rng.integers(0, len(_TAG_ALPHABET), TAG_LENGTH))
-    prefix = f"{_slug(name)}_{tag}"
-    width = max(2, len(str(n)))
+    else:                                       # pragma: no cover - 27^4 tags
+        raise ProfilingError(f"cannot pseudonymise column {name!r}: no free token prefix")
+    width = max(2, len(str(n_kept + n_pool)))
     suffix = f"@{EMAIL_DOMAIN}" if email else ""
-    out: list[str] = []
-    i = 0
-    while len(out) < n:
-        i += 1
-        tok = f"{prefix}_{i:0{width}d}{suffix}"
-        if tok not in taken:
-            out.append(tok)
-    return out
+    numbers = [*range(1, n_kept + 1),
+               *range(n_kept + n_pool + 1, n_kept + n_pool + n_rare + 1)]
+    pool = {"prefix": prefix, "first": n_kept + 1, "width": width, "suffix": suffix}
+    return [f"{prefix}{i:0{width}d}{suffix}" for i in numbers], pool
 
 
 def _stream(seed: int, name: str, levels: list[str], counts: list[int]) -> np.random.Generator:
@@ -284,8 +325,19 @@ def _describe(style: str, tokens: list[str], levels: pl.Series) -> str:
             f"tag before the number is specific to this fingerprint)")
 
 
+def pool_size(pooled_rows: int, support: int) -> int:
+    """Stand-ins for ``pooled_rows`` pooled rows (ADR-0019): the rows divided by the mean of
+    the fixed size law on ``1 .. support - 1``, to two significant digits. A function of the
+    pooled share and the policy only."""
+    if pooled_rows <= 0 or support <= 1:
+        return 0
+    return _round_sig(pooled_rows / size_law_mean(support - 1))
+
+
 def _pseudonymise_column(s: pl.Series, col: ColumnSchema, policy: DisclosurePolicySpec,
-                         seed: int) -> tuple[pl.Series, ColumnSchema, dict[str, Any]]:
+                         seed: int, expand: bool = True
+                         ) -> tuple[pl.Series, ColumnSchema, dict[str, Any],
+                                    dict[str, Any] | None]:
     dtype = s.dtype
     integral = True
     if dtype.is_float():
@@ -312,14 +364,28 @@ def _pseudonymise_column(s: pl.Series, col: ColumnSchema, policy: DisclosurePoli
     level_series = pl.Series(col.name, [lv for lv, _ in real], dtype=pl.String)
     taken = set(all_levels)
     style = "shape" if numeric else token_style(level_series)
+    pooled_rows = sum(c for _, c in real if c < support)
+    n_pool = pool_size(pooled_rows, support) if expand else 0
     tokens: list[str] | None = None
+    pool: dict[str, Any] | None = None
     if style == "shape":
-        tokens = _shape_tokens(col.name, level_series, len(ordered), taken, support, rng,
-                               dtype if numeric else None)
-        if tokens is None:
+        n_stored = min(n_pool, POOL_TOKENS_MAX)
+        drawn = _shape_tokens(col.name, level_series, len(ordered) + n_stored, taken, support,
+                              rng, dtype if numeric else None)
+        if drawn is not None:
+            k = len(kept)
+            tokens = drawn[:k] + drawn[k + n_stored:]
+            if n_pool:
+                pool = {"style": "shape", "tokens": drawn[k:k + n_stored]}
+        else:
             style = "indexed"
     if tokens is None:
-        tokens = _indexed_tokens(col.name, len(ordered), taken, style == "email", rng)
+        tokens, numbering = _indexed_tokens(col.name, len(kept), n_pool, len(rare), taken,
+                                            style == "email", rng)
+        if n_pool:
+            pool = {"style": "email" if style == "email" else "indexed", **numbering}
+    if pool is not None:
+        pool.update(count=n_pool, max_size=support - 1)
 
     old = ordered + [lv for lv in all_levels if _is_blank(lv)]
     new = tokens + [lv for lv in all_levels if _is_blank(lv)]
@@ -338,22 +404,46 @@ def _pseudonymise_column(s: pl.Series, col: ColumnSchema, policy: DisclosurePoli
         physical = "String"            # the Enum dtype lists the source labels
     note = (f"pseudonymised: every value replaced by {_describe(style, tokens, level_series)}; "
             f"no source value of this column is stored or generated")
+    notes = [*col.notes, note]
+    if rare:
+        share = pooled_rows / max(sum(c for _, c in real), 1)
+        if pool is not None:
+            notes.append(
+                f"values held by fewer than {support} rows ({share:.1%} of the filled rows) "
+                f"are pooled by the model and generated as {n_pool} fresh stand-ins of this "
+                f"column's style, with sizes of 1 to {support - 1} rows drawn from a fixed law "
+                f"(not learned from the rare values); rare_stand_ins='pool' generates them "
+                f"as {OTHER!r}")
+        else:
+            notes.append(f"values held by fewer than {support} rows ({share:.1%} of the filled "
+                         f"rows) are pooled and generated as {OTHER!r}"
+                         + (" (rare_stand_ins='pool')" if not expand else ""))
     schema = col.model_copy(update={"physical_dtype": physical, "pattern": None,
                                     "min_value": None, "max_value": None, "decimals": None,
                                     "integer_valued": False, "bool_labels": None,
-                                    "notes": [*col.notes, note]})
-    return out.alias(col.name), schema, {"token_style": style}
+                                    "notes": notes})
+    return out.alias(col.name), schema, {"token_style": style}, pool
 
 
 def pseudonymise(df: pl.DataFrame, columns: list[ColumnSchema], policy: DisclosurePolicySpec,
-                 seed: int) -> tuple[pl.DataFrame, list[ColumnSchema], dict[str, Any]]:
+                 seed: int, *, rare_stand_ins: str = "expand",
+                 pools: dict[str, dict[str, Any]] | None = None
+                 ) -> tuple[pl.DataFrame, list[ColumnSchema], dict[str, Any]]:
     """Replace the values of every ``pseudonym`` column of ``df`` by tokens.
 
     Returns the rewritten frame, the column schemas (each pseudonym column with a note on its
     tokens; an ``Enum`` dtype, which would list the source labels, recorded as ``String``) and
     a diagnostics dict ``{column: {"token_style": ...}}``. ``df`` is returned unchanged when
     no column has the role.
+
+    With ``rare_stand_ins="expand"`` (the default) a column with values below the support
+    minimum gets a pool of fresh stand-ins for its pooled rows (ADR-0019): its parameters
+    (and, for shape-style tokens, the tokens) are written to ``pools`` when a dict is passed.
+    ``"pool"`` keeps the pooled rows as ``__other__``.
     """
+    if rare_stand_ins not in RARE_STAND_INS:
+        raise ProfilingError(f"rare_stand_ins must be one of {list(RARE_STAND_INS)}, got "
+                             f"{rare_stand_ins!r}")
     diag: dict[str, Any] = {}
     out_cols: list[ColumnSchema] = []
     replaced: list[pl.Series] = []
@@ -361,7 +451,10 @@ def pseudonymise(df: pl.DataFrame, columns: list[ColumnSchema], policy: Disclosu
         if col.role != Role.PSEUDONYM or col.name not in df.columns:
             out_cols.append(col)
             continue
-        series, schema, info = _pseudonymise_column(df.get_column(col.name), col, policy, seed)
+        series, schema, info, pool = _pseudonymise_column(
+            df.get_column(col.name), col, policy, seed, rare_stand_ins == "expand")
+        if pool is not None and pools is not None:
+            pools[col.name] = pool
         replaced.append(series)
         out_cols.append(schema)
         diag[col.name] = info

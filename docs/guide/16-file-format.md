@@ -94,12 +94,21 @@ IntegrityError
 ## Versions
 
 The format is versioned separately from the package. `ectype.FORMAT_VERSION` is the version this
-engine writes (0.4.0 in this release; `ectype --version` prints both).
+engine writes (0.5.0 in this release; `ectype --version` prints both).
 
 - A different **major** version is refused with a `VersionError`.
 - A newer **minor** version of the same major loads: unknown fields are dropped and listed in a
   `UserWarning`.
-- Files written by formats 0.1.0, 0.2.0 and 0.3.0 load unchanged in 0.4.0.
+- Files written by formats 0.1.0 to 0.4.0 load unchanged in 0.5.0.
+- A manifest that declares a version may not use a feature added after it: a file that
+  declares 0.4.0 and has, say, `model.coordinates` is refused, with a message that names the
+  feature and the version it needs.
+- From format 0.5.0 a file lists in `requires` the features a reader must know to generate
+  from it correctly ([ADR-0028](../adr/0028-required-features.md)). An engine that does not know
+  one of them refuses the file when it loads it, with an `UnsupportedFeatureError` that names
+  the features and the engine version that wrote the file; `ectype inspect` still shows what the
+  file is and what it requires. A newer field that is not required is dropped with a warning,
+  together with the arrays only it used.
 
 Format 0.2.0 added `bool_labels` to columns, which records the original spellings of
 string-coded booleans (`"Y"`/`"N"`) so generated output uses them too (see
@@ -163,6 +172,70 @@ written. A manifest that declares a version below 0.4.0 may use none of the thre
 that only knows format 0.3 drops the entity groups with a warning (attributes are then
 generated independently of their key) and rejects a file that has a
 `reference` column.
+
+Format 0.5.0 added the following, each written only when a fit uses it, so a fingerprint
+without them has the model section of format 0.4.0. A manifest that declares a version below
+0.5.0 may carry none of them.
+
+- `model.intraday` ([ADR-0018](../adr/0018-time-of-day.md)): the time of day of timestamp
+  columns (the step every value is on, heaping shares, the share of rows in fixed parts of the
+  day), restored on the generated rows after the calendars. See
+  [Time of day of timestamps](04-profiling.md#time-of-day-of-timestamps).
+- `model.coordinates` ([ADR-0017](../adr/0017-coordinate-pairs.md)): a latitude and a longitude
+  modelled as one place, with the cells the points are drawn in. See
+  [Coordinates](04-profiling.md#coordinates).
+- `model.stand_ins` ([ADR-0019](../adr/0019-identifier-and-stand-in-shapes.md)): the fresh
+  stand-ins that replace the pooled rows of a pseudonymised column. The identifier kind
+  `string_token` also gained the optional parameters `formats` and `email` (no version
+  needed). See [Identifier formats](04-profiling.md#identifier-formats).
+- `model.date_numbers` ([ADR-0022](../adr/0022-single-column-realism.md)): the columns that are
+  dates written as whole numbers (`20240131`). Such a column has the logical type `datetime`,
+  its source type (`Int64`) as `physical_dtype` and the pattern `%Y%m%d`; its marginal is over
+  day numbers, and generated days are written back as `YYYYMMDD` numbers. The section and the
+  columns must agree, or the fingerprint does not compile.
+- The transform kind `copy` ([ADR-0021](../adr/0021-near-copies.md)): a column that equals
+  another on most rows, with a hidden column for where it differs. See
+  [Copies and near-copies](04-profiling.md#copies-and-near-copies).
+- The sum mode `ratio` ([ADR-0023](../adr/0023-joint-realism.md)): a replicate weight is its base
+  weight times a hidden ratio. See [Replicate weights](04-profiling.md#replicate-weights).
+- Panel section format 2 ([ADR-0026](../adr/0026-panel-robustness.md)): the panel model of this
+  release, inside the free-form `temporal` section. Panel sections of format 1 still load and
+  generate with their own model.
+- `requires` ([ADR-0028](../adr/0028-required-features.md)): the features of the file that a
+  reader must know: `coordinates`, `stand_in_tokens`, `date_numbers`, `copy_transform`,
+  `ratio_sum`, `structured_mixture` and `panel_format_2`, each only when the file uses it.
+
+Some additions need no version: the merged fingerprints of
+[ADR-0025](../adr/0025-scenarios-keep-structure.md) use the joint kind
+`mixture_of_structured_fingerprints` when they keep a sum or a coordinate pair; an entity group
+may hold a measured number and, with the chain copula, an anchor of up to 255 values
+(ADR-0023); the `pattern` of a column of numbers kept as text may go on with the form its
+values are written in, separated by `;`: `w=12` (right-aligned to 12 characters; `w=-12`
+left-aligned), `d=0:1,1:1,3:0` (decimals written per decade of magnitude: 1 from 1 to 100,
+none from 1,000), `na=-` (the token written for a missing value); and the diagnostics gained
+records of coordinates, time of day, near-copies, replicate weights, entity checks, the row
+limit of a fit, suggested panels and what a fit does not model.
+
+**Reading a 0.5.0 file with an engine before 0.2.** Such an engine knows format 0.4 and not
+`requires`. It warns that the file is of a newer minor version and names each field it drops
+(`requires` among them), and then:
+
+- **refuses to load** a file with a coordinate pair, or with stand-ins of a column whose values
+  have a common shape such as phone numbers (written by default when such a column has rare
+  values). The message is an `IntegrityError`, "archive contains arrays the manifest does not
+  reference", although the file is not damaged;
+- **writes wrong values** for a date written as a number: it writes day numbers since 1970
+  (`19424`) instead of `20230308`, and only the warning names the field;
+- refuses to generate from a file with a near-copy, a replicate weight or a merged fingerprint
+  that keeps a sum or a coordinate pair (unknown kind or mode), and refuses time-ordered
+  generation from a confirmed panel;
+- generates the rest as it always did: timestamps without their time of day, pooled rows of a
+  pseudonymised column as `__other__`, identifiers in its own shape and e-mail addresses as
+  random tokens, numbers kept as text without their written form. Measured attributes, wide
+  anchors and merged fingerprints without sums or pairs generate as they are meant.
+
+Read such files with 0.2 or later. [Versions and compatibility](20-versions-and-compatibility.md)
+has the promise this is measured against.
 
 The format is not frozen before 1.0; changes are recorded as architecture decisions.
 

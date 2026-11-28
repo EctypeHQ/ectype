@@ -18,10 +18,11 @@ from harness import devset_report as R  # noqa: E402
 
 
 def row(table: str, auc: float | None = 0.7, *, status: str = "ok", mia: float = 0.51,
-        cols: list[list[object]] | None = None, **extra: object) -> dict[str, object]:
+        cols: list[list[object]] | None = None, feature: float | None = None,
+        **extra: object) -> dict[str, object]:
     r: dict[str, object] = {
         "table": table, "status": status, "detection_auc": auc, "detection_auc_sd": 0.01,
-        "feature_detection_auc": None if auc is None else auc - 0.05,
+        "feature_detection_auc": auc if feature is None else feature,
         "mia_auc": mia, "privacy_risk": "low", "sealed": [80, 100], "holdout": [150, 160],
         "fit_s": 12.5, "ectype_version": "0.1.0", "ectype_src_hash": "abc123",
         "column_aucs": cols if cols is not None else [["b", 0.61], ["a", 0.83], ["c", 0.55]],
@@ -84,7 +85,7 @@ def test_report_page(tmp_path):
     page = R.render_report(rows, source="r.jsonl")
     assert page.startswith("# Development set results")
     assert "Protocol: cap 60000, split_seed 0" in page
-    assert "| median classifier AUC | 0.912 |" in page
+    assert "| median feature-column AUC | 0.912 |" in page
     assert "| failures | 1 |" in page
     line = next(ln for ln in page.splitlines() if ln.startswith("| set/one.csv"))
     assert "0.912 ± 0.010" in line and "x\\|y 0.88" in line and "z 0.71" in line
@@ -107,7 +108,7 @@ def test_compare_pass_and_moves():
     assert "better: s/a.csv -0.100" in text and "worse:  s/b.csv +0.050" in text
     assert "c.csv" not in "".join(ln for ln in text.splitlines() if "better:" in ln
                                   or "worse:" in ln)
-    assert "median classifier AUC" in text and "RESULT: PASS" in text
+    assert "median feature-column AUC" in text and "RESULT: PASS" in text
 
 
 def test_compare_below_chance_counts_as_chance():
@@ -136,6 +137,25 @@ def test_compare_membership_rise_fails_beyond_tolerance_only():
     text, code = R.compare(base, big, mia_tol=0.02)
     assert code == R.EXIT_FAIL
     assert "FAIL: membership AUC rises beyond 0.02: s/a.csv 0.520 -> 0.550" in text
+
+
+def test_compare_membership_rise_inside_the_runs_interval_is_a_check_not_a_failure():
+    base = {"s/a.csv": row("s/a.csv", mia=0.52)}
+    # a tiny holdout: the rise is beyond the tolerance but the base value is inside the
+    # new run's own 95% interval
+    wide = {"s/a.csv": {**row("s/a.csv", mia=0.556), "mia_auc_lo": 0.44, "mia_auc_hi": 0.67,
+                        "holdout_rows": 36}}
+    text, code = R.compare(base, wide, mia_tol=0.02)
+    assert code == R.EXIT_PASS
+    assert "CHECK: membership AUC rises beyond 0.02" in text and "36 holdout rows" in text
+    assert "RESULT: PASS (1 membership rise(s) to confirm" in text
+    # a large holdout: the same rise with a narrow interval above the base value fails
+    narrow = {"s/a.csv": {**row("s/a.csv", mia=0.556), "mia_auc_lo": 0.545, "mia_auc_hi": 0.567,
+                          "holdout_rows": 12000}}
+    text, code = R.compare(base, narrow, mia_tol=0.02)
+    assert code == R.EXIT_FAIL and "FAIL: membership AUC rises beyond 0.02" in text
+    # no interval recorded: the old rule applies
+    assert R.compare(base, {"s/a.csv": row("s/a.csv", mia=0.556)}, mia_tol=0.02)[1] == R.EXIT_FAIL
 
 
 def test_compare_missing_table_is_incomplete_and_new_tables_listed():
@@ -196,3 +216,18 @@ def test_select_subset():
         devset.select(tables, ["t/b"])
     with pytest.raises(ValueError, match="no table"):
         devset.select(tables, ["nothing"])
+
+
+def test_the_feature_column_score_is_the_headline():
+    """A table is judged on its feature columns: an identifier column is regenerated, so the
+    all-column classifier always tells it apart."""
+    rows = {"a": row("a", 1.0, feature=0.62, non_feature_columns=["id"],
+                     cols=[["id", 1.0], ["x", 0.58], ["y", 0.55]]),
+            "b": row("b", 0.70, feature=0.70)}
+    s = R.summary(rows)
+    assert s["median_auc"] == pytest.approx(0.66) and s["median_all_auc"] == pytest.approx(0.85)
+    assert s["n_bad"] == 0
+    assert R.top_columns(rows["a"]) == [("x", 0.58), ("y", 0.55)]
+    assert R.top_columns(rows["a"], features_only=False)[0] == ("id", 1.0)
+    text, code = R.compare(rows, {"a": row("a", 1.0, feature=0.55), "b": row("b", 0.70)})
+    assert "1 better, 0 worse" in text and code == R.EXIT_PASS

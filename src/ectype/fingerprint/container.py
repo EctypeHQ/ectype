@@ -21,11 +21,13 @@ not *authenticity*: anyone can rewrite a member and regenerate them.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import json
 import os
 import struct
+import warnings
 import zipfile
 import zlib
 from dataclasses import dataclass, field
@@ -34,8 +36,14 @@ from typing import Any
 
 import numpy as np
 
-from ectype._version import FORMAT_VERSION
-from ectype.errors import FingerprintError, IntegrityError, VersionError
+from ectype._version import FORMAT_VERSION, __version__
+from ectype.errors import (
+    FingerprintError,
+    IntegrityError,
+    UnsupportedFeatureError,
+    VersionError,
+)
+from ectype.fingerprint.features import unknown_features
 from ectype.fingerprint.schema import (
     CALIBRATION_REF,
     SEALED_REF,
@@ -178,6 +186,86 @@ def write_container(payload: ContainerPayload, path: str | Path) -> Path:
     return out
 
 
+def check_requires(raw_manifest: dict[str, Any]) -> None:
+    """Refuse a manifest whose ``requires`` names a feature this engine does not know
+    (ADR-0028), before anything else of it is read."""
+    unknown = unknown_features(raw_manifest.get("requires"))
+    if unknown is None:
+        raise IntegrityError("manifest.json: requires must be a list of feature names")
+    if not unknown:
+        return
+    prov = raw_manifest.get("provenance")
+    engine = prov.get("engine_version") if isinstance(prov, dict) else None
+    engine = engine if isinstance(engine, str) else None
+    fmt = raw_manifest.get("fingerprint_version")
+    fmt = fmt if isinstance(fmt, str) else None
+    dataset = raw_manifest.get("dataset")
+    name = dataset.get("name") if isinstance(dataset, dict) else None
+    by = f"ectype {engine}" if engine else "a newer engine"
+    raise UnsupportedFeatureError(
+        f"this fingerprint requires feature(s) {', '.join(unknown)} that this engine "
+        f"(ectype {__version__}, format {FORMAT_VERSION}) does not know; it was written by "
+        f"{by} (format {fmt or 'unknown'}): read it with "
+        f"{'that version' if engine else 'a newer engine'} or later",
+        features=unknown, written_by=engine, format_version=fmt,
+        name=name if isinstance(name, str) else None)
+
+
+def read_header(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """The manifest of a ``.dfp`` as JSON, after the archive and checksum checks but without
+    validating it: for describing a file this engine cannot load (``ectype inspect``)."""
+    p = Path(path)
+    if not p.is_file():
+        raise FingerprintError(f"fingerprint file not found: {p}")
+    _, data = _read_members(p)
+    _verify_checksums(data)
+    raw = _json(data[MANIFEST], MANIFEST)
+    if not isinstance(raw, dict):
+        raise IntegrityError("manifest.json must be a JSON object")
+    return raw
+
+
+def _verify_checksums(data: dict[str, bytes]) -> None:
+    expected: dict[str, str] = {}
+    try:
+        checksum_text = data[CHECKSUMS].decode("utf-8")
+    except UnicodeDecodeError:
+        raise IntegrityError("checksums.sha256 is not UTF-8") from None
+    for line in checksum_text.splitlines():
+        if not line.strip():
+            continue
+        digest, _, name = line.partition("  ")
+        if not name or len(digest) != 64:
+            raise IntegrityError(f"malformed checksum line: {line!r}")
+        expected[name] = digest
+    actual_names = set(data) - {CHECKSUMS}
+    if set(expected) != actual_names:
+        extra = sorted(actual_names - set(expected))
+        absent = sorted(set(expected) - actual_names)
+        raise IntegrityError(f"checksum list mismatch (unlisted: {extra}, missing: {absent})")
+    for name, digest in expected.items():
+        if sha256_bytes(data[name]) != digest:
+            raise IntegrityError(f"checksum mismatch for {name}: file was modified")
+
+
+def _array_paths(obj: Any) -> set[str]:
+    found: set[str] = set()
+
+    def walk(x: Any) -> None:
+        if isinstance(x, str):
+            if x.startswith("arrays/") and x.endswith(".npy"):
+                found.add(x)
+        elif isinstance(x, dict):
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list | tuple):
+            for v in x:
+                walk(v)
+
+    walk(obj)
+    return found
+
+
 def referenced_arrays(manifest: Manifest) -> set[str]:
     """Every ``arrays/*.npy`` path the manifest mentions (model specs and free-form sections
     such as ``temporal``)."""
@@ -202,7 +290,8 @@ def _check_references(manifest: Manifest, present: set[str]) -> None:
     refs: list[str] = [manifest.targets.calibration_ref, manifest.targets.sealed_ref]
     m = manifest.model
     specs = list(m.marginals.values()) + list(m.encodings.values()) + list(
-        m.conditional.values()) + list(m.missingness.values()) + list(m.identifiers.values())
+        m.conditional.values()) + list(m.missingness.values()) + list(m.identifiers.values()) \
+        + list(m.stand_ins.values())
     if m.joint is not None:
         specs.append(m.joint)
     for spec in specs:
@@ -352,33 +441,17 @@ def read_container(path: str | os.PathLike[str]) -> ContainerPayload:
     if not p.is_file():
         raise FingerprintError(f"fingerprint file not found: {p}")
     names, data = _read_members(p)
-
-    expected: dict[str, str] = {}
-    try:
-        checksum_text = data[CHECKSUMS].decode("utf-8")
-    except UnicodeDecodeError:
-        raise IntegrityError("checksums.sha256 is not UTF-8") from None
-    for line in checksum_text.splitlines():
-        if not line.strip():
-            continue
-        digest, _, name = line.partition("  ")
-        if not name or len(digest) != 64:
-            raise IntegrityError(f"malformed checksum line: {line!r}")
-        expected[name] = digest
-    actual_names = set(data) - {CHECKSUMS}
-    if set(expected) != actual_names:
-        extra = sorted(actual_names - set(expected))
-        absent = sorted(set(expected) - actual_names)
-        raise IntegrityError(f"checksum list mismatch (unlisted: {extra}, missing: {absent})")
-    for name, digest in expected.items():
-        if sha256_bytes(data[name]) != digest:
-            raise IntegrityError(f"checksum mismatch for {name}: file was modified")
+    _verify_checksums(data)
 
     raw_manifest = _json(data[MANIFEST], MANIFEST)
     if not isinstance(raw_manifest, dict):
         raise IntegrityError("manifest.json must be a JSON object")
     lenient = _check_version(str(raw_manifest.get("fingerprint_version", "")))
-    manifest = validate_lenient(Manifest, raw_manifest, lenient=lenient, what="manifest.json")
+    check_requires(raw_manifest)
+    # the arrays the manifest refers to as written, before unknown fields are dropped
+    written_refs = _array_paths(raw_manifest) if lenient else set()
+    manifest = validate_lenient(Manifest, copy.deepcopy(raw_manifest), lenient=lenient,
+                                what="manifest.json")
     targets = manifest.targets
     if targets.calibration_ref != CALIBRATION_REF or targets.sealed_ref != SEALED_REF:
         raise IntegrityError(
@@ -399,6 +472,13 @@ def read_container(path: str | os.PathLike[str]) -> ContainerPayload:
 
     array_names = [n for n in names if n.startswith("arrays/")]
     unreferenced = sorted(set(array_names) - referenced_arrays(manifest))
+    # an array that only a dropped field referred to goes with that field (ADR-0028)
+    dropped = [n for n in unreferenced if n in written_refs]
+    if dropped:
+        warnings.warn(f"manifest.json: skipping {len(dropped)} array(s) used only by the "
+                      f"unknown field(s) dropped above", UserWarning, stacklevel=2)
+        array_names = [n for n in array_names if n not in set(dropped)]
+        unreferenced = [n for n in unreferenced if n not in set(dropped)]
     if unreferenced:
         raise IntegrityError("archive contains arrays the manifest does not reference: "
                              f"{unreferenced[:10]}")

@@ -212,6 +212,15 @@ class Fingerprint:
     def suggested_constraints(self) -> list[Any]:
         return list(self.manifest.constraints.suggested)
 
+    @property
+    def temporal_suggestions(self) -> list[Any]:
+        """Panels, per-entity event sequences or a series the profiler found and did not
+        apply (``ectype.temporal.suggest.TemporalSuggestion``, strongest evidence first; ADR-0020).
+        Confirm one by fitting again: ``Profiler(temporal=fp.temporal_suggestions[0])``."""
+        from ectype.temporal.suggest import suggestions_from
+
+        return list(suggestions_from(self.manifest.diagnostics))
+
     def constraint_aliases(self) -> dict[str, str]:
         """``{stored id: readable alias}`` for every confirmed and suggested constraint, e.g.
         ``{"user_1": "start_le_end"}``. Aliases are derived from the rules when asked for and

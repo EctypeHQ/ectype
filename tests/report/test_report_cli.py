@@ -81,14 +81,13 @@ def test_default_output_name(fp_path, tmp_path, capsys, monkeypatch):
     assert "wrote orders-report.html (" in stdout
 
 
-def test_refuses_to_overwrite_without_force(fp_path, tmp_path, capsys):
+def test_overwrites_an_existing_output_like_every_command(fp_path, tmp_path, capsys):
     out = tmp_path / "page.html"
-    out.write_text("keep me", encoding="utf-8")
-    rc, stdout, err = _run(["report", fp_path, "-o", out], capsys)
-    assert rc == 2 and stdout == ""
-    assert err.strip() == f"ectype: error: output exists: {out} (pass --force to overwrite)"
-    assert out.read_text(encoding="utf-8") == "keep me"
-    rc, _, err = _run(["report", fp_path, "-o", out, "--force"], capsys)
+    out.write_text("old page", encoding="utf-8")
+    rc, _, err = _run(["report", fp_path, "-o", out], capsys)
+    assert rc == 0, err
+    _page_ok(out)
+    rc, _, err = _run(["report", fp_path, "-o", out, "--force"], capsys)  # still accepted
     assert rc == 0, err
     _page_ok(out)
 
@@ -173,7 +172,7 @@ def test_json(fp_path, tmp_path, capsys):
     assert d["view"]["overview"]["name"] == "plain-orders"
     assert f"wrote {js}" in stdout
     rc, _, err = _run(["report", fp_path, "-o", tmp_path / "y.html", "--json", js], capsys)
-    assert rc == 2 and "output exists" in err
+    assert rc == 0, err  # an existing JSON output is overwritten too
 
 
 def test_max_bytes_and_title(fp_path, tmp_path, capsys):
@@ -224,7 +223,8 @@ def test_a_table_input_is_fitted_and_reported(tmp_path, capsys, monkeypatch):
     rc, stdout, err = _run(["report", "shop.csv", "--policy", "strict"], capsys)
     assert rc == 0, err
     page = _page_ok(tmp_path / "shop-report.html")
-    assert "shop" in page
+    # the page is headed with the file's name, at report time (ADR-0015, addendum)
+    assert '<h1 id="overview-h">shop</h1>' in page
     assert stdout.splitlines()[0].startswith("shop: 300 rows x 5 columns")
     assert "Policy strict" in stdout
     assert ("fitted in memory; the fingerprint was not saved (ectype profile keeps one)"
@@ -254,3 +254,54 @@ def test_open_calls_the_browser(fp_path, tmp_path, capsys, monkeypatch):
     rc, _, err = _run(["report", fp_path, "-o", tmp_path / "x.html", "--open"], capsys)
     assert rc == 0, err
     assert opened == [(tmp_path / "x.html").resolve().as_uri()]
+
+
+def _fingerprint(tmp_path: Path, name: str | None) -> Path:
+    import ectype
+
+    rng = np.random.default_rng(5)
+    df = pl.DataFrame({"x": rng.normal(size=200), "k": rng.choice(["a", "b"], 200)})
+    fp = ectype.fit(df, suggest_constraints=False, max_pairs=0,
+                    **({} if name is None else {"name": name}))
+    path = tmp_path / "q3_ledger.dfp"
+    fp.save(path)
+    return path
+
+
+@pytest.mark.parametrize(("name", "title", "heading"), [
+    (None, None, "q3_ledger"),              # unnamed: the stem of the file reported on
+    ("north_sales", None, "north_sales"),   # a stored name that is not the default
+    ("north_sales", "Quarterly", "Quarterly"),   # --title wins
+    (None, "Quarterly", "Quarterly"),
+])
+def test_report_heading_of_a_fingerprint(tmp_path, capsys, name, title, heading):
+    import hashlib
+
+    path = _fingerprint(tmp_path, name)
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    out = tmp_path / "page.html"
+    argv = ["report", path, "-o", out] + (["--title", title] if title else [])
+    rc, stdout, err = _run(argv, capsys)
+    assert rc == 0, err
+    page = _page_ok(out)
+    assert f'<h1 id="overview-h">{heading}</h1>' in page
+    if title is None:
+        assert stdout.splitlines()[0].startswith(f"{heading}: 200 rows")
+    # the report never changes the fingerprint
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+
+
+def test_display_name_is_display_only():
+    import ectype
+
+    rng = np.random.default_rng(5)
+    fp = ectype.fit(pl.DataFrame({"x": rng.normal(size=200)}), suggest_constraints=False,
+                    max_pairs=0)
+    content = fp.content_hash()
+    rep = ectype.report(fp, display_name="shop")
+    assert rep.view.overview.name == "shop" and rep.summary().startswith("shop: 200 rows")
+    assert fp.manifest.dataset.name == "dataset"
+    assert fp.content_hash() == content
+    named = ectype.fit(pl.DataFrame({"x": rng.normal(size=200)}), suggest_constraints=False,
+                       max_pairs=0, name="kept")
+    assert ectype.report(named, display_name="shop").view.overview.name == "kept"

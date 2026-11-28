@@ -11,7 +11,7 @@ submodules follow the main table.
 ### `Profiler`
 
 ```text
-Profiler(policy: 'str | DisclosurePolicySpec | None' = 'standard', *, sealed_fraction: 'float' = 0.3, seed: 'int' = 0, overrides: 'dict[str, dict[str, Any]] | None' = None, constraints: 'Iterable[str | Mapping[str, Any] | ConstraintSpec] | None' = None, derived: 'Mapping[str, str] | None' = None, joint: 'str | None' = None, name: 'str' = 'dataset', max_pairs: 'int' = 200, suggest_constraints: 'bool' = True, temporal: 'str | Mapping[str, Any] | None' = None, structure: 'str' = 'auto', entities: 'Mapping[str, Iterable[str]] | None' = None, joint_options: 'Mapping[str, Any] | None' = None, effort: 'str' = 'balanced') -> 'None'
+Profiler(policy: 'str | DisclosurePolicySpec | None' = 'standard', *, sealed_fraction: 'float' = 0.3, seed: 'int' = 0, overrides: 'dict[str, dict[str, Any]] | None' = None, constraints: 'Iterable[str | Mapping[str, Any] | ConstraintSpec] | None' = None, derived: 'Mapping[str, str] | None' = None, joint: 'str | None' = None, name: 'str' = 'dataset', max_pairs: 'int' = 200, suggest_constraints: 'bool' = True, temporal: 'str | Mapping[str, Any] | Any | None' = None, suggest_temporal: 'bool' = True, structure: 'str' = 'auto', entities: 'Mapping[str, Iterable[str]] | None' = None, joint_options: 'Mapping[str, Any] | None' = None, effort: 'str' = 'balanced', coordinates: 'str | Iterable[tuple[str, str]]' = 'auto', rare_stand_ins: 'str' = 'expand', email_domains: 'str' = 'replace', copies: 'str' = 'auto', row_limit: 'int | None | str' = 'default', progress: 'ProgressCallback | None' = None) -> 'None'
 ```
 
 Learn a fingerprint from a source table. See [Profiling](04-profiling.md).
@@ -19,10 +19,12 @@ Learn a fingerprint from a source table. See [Profiling](04-profiling.md).
 ### `fit`
 
 ```text
-fit(data: 'Any', **kwargs: 'Any') -> 'Fingerprint'
+fit(data: 'Any', *, name: 'str' = 'dataset', **kwargs: 'Any') -> 'Fingerprint'
 ```
 
-Shortcut for `Profiler(**kwargs).fit(data)`.
+Shortcut for `Profiler(name=name, **kwargs).fit(data)`. `name` is the dataset name recorded in the
+manifest; `"dataset"` unless you pass one, also when `data` is a file path (a file's name is not
+stored, because it can name a client or a project).
 
 ### `load`
 
@@ -47,6 +49,7 @@ The fingerprint: manifest, arrays, calibration targets and the committed seal. C
 | `content_hash(self) -> 'str'` | Identity of the fingerprint's content (ignores creation timestamp and arrays that nothing references, which are not saved). |
 | `confirm_constraint(self, constraint_id: 'str') -> 'Fingerprint'` | Promote a suggested constraint to a confirmed hard constraint (returns a copy). |
 | `suggested_constraints  (property)` | Inferred constraints with evidence; never enforced until confirmed. |
+| `temporal_suggestions  (property)` | Panels, per-entity event sequences or a series the profiler found and did not apply (`ectype.temporal.suggest.TemporalSuggestion`, strongest evidence first; ADR-0020). Confirm one by fitting again: `Profiler(temporal=fp.temporal_suggestions[0])`. |
 | `open_seal(self) -> 'TargetSet'` | Decode sealed targets (validation only). Verifies the committed hash. |
 | `calibration_view(self) -> 'CalibrationView'` | The model and calibration targets only, without the seal (what `calibrate` sees). |
 | `copy(self) -> 'Fingerprint'` | An independent copy. |
@@ -266,10 +269,10 @@ The published JSON Schema of `manifest.json`.
 ### `report`
 
 ```text
-report(source: 'Fingerprint | str | os.PathLike[str]', *, detail: 'str' = 'auto', columns: 'Sequence[str] | None' = None, max_bytes: 'int' = 5000000, title: 'str | None' = None) -> 'ProfileReport'
+report(source: 'Fingerprint | str | os.PathLike[str]', *, detail: 'str' = 'auto', columns: 'Sequence[str] | None' = None, max_bytes: 'int' = 5000000, title: 'str | None' = None, display_name: 'str | None' = None) -> 'ProfileReport'
 ```
 
-The one-page HTML profile report of a fingerprint, or of the `.dfp` at a path, built from the fingerprint alone. `detail="auto"` draws full column cards up to 200 columns, compact ones up to 1,000 and a list beyond, one level lower while the page is over `max_bytes`; `"full"`, `"compact"` or `"list"` is drawn as asked. `columns` reports on a selection. Raises `ValueError` for an unknown `detail` or column and a `max_bytes` below 100,000. See [Profile report](18-profile-report.md).
+The one-page HTML profile report of a fingerprint, or of the `.dfp` at a path, built from the fingerprint alone. `detail="auto"` draws full column cards up to 200 columns, compact ones up to 1,000 and a list beyond, one level lower while the page is over `max_bytes`; `"full"`, `"compact"` or `"list"` is drawn as asked. `columns` reports on a selection. `display_name` is the name shown when the fingerprint has no name of its own (stored as `dataset`); for a `.dfp` path it defaults to the file's name. Display only: nothing is stored. Raises `ValueError` for an unknown `detail` or column and a `max_bytes` below 100,000. See [Profile report](18-profile-report.md).
 
 ### `ProfileReport`
 
@@ -319,7 +322,7 @@ What `compare_report` returns: the view the page is drawn from (`view`, a `Drift
 ### `FORMAT_VERSION`
 
 ```text
-FORMAT_VERSION = '0.4.0'
+FORMAT_VERSION = '0.5.0'
 ```
 
 The `.dfp` format version this engine writes.
@@ -327,7 +330,7 @@ The `.dfp` format version this engine writes.
 ### `__version__`
 
 ```text
-__version__ = '0.1.1'
+__version__ = '0.2.0'
 ```
 
 The package version.
@@ -365,6 +368,17 @@ class VersionError(FingerprintError)
 ```
 
 The fingerprint's format version is not supported by this engine.
+
+### `UnsupportedFeatureError`
+
+```text
+class UnsupportedFeatureError(VersionError)
+```
+
+The fingerprint requires features this engine does not know (`manifest.requires`,
+[ADR-0028](../adr/0028-required-features.md)). `features` lists them, `written_by` and
+`format_version` say which engine and format wrote the file; read it with that version or
+later.
 
 ### `PolicyError`
 

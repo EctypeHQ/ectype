@@ -1,0 +1,100 @@
+item	table	column	field	current	current_conf	proposed	decision	confidence	rule
+U01	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Reporting_Airline	key	reference	unsure	reference	keep	high	R-ENTITY
+U02	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	DOT_ID_Reporting_Airline	key	reference	unsure	reference	keep	high	R-ENTITY
+U03	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	IATA_CODE_Reporting_Airline	key	reference	unsure	reference	keep	high	R-ENTITY
+U04	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Flight_Number_Reporting_Airline	kind	category	unsure	category	keep	medium	R-PART-KEY
+U04	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Flight_Number_Reporting_Airline	key	neither	unsure	neither	keep	medium	R-PART-KEY
+U05	operational-records/batonrouge-purchase-orders/batonrouge-purchase-orders.csv	source_doc_desc	key	neither	unsure	neither	keep	high	R-ATTRIBUTE
+U06	operational-records/batonrouge-purchase-orders/batonrouge-purchase-orders.csv	annual_contract	key	reference	unsure	reference	keep	high	R-SUBJECT-ID
+U07	operational-records/batonrouge-purchase-orders/batonrouge-purchase-orders.csv	item_description	key	neither	unsure	neither	keep	high	R-ATTRIBUTE
+U08	health-finance/fdic-failed-banks/failures.csv	CERT	key	reference	unsure	reference	keep	high	R-SUBJECT-ID
+U09	health-finance/fdic-failed-banks/failures.csv	FIN	key	reference	unsure	reference	keep	medium	R-SUBJECT-ID
+U10	health-finance/sba-7a-loans/FOIA_7a_FY2020_Present_asof_260930.csv		subject	BorrName	unsure	-	change	medium	R-NO-KEY-SUBJECT
+U11	operational-records/la-parking-citations-2025q1/la-parking-citations-2025q1.csv	vin	kind	reference	unsure	reference	keep	medium	R-EMPTY
+U11	operational-records/la-parking-citations-2025q1/la-parking-citations-2025q1.csv	vin	key	reference	unsure	reference	keep	medium	R-EMPTY
+U12	operational-records/sf-311-cases-2023q1/sf-311-cases-2023q1.csv	service_details	kind	category	unsure	category	keep	medium	R-MOSTLY-LABELS
+U12	operational-records/sf-311-cases-2023q1/sf-311-cases-2023q1.csv	service_details	key	neither	unsure	neither	keep	high	R-MOSTLY-LABELS
+U13	operational-records/sf-311-cases-2023q1/sf-311-cases-2023q1.csv	media_url	personal	no	unsure	no	keep	medium	R-LINK
+U14	operational-records/sf-registered-businesses/sf-registered-businesses.csv	ownership_name	kind	person_name	unsure	organisation_name	change	medium	R-MIXED-NAME
+U15	small-survey-text/nhtsa-complaints-slice/nhtsa_complaints_ldate2024.csv	VIN	kind	category	unsure	category	keep	high	R-PARTIAL-VIN
+U16	small-survey-text/nhtsa-complaints-slice/nhtsa_complaints_ldate2024.csv	VEHICLE_OPERATOR	kind	category	unsure	person_name	change	high	R-EMPTY
+U16	small-survey-text/nhtsa-complaints-slice/nhtsa_complaints_ldate2024.csv	VEHICLE_OPERATOR	personal	no	unsure	yes	change	high	R-EMPTY
+U16	small-survey-text/nhtsa-complaints-slice/nhtsa_complaints_ldate2024.csv	VEHICLE_OPERATOR	key	neither	unsure	neither	keep	high	R-EMPTY
+U17	time-and-linked/epa-aqs-daily-pm25-2023/daily_88101_2023.csv	Site Num	key	reference	unsure	neither	change	medium	R-PART-KEY
+U17	time-and-linked/epa-aqs-daily-pm25-2023/daily_88101_2023.csv	Site Num	kind	reference	likely	category	change	medium	R-PART-KEY
+U18	time-and-linked/usgs-earthquakes-2023/usgs_m2p5_2023.csv	place	kind	other	unsure	other	keep	high	R-GENERATED
+U18	time-and-linked/usgs-earthquakes-2023/usgs_m2p5_2023.csv	place	key	neither	unsure	neither	keep	high	R-GENERATED
+D01	health-finance/cms-hospital-cost-report-2024/CostReport_2024_Final.csv	Provider CCN	key	reference	likely	reference	keep	high	R-SUBJECT-ID
+D02	health-finance/fdic-failed-banks/failures.csv	CERT	key	reference	unsure	reference	keep	high	R-SUBJECT-ID
+D03	health-finance/fdic-failed-banks/failures.csv	FIN	key	reference	unsure	reference	keep	medium	R-SUBJECT-ID
+D04	health-finance/sba-7a-loans/FOIA_7a_FY2020_Present_asof_260930.csv	BorrName	personal	depends	likely	depends	keep	high	R-MIXED-NAME
+D05	health-finance/sba-7a-loans/FOIA_7a_FY2020_Present_asof_260930.csv	BorrName	kind	organisation_name	likely	organisation_name	keep	high	R-MIXED-NAME
+D06	health-finance/sba-7a-loans/FOIA_7a_FY2020_Present_asof_260930.csv	FranchiseName	kind	code_description	likely	code_description	keep	high	R-CODE-DESC
+D07	operational-records/batonrouge-purchase-orders/batonrouge-purchase-orders.csv	annual_contract	key	reference	unsure	reference	keep	high	R-SUBJECT-ID
+D08	operational-records/batonrouge-purchase-orders/batonrouge-purchase-orders.csv	requisition_no	key	reference	likely	neither	change	medium	R-PART-KEY
+D08	operational-records/batonrouge-purchase-orders/batonrouge-purchase-orders.csv	requisition_no	kind	reference	likely	category	change	medium	R-PART-KEY
+D09	operational-records/batonrouge-purchase-orders/batonrouge-purchase-orders.csv	source_document	key	reference	likely	reference	keep	high	R-SUBJECT-ID
+D10	operational-records/la-parking-citations-2025q1/la-parking-citations-2025q1.csv	geocodelocation	personal	depends	likely	depends	keep	high	R-EVENT-PLACE
+D11	operational-records/la-parking-citations-2025q1/la-parking-citations-2025q1.csv	loc_lat	personal	depends	likely	depends	keep	high	R-EVENT-PLACE
+D12	operational-records/la-parking-citations-2025q1/la-parking-citations-2025q1.csv	loc_long	personal	depends	likely	depends	keep	high	R-EVENT-PLACE
+D13	operational-records/la-parking-citations-2025q1/la-parking-citations-2025q1.csv	location	personal	depends	likely	depends	keep	high	R-EVENT-PLACE
+D14	operational-records/la-parking-citations-2025q1/la-parking-citations-2025q1.csv	vin	personal	depends	likely	depends	keep	medium	R-EMPTY
+D15	operational-records/la-parking-citations-2025q1/la-parking-citations-2025q1.csv	vin	key	reference	unsure	reference	keep	medium	R-EMPTY
+D16	operational-records/montgomery-food-inspections/montgomery-food-inspections.csv	business_name	personal	no	likely	depends	change	medium	R-TRADE-NAME
+D17	operational-records/montgomery-food-inspections/montgomery-food-inspections.csv	location	personal	depends	likely	depends	keep	high	R-EVENT-PLACE
+D18	operational-records/montgomery-food-inspections/montgomery-food-inspections.csv	registration_number	key	reference	likely	reference	keep	high	R-SUBJECT-ID
+D19	operational-records/seattle-code-complaints/seattle-code-complaints.csv	latitude	personal	depends	likely	depends	keep	high	R-EVENT-PLACE
+D20	operational-records/seattle-code-complaints/seattle-code-complaints.csv	location1	personal	depends	likely	depends	keep	high	R-EVENT-PLACE
+D21	operational-records/seattle-code-complaints/seattle-code-complaints.csv	longitude	personal	depends	likely	depends	keep	high	R-EVENT-PLACE
+D22	operational-records/seattle-code-complaints/seattle-code-complaints.csv	originaladdress1	personal	depends	likely	depends	keep	high	R-EVENT-PLACE
+D23	operational-records/sf-311-cases-2023q1/sf-311-cases-2023q1.csv	lat	personal	depends	likely	depends	keep	high	R-EVENT-PLACE
+D24	operational-records/sf-311-cases-2023q1/sf-311-cases-2023q1.csv	long	personal	depends	likely	depends	keep	high	R-EVENT-PLACE
+D25	operational-records/sf-311-cases-2023q1/sf-311-cases-2023q1.csv	point	personal	depends	likely	depends	keep	high	R-EVENT-PLACE
+D26	operational-records/sf-311-cases-2023q1/sf-311-cases-2023q1.csv	point_geom	personal	depends	likely	depends	keep	high	R-EVENT-PLACE
+D27	operational-records/sf-311-cases-2023q1/sf-311-cases-2023q1.csv	service_details	kind	category	unsure	category	keep	medium	R-MOSTLY-LABELS
+D28	operational-records/sf-fire-ems-calls-2023h1/sf-fire-ems-calls-2023h1.csv	address	personal	no	likely	no	keep	high	R-EVENT-PLACE
+D29	operational-records/sf-fire-ems-calls-2023h1/sf-fire-ems-calls-2023h1.csv	unit_id	key	reference	likely	reference	keep	high	R-ENTITY
+D30	operational-records/sf-registered-businesses/sf-registered-businesses.csv	certificate_number	key	reference	likely	reference	keep	high	R-SUBJECT-ID
+D31	operational-records/sf-registered-businesses/sf-registered-businesses.csv	location	personal	depends	likely	depends	keep	high	R-EVENT-PLACE
+D32	operational-records/sf-registered-businesses/sf-registered-businesses.csv	ownership_name	personal	yes	likely	depends	change	medium	R-MIXED-NAME
+D33	operational-records/sf-registered-businesses/sf-registered-businesses.csv	ownership_name	kind	person_name	unsure	organisation_name	change	medium	R-MIXED-NAME
+D34	small-survey-text/ct-nursing-facility-registry/Nursing_Facility_Registry.csv	ADDRESS	personal	no	likely	no	keep	high	R-INSTITUTION
+D35	small-survey-text/ct-nursing-facility-registry/Nursing_Facility_Registry.csv	CT Credential Number	key	reference	likely	reference	keep	high	R-SUBJECT-ID
+D36	small-survey-text/ct-nursing-facility-registry/Nursing_Facility_Registry.csv	CT Credential Number	kind	reference	likely	reference	keep	high	R-SUBJECT-ID
+D37	small-survey-text/ct-nursing-facility-registry/Nursing_Facility_Registry.csv	FACILITY TELEPHONE	personal	no	likely	no	keep	high	R-INSTITUTION
+D38	small-survey-text/ct-nursing-facility-registry/Nursing_Facility_Registry.csv	Federal Provider Number	key	reference	likely	reference	keep	high	R-SUBJECT-ID
+D39	small-survey-text/ct-nursing-facility-registry/Nursing_Facility_Registry.csv	Federal Provider Number	kind	reference	likely	reference	keep	high	R-SUBJECT-ID
+D40	small-survey-text/nhtsa-complaints-slice/nhtsa_complaints_ldate2024.csv	VIN	kind	category	unsure	category	keep	high	R-PARTIAL-VIN
+D41	time-and-linked/bls-laus-states-monthly/la.series.tsv	area_code	kind	region	likely	region	keep	high	R-REGION
+D42	time-and-linked/bls-laus-states-monthly/la.series.tsv	series_title	kind	code_description	likely	code_description	keep	high	R-CODE-DESC
+D43	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	DOT_ID_Reporting_Airline	key	reference	unsure	reference	keep	high	R-ENTITY
+D44	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Dest	key	reference	likely	reference	keep	high	R-ENTITY
+D45	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	DestAirportID	key	reference	likely	reference	keep	high	R-ENTITY
+D46	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	DestAirportSeqID	key	reference	likely	reference	keep	high	R-ENTITY
+D47	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div1Airport	key	reference	likely	reference	keep	high	R-ENTITY
+D48	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div1TailNum	key	reference	likely	reference	keep	high	R-ENTITY
+D49	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div2Airport	key	reference	likely	reference	keep	high	R-ENTITY
+D50	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div2AirportID	key	reference	likely	reference	keep	high	R-ENTITY
+D51	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div2AirportSeqID	key	reference	likely	reference	keep	high	R-ENTITY
+D52	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div2TailNum	key	reference	likely	reference	keep	high	R-ENTITY
+D53	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div3Airport	key	reference	likely	reference	keep	high	R-EMPTY
+D54	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div3AirportID	key	reference	likely	reference	keep	high	R-EMPTY
+D55	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div3AirportSeqID	key	reference	likely	reference	keep	high	R-EMPTY
+D56	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div3TailNum	key	reference	likely	reference	keep	high	R-EMPTY
+D57	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div4Airport	key	reference	likely	reference	keep	high	R-EMPTY
+D58	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div4AirportID	key	reference	likely	reference	keep	high	R-EMPTY
+D59	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div4AirportSeqID	key	reference	likely	reference	keep	high	R-EMPTY
+D60	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div4TailNum	key	reference	likely	reference	keep	high	R-EMPTY
+D61	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div5Airport	key	reference	likely	reference	keep	high	R-EMPTY
+D62	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div5AirportID	key	reference	likely	reference	keep	high	R-EMPTY
+D63	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div5AirportSeqID	key	reference	likely	reference	keep	high	R-EMPTY
+D64	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Div5TailNum	key	reference	likely	reference	keep	high	R-EMPTY
+D65	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	IATA_CODE_Reporting_Airline	key	reference	unsure	reference	keep	high	R-ENTITY
+D66	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Origin	key	reference	likely	reference	keep	high	R-ENTITY
+D67	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	OriginAirportID	key	reference	likely	reference	keep	high	R-ENTITY
+D68	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	OriginAirportSeqID	key	reference	likely	reference	keep	high	R-ENTITY
+D69	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Reporting_Airline	key	reference	unsure	reference	keep	high	R-ENTITY
+D70	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv	Tail_Number	key	reference	likely	reference	keep	high	R-ENTITY
+D71	time-and-linked/epa-aqs-daily-pm25-2023/daily_88101_2023.csv	Site Num	key	reference	unsure	neither	change	medium	R-PART-KEY
+D71	time-and-linked/epa-aqs-daily-pm25-2023/daily_88101_2023.csv	Site Num	kind	reference	likely	category	change	medium	R-PART-KEY
+D72	time-and-linked/usgs-earthquakes-2023/usgs_m2p5_2023.csv	place	kind	other	unsure	other	keep	high	R-GENERATED

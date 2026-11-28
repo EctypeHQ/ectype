@@ -208,3 +208,45 @@ def test_pandas_roundtrip_values(df):
     assert back["x"].to_list() == [0.5, None, 2.25]
     assert back["i"].to_list() == [1, 2, None]
     assert back["b"].to_list() == [True, False, None]
+
+
+def test_csv_column_that_turns_to_text_after_the_guess_window(tmp_path, capsys):
+    """A code column that is numeric for the rows polars guesses the type from and holds a
+    letter code further down is read as text, with one warning naming the column (ADR-0024
+    follow-up); ``ectype profile`` reads it and says so on standard error."""
+    import warnings
+
+    from ectype.cli import main
+    from ectype.io import read_table
+    from ectype.io.adapters import TextColumnWarning
+
+    n = 3000
+    section = [f"{i % 20:02d}" for i in range(n)]
+    section[2500] = "XX"
+    path = tmp_path / "trade.csv"
+    amount = [str(i) for i in range(n)]
+    amount[2700] = "12.5"                     # whole numbers, then a decimal: read as floats
+    pl.DataFrame({"section": section, "value": [float(i) for i in range(n)],
+                  "amount": amount, "flow": [i % 2 for i in range(n)]}).write_csv(path)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        df = read_table(path)
+    assert df.height == n and df.schema["section"] == pl.String
+    assert df["section"][2500] == "XX" and df.schema["value"] == pl.Float64
+    assert df.schema["amount"] == pl.Float64 and df["amount"][2700] == 12.5
+    texts = [w for w in caught if issubclass(w.category, TextColumnWarning)]
+    assert len(texts) == 1 and "'section'" in str(texts[0].message)
+    assert "'amount'" not in str(texts[0].message)
+    assert "XX" not in str(texts[0].message)
+    ok = tmp_path / "ok.csv"
+    pl.DataFrame({"a": [1, 2, 3]}).write_csv(ok)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        read_table(ok)
+    assert not [w for w in caught if issubclass(w.category, TextColumnWarning)]
+    rc = main(["profile", str(path), "-o", str(tmp_path / "t.dfp"), "--joint",
+               "gaussian_copula"])
+    err = capsys.readouterr().err
+    assert rc == 0
+    lines = [ln for ln in err.splitlines() if "read as text" in ln]
+    assert len(lines) == 1 and lines[0].startswith("ectype: warning: column(s) 'section'")

@@ -9,6 +9,9 @@ Writes into ``tests/compat/fingerprints/<FORMAT_VERSION>/``:
   tests use;
 * ``plain.dfp``: a small plain table (six columns, 500 made-up rows: numbers, a category, a
   date and some empty cells) fitted with the defaults.
+* one file per addition of format 0.5.0 (coordinates, time of day, identifier formats and
+  stand-ins, single-column forms, near-copies, replicate weights, entity groups, a row-limited
+  fit, a confirmed panel, merged fingerprints): ``feature_tables.py``.
 
 Run it once per format version, when ``FORMAT_VERSION`` changes or a release is cut, and commit
 the files. **Files of a released format version are never regenerated or edited:** they are
@@ -32,6 +35,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "report"))
+sys.path.insert(0, str(HERE))
 
 #: joint models of the adapter's fitted-table test (tests/report/test_report_adapter.py)
 JOINTS = ("gaussian_copula", "independent", "chain_copula", "gaussian_mixture_copula",
@@ -75,6 +79,10 @@ def builders() -> dict[str, Callable[[], object]]:
         for j in JOINTS
     }
     out["plain.dfp"] = lambda: Profiler(name="plain-orders").fit(plain_table())
+    # what format 0.5.0 added, one file per addition (feature_tables.py)
+    from feature_tables import BUILDERS
+
+    out.update(BUILDERS)
     return out
 
 

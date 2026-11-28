@@ -7,7 +7,8 @@
     entity groups (tables of key -> attributes, applied after decoding; ADR-0013) ->
     marginals -> mixed-type encoding -> joint
     model -> calendars (the weekly pattern of date columns, fitted on rows drawn from the
-    model; ADR-0012) -> targets (calibration + sealed, on the *source* columns) ->
+    model; ADR-0012) -> time of day of timestamps (fitted on the same kind of rows;
+    ADR-0018) -> targets (calibration + sealed, on the *source* columns) ->
     diagnostics -> manifest -> Fingerprint.build (commits seal hash)
 
 Structural transforms (``profiling.structure``, ADR-0005) model relationships such as
@@ -23,6 +24,8 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata as md
+import os
+import time
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -30,6 +33,7 @@ import numpy as np
 import polars as pl
 
 from ectype._version import __version__
+from ectype.budget import ProgressCallback
 from ectype.errors import ProfilingError
 from ectype.fingerprint.container import canonical_json
 from ectype.fingerprint.core import ArrayStore, Fingerprint
@@ -42,6 +46,7 @@ from ectype.fingerprint.schema import (
     DerivedSpec,
     DisclosureDiagnostics,
     DisclosurePolicySpec,
+    IntradaySpec,
     Manifest,
     ModelSpec,
     Provenance,
@@ -152,18 +157,75 @@ def _is_scalar_na(v: Any) -> bool:
     return isinstance(r, (bool, np.bool_)) and bool(r)
 
 
-def _identifier_spec(df: pl.DataFrame, col: ColumnSchema) -> ModelSpec:
+def _stand_in_specs(pools: Mapping[str, Mapping[str, Any]], entities: Iterable[Any],
+                    modeled: set[str], store: ArrayStore) -> dict[str, ModelSpec]:
+    """``model.stand_ins`` from the pools ``pseudonymise`` set aside (ADR-0019): one
+    ``rare_pool`` spec per modeled pseudonymised column with pooled rows. An attribute of an
+    entity group whose key has a pool follows the key's pool."""
+    follows: dict[str, str] = {}
+    for group in entities:
+        if group.key in pools:
+            for attr in group.attributes:
+                if attr.column in pools and attr.column != group.key:
+                    follows.setdefault(attr.column, group.key)
+    out: dict[str, ModelSpec] = {}
+    for col, pool in pools.items():
+        if col not in modeled:
+            continue
+        params = {k: v for k, v in pool.items() if k != "tokens"}
+        f = follows.get(col)
+        params["follows"] = f if f in modeled else None
+        arrays = {}
+        if pool.get("style") == "shape":
+            arrays["tokens"] = store.put(f"stand_ins.{col}.tokens",
+                                         np.asarray(pool["tokens"], dtype=str))
+        out[col] = ModelSpec(kind="rare_pool", params=params, arrays=arrays)
+    return out
+
+
+def _identifier_spec(df: pl.DataFrame, col: ColumnSchema, policy: DisclosurePolicySpec,
+                     seed: int, email_domains: str = "replace"
+                     ) -> tuple[ModelSpec, list[str]]:
+    """How an identifier is regenerated, and notes for its column. Text identifiers keep the
+    formats their values share and e-mail addresses look like e-mail addresses (ADR-0019,
+    ``profiling.shapes``)."""
     s = df[col.name].drop_nulls()
     if s.dtype.is_integer() or (s.dtype.is_float() and col.integer_valued):
-        return ModelSpec(kind="int_sequence", params={"start": 1})
+        return ModelSpec(kind="int_sequence", params={"start": 1}), []
     sample = s.cast(pl.String).head(1000).to_list()
-    lengths = [len(x) for x in sample] or [12]
     if sample and all(len(x) == 36 and x.count("-") == 4 for x in sample[:50]):
-        return ModelSpec(kind="uuid4", params={})
-    return ModelSpec(kind="string_token", params={
-        "length": int(np.median(lengths)),
-        "pattern": col.pattern,
-    })
+        return ModelSpec(kind="uuid4", params={}), []
+    from ectype.profiling.shapes import identifier_spec
+    return identifier_spec(s, col, policy, seed, email_domains)
+
+
+class _Steps:
+    """Calls a fit's progress callback (``Profiler(progress=...)``) at the start of each step;
+    does nothing without one. Never changes what is fitted."""
+
+    STAGES = ("reading the table", "column types", "sampling rows", "structure", "marginals",
+              "encoding", "joint model", "calendars and time of day", "targets", "done")
+
+    def __init__(self, callback: ProgressCallback | None) -> None:
+        self.callback = callback
+        self.t0 = time.perf_counter()
+        self.estimate = 0.0
+        self.rows = self.columns = self.fit_rows = 0
+
+    def size(self, rows: int, columns: int, fit_rows: int, estimate: float) -> None:
+        self.rows, self.columns, self.fit_rows = int(rows), int(columns), int(fit_rows)
+        self.estimate = float(estimate)
+
+    def __call__(self, stage: str) -> None:
+        if self.callback is None:
+            return
+        from ectype.budget import FitProgress
+
+        self.callback(FitProgress(stage=stage, index=self.STAGES.index(stage) + 1,
+                                  stages=len(self.STAGES),
+                                  elapsed=time.perf_counter() - self.t0,
+                                  estimate=self.estimate, rows=self.rows,
+                                  columns=self.columns, fit_rows=self.fit_rows))
 
 
 def _joint_diagnostics(requested: str, kind: str, model: Any, options: Mapping[str, Any],
@@ -255,15 +317,37 @@ class Profiler:
         spend, when you would rather not choose a model (``EFFORTS``). ``"fast"`` fits the
         Gaussian copula; ``"balanced"`` the chain copula within its work budget; ``"best"``
         the chain copula in full. An explicit ``joint=`` wins over the level's model; the
-        work budget follows the level whenever a chain copula is fitted.
+        work budget follows the level whenever a chain copula is fitted. The level also sets
+        the row limit (``row_limit``).
+    row_limit: the most rows the fit learns its statistics from (ADR-0024). ``"default"``
+        takes the effort level's (``budget.ROW_LIMITS``: 200,000 for ``"fast"``, 500,000
+        for ``"balanced"``, none for ``"best"``), ``None`` uses every row, a number sets it.
+        A table with more rows is fitted on a simple random sample of that many of them,
+        chosen by a seeded hash of each row's values and its occurrence among equal rows (so
+        the choice does not depend on the order of the rows); column types,
+        reference keys, pseudonyms, identifiers and constants are still learned from every
+        row. When a limit is applied it is a note in ``manifest.diagnostics["budget"]``; a
+        fit within the limit is unchanged by it. A temporal fit has no row limit.
+    progress: a callable that receives a :class:`ectype.budget.FitProgress` at the start of
+        every step of the fit: the step, the seconds since the fit started and the seconds
+        the fit is expected to take on the reference machine (``budget.estimate_seconds``).
+        It never changes what is fitted.
     joint_options: keyword options for the joint model's fit, e.g.
         ``{"work_budget": None}``, ``{"max_predictors": 32}`` or ``{"n_trees": 3}`` for the
         chain copula. They override what ``effort`` sets. With ``joint="auto"`` they go to
         the candidate of the default kind.
-    name: dataset name recorded in the manifest.
+    name: dataset name recorded in the manifest. Default ``"dataset"``, also when ``data`` is a
+        file path: a file name can carry a client or project name, and a fingerprint is meant
+        to be shared, so a file's name is stored only when you pass it here.
     temporal: ``"auto"`` (detect series/panel/events) or a dict with ``time_col``,
-        ``entity_col`` and ``value_cols``. Adds a temporal section used by
-        ``ectype.temporal.pipeline.generate_temporal``.
+        ``entity_col`` and ``value_cols``, or a suggestion from
+        ``Fingerprint.temporal_suggestions`` (which confirms it). Adds a temporal section used
+        by ``ectype.temporal.pipeline.generate_temporal``.
+    suggest_temporal: with ``temporal`` unset (the default), look for a panel, per-entity
+        event sequences or a single series and record what is found in
+        ``Fingerprint.temporal_suggestions`` (``ectype.temporal.suggest``, ADR-0020). A
+        suggestion changes nothing in the fit or in the output until you confirm it by
+        fitting again with ``temporal=suggestion``. ``False`` skips the search.
     structure: structural relationship modeling (``profiling.structure``). ``"auto"``
         (default): confirmed hard orderings (``a <= b``) become ``difference`` transforms and
         confirmed identities (``c == a * b``) ``identity`` transforms, and so do suggested
@@ -280,13 +364,20 @@ class Profiler:
         without the exceptions, and the share found is in the column's notes.
         ``"confirmed"``: confirmed constraints only.
         ``"off"``: none (every column modeled separately, constraints enforced by rejection
-        only). Auto mode acts on the profiler's suggestions, so with
+        only). With ``"confirmed"`` or ``"off"`` the relationships the auto mode would model
+        and this fit does not are recorded in ``manifest.diagnostics["not_modelled"]``, and
+        ``validate`` reports how often generated rows keep them (ADR-0025). Auto mode acts on the profiler's suggestions, so with
         ``suggest_constraints=False`` it behaves like ``"confirmed"``. What was applied and
         why is recorded in ``manifest.diagnostics["structure"]``.
         In ``"auto"`` mode a column that is a pure function of one other column (a weekday
         name, a calendar or fiscal year, a band; ``profiling.functional``, ADR-0011) is not
         modeled either: the function is written to ``manifest.model.derived`` and the column is
         computed from the generated value of its base (``manifest.diagnostics["functions"]``).
+        In ``"auto"`` mode *copies and near-copies* are found too (``profiling.copies``,
+        ADR-0021): a column that equals another (or the other times a power of ten, or rounded)
+        on most rows is computed from it when it does on all but a few dirty rows, and
+        otherwise modeled as a copy plus a hidden column for the rows where it differs
+        (``manifest.diagnostics["copies"]``). ``copies="off"`` turns this off alone.
         In the other modes only the columns you declare with ``derived=`` are computed. (This
         detection does not use the suggestions: it also runs with ``suggest_constraints=False``.)
         In ``"auto"`` mode a date column (or a column of day numbers) whose rows are clearly
@@ -296,6 +387,14 @@ class Profiler:
         related dates stay as generated (``manifest.model.calendars``,
         ``manifest.diagnostics["calendars"]``). The other modes leave generated dates smooth
         over the week.
+        In ``"auto"`` mode a timestamp column also keeps the structure of its time of day
+        (``profiling.intraday``, ADR-0018): the step every source value is on (whole seconds,
+        whole minutes, or midnight for a date stored as a timestamp), the share of rows
+        rounded to coarser times (heaping), and the shape of the day, by weekday where it
+        differs. A whole-number column in which every value is a valid ``HHMM`` time gets
+        the same treatment and generates valid times. Same-day ties and the order between
+        related timestamps stay as generated (``manifest.model.intraday``,
+        ``manifest.diagnostics["intraday"]``, and a note on each column).
         In ``"auto"`` mode *entity groups* are detected too (``profiling.entity``, ADR-0013):
         when every value of a categorical key column has one value of another column (the
         bank's city and registration number on every loan of that bank), that column is an
@@ -313,10 +412,40 @@ class Profiler:
         (``manifest.model.sums``, ``manifest.diagnostics["sums"]``). A sum you
         declare as a hard constraint (``"total == a + b + c"``, ``"a + b == 100"``) is
         computed in ``"confirmed"`` mode too; ``"off"`` computes none.
+    rare_stand_ins: how the rows of a pseudonymised column that hold a value below the
+        support minimum are generated (ADR-0019). ``"expand"`` (default): the model pools them
+        as ever, and each pooled cell is written as a fresh stand-in of the column's style,
+        from a pool whose size is set by the pooled share and the policy only (sizes of 1 to
+        ``min_category_support - 1`` rows from a fixed law, ``model.stand_ins``); nothing is
+        learned from the rare values. ``"pool"``: the pooled rows are generated as
+        ``"__other__"``, as in 0.1.0.
+    email_domains: the domains of an identifier column of e-mail addresses (ADR-0019).
+        ``"replace"`` (default): every domain is replaced by one reserved example domain, and
+        nothing about the source's domains is stored, as in 0.1.0. ``"providers"``: a public
+        mail provider (``profiling.shapes.PUBLIC_MAIL_PROVIDERS``) held by
+        ``min_category_support`` distinct addresses is kept with its share; every other domain
+        is replaced by a stand-in under a reserved example domain. This stores which public
+        providers the source's addresses use, and their shares.
+    copies: ``"auto"`` (default) or ``"off"``: whether ``structure="auto"`` looks for copies
+        and near-copies (ADR-0021). ``"off"`` models such a pair as two columns, as before;
+        ``merge`` keeps a near-copy that every input has (ADR-0025).
     entities: entity groups you declare, ``{"bank_name": ["bank_city", "bank_state"]}``: a key
         column and its attribute columns. Declared groups are used as stated with
         ``structure="auto"`` and ``"confirmed"`` (which detects none itself); they need one of
         the two.
+    coordinates: ``"auto"`` (default), ``"off"``, or the pairs you declare,
+        ``[("latitude", "longitude"), ...]`` (ADR-0017). In ``"auto"`` with ``structure="auto"``
+        two numeric columns whose names read as the halves of a location (``lat``/``lon``,
+        ``latitude``/``longitude``, ``pickup_lat``/``pickup_lng``, ``northing``/``easting``)
+        are modelled as one place when the data agree on every row: both halves present or
+        both missing, a latitude within ±90 and a longitude within ±180, neither constant,
+        at least 30 distinct locations. The pair is replaced by a hidden column that names a
+        cell of a tiling of the points (cells of at least ``min_category_support`` rows and a
+        fifth more), the chain copula generates it first, and a generated point is drawn
+        inside its cell. What was found and why a candidate was not used is in
+        ``manifest.diagnostics["coordinates"]``. ``"off"`` models every column on its own, as
+        before; declared pairs are used as stated (any numeric pair, also projected
+        coordinates), with ``structure="auto"`` or ``"confirmed"``.
     """
 
     def __init__(self, policy: str | DisclosurePolicySpec | None = "standard", *,
@@ -326,11 +455,18 @@ class Profiler:
                  derived: Mapping[str, str] | None = None,
                  joint: str | None = None, name: str = "dataset",
                  max_pairs: int = 200, suggest_constraints: bool = True,
-                 temporal: str | Mapping[str, Any] | None = None,
+                 temporal: str | Mapping[str, Any] | Any | None = None,
+                 suggest_temporal: bool = True,
                  structure: str = "auto",
                  entities: Mapping[str, Iterable[str]] | None = None,
                  joint_options: Mapping[str, Any] | None = None,
-                 effort: str = DEFAULT_EFFORT) -> None:
+                 effort: str = DEFAULT_EFFORT,
+                 coordinates: str | Iterable[tuple[str, str]] = "auto",
+                 rare_stand_ins: str = "expand",
+                 email_domains: str = "replace", copies: str = "auto",
+                 row_limit: int | None | str = "default",
+                 progress: ProgressCallback | None = None) -> None:
+        from ectype.profiling.pseudonym import RARE_STAND_INS
         from ectype.profiling.structure import MODES
 
         if structure not in MODES:
@@ -339,6 +475,20 @@ class Profiler:
             raise ValueError("entities= declares entity groups, which structure='off' "
                              "disables; use structure='confirmed' or 'auto'")
         self.entities = {str(k): [str(a) for a in v] for k, v in (entities or {}).items()}
+        self.coordinates: str | list[tuple[str, str]]
+        if isinstance(coordinates, str):
+            if coordinates not in ("auto", "off"):
+                raise ValueError(f"coordinates must be 'auto', 'off' or a list of (latitude, "
+                                 f"longitude) pairs, got {coordinates!r}")
+            self.coordinates = coordinates
+        else:
+            pairs = [tuple(str(c) for c in p) for p in coordinates]
+            if any(len(p) != 2 for p in pairs):
+                raise ValueError("coordinates= takes (latitude, longitude) pairs")
+            if pairs and structure == "off":
+                raise ValueError("coordinates= declares coordinate pairs, which structure='off' "
+                                 "disables; use structure='confirmed' or 'auto'")
+            self.coordinates = [(p[0], p[1]) for p in pairs]
         self.policy = resolve_policy(policy)
         self.sealed_fraction = sealed_fraction
         self.seed = int(seed)
@@ -355,10 +505,38 @@ class Profiler:
         self.name = name
         self.max_pairs = max_pairs
         self.suggest_constraints = suggest_constraints
-        self.temporal = temporal
+        from ectype.temporal.suggest import as_option
+        self.temporal = as_option(temporal)
+        self.suggest_temporal = bool(suggest_temporal)
         self.structure = structure
+        if rare_stand_ins not in RARE_STAND_INS:
+            raise ValueError(f"rare_stand_ins must be one of {list(RARE_STAND_INS)}, got "
+                             f"{rare_stand_ins!r}")
+        self.rare_stand_ins = rare_stand_ins
+        if email_domains not in ("providers", "replace"):
+            raise ValueError(f"email_domains must be 'providers' or 'replace', got "
+                             f"{email_domains!r}")
+        self.email_domains = email_domains
+        if not (row_limit == "default" or row_limit is None
+                or (isinstance(row_limit, int) and not isinstance(row_limit, bool)
+                    and row_limit >= 2)):
+            raise ValueError(f"row_limit must be 'default', None or an integer of at least 2, "
+                             f"got {row_limit!r}")
+        self.row_limit = row_limit
+        self.progress = progress
+        if copies not in ("auto", "off"):
+            raise ValueError(f"copies must be 'auto' or 'off', got {copies!r}")
+        self.copies = copies
 
     def config(self) -> dict[str, Any]:
+        cfg = self._config()
+        if not self.suggest_temporal:
+            # (only when not the default, so fingerprints written before ADR-0020 keep their
+            # configuration hash)
+            cfg["suggest_temporal"] = False
+        return cfg
+
+    def _config(self) -> dict[str, Any]:
         return {
             "policy": self.policy.model_dump(mode="json"),
             "sealed_fraction": self.sealed_fraction,
@@ -375,12 +553,29 @@ class Profiler:
             else dict(self.temporal),
             "structure": self.structure,
             "entities": self.entities,
+            # (only when not the default, so that the configuration of a fit without it is
+            # what it was before ADR-0017)
+            **({"coordinates": self.coordinates if isinstance(self.coordinates, str)
+                else [list(p) for p in self.coordinates]}
+               if self.coordinates != "auto" else {}),
+            # (recorded only when not the default, so fingerprints of default fits keep the
+            # configuration hash they had before the option existed)
+            **({"rare_stand_ins": self.rare_stand_ins}
+               if self.rare_stand_ins != "expand" else {}),
+            **({"email_domains": self.email_domains}
+               if self.email_domains != "replace" else {}),
+            # (near-copies, ADR-0021: recorded only when turned off)
+            **({"copies": self.copies} if self.copies != "auto" else {}),
+            **({"row_limit": self.row_limit} if self.row_limit != "default" else {}),
         }
 
     # ---------------------------------------------------------------------------------------
     def fit(self, data: Any) -> Fingerprint:
+        from ectype.budget import estimate_seconds, sample_rows
+        from ectype.budget import plan as plan_budget
         from ectype.fingerprint import expressions
         from ectype.fingerprint.targets import build_targets
+        from ectype.io.values import numeric_rule
         from ectype.models import (  # noqa: F401 (registers)
             chain,
             copulas,
@@ -397,8 +592,11 @@ class Profiler:
             parse_numeric_strings,
             profile_structure,
         )
-        from ectype.profiling.univariate import fit_categorical, fit_marginal
+        from ectype.profiling.univariate import fit_categorical, fit_marginal, marginal_note
 
+        step = _Steps(self.progress)
+        if isinstance(data, (str, os.PathLike)):
+            step("reading the table")
         df = read_table(_coerce_mixed_object_columns(data))
         if df.height == 0 or df.width == 0:
             raise ProfilingError("cannot fit a fingerprint to an empty table")
@@ -415,13 +613,31 @@ class Profiler:
         for col in self.derived:
             if col in df.columns:
                 overrides.setdefault(col, {})["role"] = Role.DERIVED.value
+        # The budget (ADR-0024), decided from the size of the table and the effort level
+        # only. (A temporal section models every series in full: no row limit.)
+        budget = plan_budget(df.height, df.width, self.effort,
+                             limit=None if self.temporal else self.row_limit)
+        step.size(df.height, df.width, budget.fit_rows,
+                  estimate_seconds(df.height, df.width, self.effort,
+                                   None if self.joint == "auto" else self.joint,
+                                   row_limit=budget.row_limit))
+        step("column types")
         # (the temporal pipeline has entity keys of its own: no reference keys by default)
         columns = profile_structure(df, policy=policy, overrides=overrides or None,
                                     references=not self.temporal)
+        # Panels and series (ADR-0020): looked for on the source frame (a key that is later
+        # pseudonymised or rewritten as a reference still names the entity); only column
+        # names, counts and test statistics are kept, and only as suggestions.
+        temporal_found: dict[str, Any] | None = None
+        if self.suggest_temporal and not self.temporal:
+            from ectype.temporal.suggest import suggest_temporal
+            temporal_found = suggest_temporal(df, columns, policy, seed=self.seed)
         # Pseudonym columns (ADR-0010): their labels become stand-in tokens here, before
         # anything is fitted, so no later stage sees (or can store) a source label.
         from ectype.profiling.pseudonym import pseudonymise
-        df, columns, pseudonyms = pseudonymise(df, columns, policy, self.seed)
+        pools: dict[str, dict[str, Any]] = {}
+        df, columns, pseudonyms = pseudonymise(df, columns, policy, self.seed,
+                                               rare_stand_ins=self.rare_stand_ins, pools=pools)
         # Reference keys (ADR-0013): each key becomes the number of rows that share it, here,
         # so the model, the targets and the diagnostics never see (or store) a key value.
         from ectype.profiling.reference import rewrite_references
@@ -430,9 +646,41 @@ class Profiler:
         # Numeric strings ("12.5", "N/A", "40%") are modeled as numbers: parse them once here
         # so every later stage (marginals, encoder, targets, constraints) sees the numbers.
         parsed = [parse_numeric_strings(df[c.name], c.pattern) for c in columns
-                  if c.pattern in NUMERIC_PATTERNS and df[c.name].dtype == pl.String]
+                  if numeric_rule(c.pattern) in NUMERIC_PATTERNS
+                  and df[c.name].dtype == pl.String]
         if parsed:
             df = df.with_columns(parsed)
+        # Dates written as whole numbers (YYYYMMDD, ADR-0022) are modeled as dates: every later
+        # stage sees a date, and the codec writes generated days back as such numbers.
+        from ectype.io.values import date_number_days, is_date_number_column
+        numbered = [c.name for c in columns if is_date_number_column(c)
+                    and df[c.name].dtype != pl.Date]
+        if numbered:
+            df = df.with_columns([
+                pl.Series(c, date_number_days(df[c].cast(pl.Float64, strict=False)
+                                              .fill_null(np.nan).to_numpy()))
+                .fill_nan(None).cast(pl.Int32).cast(pl.Date) for c in numbered])
+        # Identifiers and constants are learned from every row (a regenerated identifier must
+        # never equal a source value); every statistic below from the budget's rows.
+        full = df
+        if budget.limited:
+            step("sampling rows")
+            df = sample_rows(df, budget.fit_rows, self.seed)
+        step("structure")
+
+        # Coordinate pairs (ADR-0017): latitude and longitude are modelled as one place, a
+        # hidden column that names a cell of a tiling of the points. Found here, before any
+        # other structure, which leaves the two columns alone.
+        store = ArrayStore()
+        from ectype.profiling.coordinates import CoordinatePlan, plan_coordinates
+        from ectype.profiling.coordinates import note as coordinate_note
+        coord_plan = CoordinatePlan()
+        if self.coordinates != "off" and not self.temporal and self.structure != "off":
+            coord_plan = plan_coordinates(
+                df, columns, policy, store, mode=self.structure,
+                declared=None if isinstance(self.coordinates, str) else self.coordinates,
+                exclude=[*self.derived, *references])
+        paired = set(coord_plan.columns)
 
         # Validate expressions against the schema before any heavy work.
         for expr in self.derived.values():
@@ -448,7 +696,8 @@ class Profiler:
         if self.structure == "auto":
             from ectype.profiling.functional import detect_functions
             found, functions_diag = detect_functions(df, columns, policy,
-                                                     exclude=[*self.derived, *references])
+                                                     exclude=[*self.derived, *references,
+                                                              *paired])
             functions = {f.column: f.expression for f in found}
             notes = {f.column: f.note(policy) for f in found}
             columns = [c.model_copy(update={"notes": [*c.notes, notes[c.name]]})
@@ -469,8 +718,29 @@ class Profiler:
         )
         # (auto starts from the default joint model, so its working frame is that model's)
         sums, sums_diag = plan_sums(df, columns, policy, self.constraints, mode=self.structure,
-                                    exclude=[*self.derived, *functions], seed=self.seed,
+                                    exclude=[*self.derived, *functions, *paired],
+                                    seed=self.seed,
                                     joint=DEFAULT_JOINT if self.joint == "auto" else self.joint)
+        # Columns that are another column times a factor of their own (replicate weights,
+        # ADR-0023): modelled through their ratio to that column, a hidden column in their
+        # place, and computed after decoding like the parts of a sum. With the chain copula,
+        # whose order and trees see the ratio's clusters; a parametric copula has no use for it.
+        ratios_diag: dict[str, Any] | None = None
+        fitted_joint = (EFFORTS[self.effort][0] if self.joint == "auto" else self.joint)
+        if self.structure == "auto" and fitted_joint == "chain_copula":
+            from ectype.profiling.ratios import plan_ratios
+            from ectype.profiling.sums import sum_columns as _sum_columns
+            ratio_specs, ratios_diag = plan_ratios(
+                df, columns, policy, mode=self.structure,
+                exclude=[*self.derived, *functions, *paired, *references,
+                         *_sum_columns(sums)], seed=self.seed)
+            sums = [*sums, *ratio_specs]
+            for rec in ratios_diag["applied"]:
+                note = (f"modelled as {rec['base']!r} times a ratio of its own, a hidden column "
+                        f"(replicate family of {len(rec['members'])}, ADR-0023)")
+                columns = [c.model_copy(update={"notes": [*c.notes, note]})
+                           if c.name in rec["members"] else c for c in columns]
+            by_name = {c.name: c for c in columns}
         summed = {*computed_columns(sums), *scaled_columns(sums)}
         # (the share of source rows that break an adopted sum goes into the columns' notes)
         sum_notes = sums_diag.pop("notes", {})
@@ -480,31 +750,60 @@ class Profiler:
             by_name = {c.name: c for c in columns}
         # Date columns whose rows are not spread evenly over the week (ADR-0012). Detected
         # here, on the source; their kernels are fitted below, on rows drawn from the model.
+        # Timestamps that take a few values, each held by many rows (ADR-0022), are a set of
+        # exact values: no calendar or time of day moves them off it.
+        from ectype.profiling.univariate import few_valued_times
+        few_times = {c.name for c in features if c.logical_type == LogicalType.DATETIME
+                     and c.name not in summed and c.name not in paired
+                     and few_valued_times(column_to_values(df[c.name], c), c, policy)}
         weekly: dict[str, np.ndarray] = {}
         calendars_diag: dict[str, Any] | None = None
         if self.structure == "auto":
             from ectype.profiling.calendar import detect_calendars
             weekly, calendars_diag = detect_calendars(
-                df, [c for c in features if c.name not in summed], policy)
+                df, [c for c in features if c.name not in summed and c.name not in paired
+                     and c.name not in few_times],
+                policy)
         calendars: list[CalendarSpec] = []
+        # Timestamps whose time of day has structure (ADR-0018): a step, heaping, the shape
+        # of the day. Detected here, on the source; their maps are fitted below, on rows drawn
+        # from the model.
+        intraday_found: dict[str, Any] = {}
+        intraday_diag: dict[str, Any] | None = None
+        if self.structure == "auto":
+            from ectype.profiling.intraday import detect_intraday
+            intraday_found, intraday_diag = detect_intraday(
+                df, [c for c in features if c.name not in summed and c.name not in few_times],
+                policy)
+        intraday: list[IntradaySpec] = []
+        if intraday_diag is not None and intraday_diag["not_selected"]:
+            from ectype.profiling.intraday import zone_note
+            zoned = {r["column"] for r in intraday_diag["not_selected"] if "time_zone" in r}
+            columns = [c.model_copy(update={"notes": [*c.notes, zone_note(c)]})
+                       if c.name in zoned else c for c in columns]
+            by_name = {c.name: c for c in columns}
 
         # Suggestions first: auto-mode structure acts on them (the screening itself is the
         # same as before, on the same frame).
         suggestions: list[SuggestedConstraint] = []
         if self.suggest_constraints:
             from ectype.profiling.constraints import suggest_constraints
-            suggestions = suggest_constraints(df, columns, policy, seed=self.seed)
+            # all of them for the structure below; the manifest keeps the strongest
+            # MAX_SUGGESTIONS, as before
+            suggestions = suggest_constraints(df, columns, policy, seed=self.seed, limit=None)
         # Structural transforms and the working frame the models are fitted on: each
         # difference target is replaced by its hidden latent, identity targets are derived.
         from ectype.profiling.structure import (
             StructuredEncoder,
+            has_latent,
             latent_schema,
             plan_structure,
             working_frame,
         )
         # (a computed column takes no part in a transform or an ordering)
         plannable = [c.model_copy(update={"role": Role.DERIVED})
-                     if c.name in functions or c.name in summed else c for c in columns]
+                     if c.name in functions or c.name in summed or c.name in paired else c
+                     for c in columns]
         structure = plan_structure(
             df, plannable, policy, self.constraints,
             suggestions if self.suggest_constraints else None, mode=self.structure,
@@ -515,33 +814,145 @@ class Profiler:
             columns = [c.model_copy(update={"notes": [*c.notes, structure.notes[c.name]]})
                        if c.name in structure.notes else c for c in columns]
             by_name = {c.name: c for c in columns}
+        # Copies and near-copies (ADR-0021): a column that is another one (or the same value
+        # in another unit, or rounded) on most rows. One that holds by the dirty-row rule is
+        # computed like a function; one that differs on more rows is a ``copy`` transform
+        # whose hidden latent models when and how it differs. Planned after the relationships
+        # that hold on every row, which keep their columns.
+        copies_diag: dict[str, Any] | None = None
+        found_copies: list[Any] = []
+        if self.structure == "auto" and self.copies == "auto":
+            from ectype.profiling.copies import detect_copies
+            from ectype.profiling.sums import sum_columns as _sum_columns
+            # A signed difference (an ordering a few rows break, ADR-0015) guarantees nothing:
+            # it is a dependence model of its target, like a near-copy, and gives way to a
+            # copy of that target from another column. A copy of its own base it already
+            # models (its gap is zero on those rows), so that pair keeps the difference. Every
+            # other transform or ordering keeps its target.
+            soft = {t.target: t for t in transforms
+                    if t.kind == "difference" and t.params.get("signed") is True}
+            claimed = {*(t.target for t in transforms if t.target not in soft),
+                       *(o.target for o in orderings)}
+            used = {*(c for t in transforms for c in t.inputs),
+                    *(c for o in orderings for c in (*o.lower, *o.upper))}
+            found_copies, copies_diag = detect_copies(
+                df, columns, policy,
+                exclude=[*self.derived, *references, *functions, *_sum_columns(sums)],
+                not_targets=sorted(claimed), inputs=sorted(used),
+                edges={**{o.target: [*o.lower, *o.upper] for o in orderings},
+                       **{t.target: list(t.inputs) for t in transforms}},
+                modeled_pairs={(t.inputs[0], t.target): (
+                    f"{t.target!r} is a signed difference from {t.inputs[0]!r}, whose gap is "
+                    f"zero on the rows where it is a copy") for t in soft.values()},
+                seed=self.seed)
+            replaced = {cp.column for cp in found_copies if cp.column in soft}
+            if replaced:
+                transforms = [t for t in transforms if t.target not in replaced]
+                for rec in structure_diag.get("applied", []):
+                    if rec.get("target") in replaced:
+                        rec["replaced_by"] = "copy (ADR-0021)"
+                for cp in found_copies:
+                    if cp.column in replaced:
+                        for rec in copies_diag["applied"]:
+                            if rec["column"] == cp.column:
+                                rec["replaces"] = (f"signed difference from "
+                                                   f"{soft[cp.column].inputs[0]!r}")
+                columns = [c.model_copy(update={"notes": [
+                    x for x in c.notes if x != structure.notes.get(c.name)]})
+                    if c.name in replaced else c for c in columns]
+            if found_copies:
+                copy_notes = {cp.column: cp.note(policy) for cp in found_copies}
+                columns = [c.model_copy(update={"notes": [*c.notes, copy_notes[c.name]]})
+                           if c.name in copy_notes else c for c in columns]
+                by_name = {c.name: c for c in columns}
+                for cp in found_copies:
+                    if cp.computed:
+                        functions[cp.column] = cp.expression
+                    else:
+                        transforms = [*transforms, cp.transform()]
+                    weekly.pop(cp.column, None)       # a copy follows its base's calendar
+                features = [c for c in features if c.name not in functions]
+                if calendars_diag is not None:
+                    gone = {cp.column for cp in found_copies}
+                    calendars_diag["applied"] = [r for r in calendars_diag["applied"]
+                                                 if r["column"] not in gone]
         # Entity groups (ADR-0013): a column that is an attribute of a key column is read
         # from the key after decoding. Columns with a structure of their own stay out.
-        from ectype.profiling.entity import plan_entities
+        from ectype.profiling.entity import (
+            ANCHOR_MAX_LEVELS,
+            CHAIN_ANCHOR_LEVELS,
+            plan_entities,
+        )
         from ectype.profiling.sums import sum_columns
-        busy = {*functions, *references, *weekly, *self.derived, *sum_columns(sums),
+        busy = {*functions, *references, *weekly, *intraday_found, *self.derived,
+                *sum_columns(sums),
                 *(c for t in transforms for c in (t.target, *t.inputs)),
+                *(f.base for f in found_copies),
                 *(c for o in orderings for c in (o.target, *o.lower, *o.upper))}
         entity_plan = plan_entities(df, columns, policy, mode=self.structure,
                                     declared=self.entities, exclude=sorted(busy),
-                                    seed=self.seed)
+                                    seed=self.seed, no_measures=sorted(paired),
+                                    anchor_levels=(CHAIN_ANCHOR_LEVELS
+                                                   if fitted_joint == "chain_copula"
+                                                   else ANCHOR_MAX_LEVELS))
         if entity_plan:
             columns = entity_plan.annotate(columns)
             by_name = {c.name: c for c in columns}
+            # a coordinate that is an attribute of an entity (a station's position on every
+            # reading) keeps its group: one place per key, read from the key
+            used = {*entity_plan.attributes, *entity_plan.anchors.values(),
+                    *(t.key for t in entity_plan.tables)}
+            coord_plan = coord_plan.drop(used, "a column of the pair is part of an entity "
+                                               "group, which gives every key one location")
+            paired = set(coord_plan.columns)
+        # Relationships the auto detectors find that this fit does not model (ADR-0025):
+        # recorded so that validate can say how often generated rows keep them
+        not_modelled: list[dict[str, Any]] = []
+        if self.structure != "auto":
+            from ectype.profiling.constraints import MAX_SUGGESTIONS
+            from ectype.profiling.unmodelled import found_not_modelled
+            not_modelled = found_not_modelled(
+                df, columns, policy, constraints=self.constraints,
+                # the 50 the manifest keeps (ADR-0023 hands the planner all of them; the
+                # list of what is not modelled stays as bounded as the stored suggestions)
+                suggestions=(suggestions[:MAX_SUGGESTIONS] if self.suggest_constraints
+                             else None),
+                exclude=[*self.derived, *references, *paired], seed=self.seed,
+                joint=DEFAULT_JOINT if self.joint == "auto" else self.joint, sums=sums,
+                entities=entity_plan.tables, transforms=transforms, orderings=orderings,
+                functions=list(functions))
+        if coord_plan.tables:
+            notes_c = {}
+            for t, rec in zip(coord_plan.tables, coord_plan.diagnostics["applied"]):
+                notes_c[t.spec.latitude] = coordinate_note(rec, t.spec.longitude, policy)
+                notes_c[t.spec.longitude] = coordinate_note(rec, t.spec.latitude, policy)
+            columns = [c.model_copy(update={"notes": [*c.notes, notes_c[c.name]]})
+                       if c.name in notes_c else c for c in columns]
+            by_name = {c.name: c for c in columns}
         working = sums_working(working_frame(df, features, transforms, policy, seed=self.seed),
                                df, sums, by_name, seed=self.seed)
+        if coord_plan.tables:
+            from ectype.profiling.coordinates import working as coordinates_working
+            from ectype.profiling.structure import WorkingFrame
+            c_frame, c_encoded, c_columns = coordinates_working(
+                working.frame, working.encoded, working.columns, df, coord_plan, self.seed)
+            working = WorkingFrame(c_frame, c_encoded, c_columns, working.clamped)
         work, modeled = working.frame, working.columns
-        hidden = {**{latent_schema(t).name: latent_schema(t)
-                     for t in transforms if t.kind == "difference"}, **share_schemas(sums)}
+        from ectype.profiling.coordinates import place_schema
+        hidden = {**{latent_schema(t, by_name).name: latent_schema(t, by_name)
+                     for t in transforms if has_latent(t)}, **share_schemas(sums),
+                  **{t.spec.latent: place_schema(t.spec) for t in coord_plan.tables}}
+        places = coord_plan.tables
         for rec in structure_diag["applied"]:
             if working.clamped.get(rec.get("target", "")):
                 rec["clamped_rows"] = working.clamped[rec["target"]]
 
-        store = ArrayStore()
+        step("marginals")
         manifest_model_marginals: dict[str, ModelSpec] = {}
         marginals = {}
         fit_diags: dict[str, Any] = {}
         pooled: dict[str, int] = {}
+        few_notes: dict[str, str] = {}
         for c in modeled:
             rng = stream(self.seed, "marginal", c.name)
             if c.logical_type in (LogicalType.CATEGORICAL, LogicalType.BOOLEAN):
@@ -559,6 +970,15 @@ class Profiler:
             marginals[c.name] = model
             manifest_model_marginals[c.name] = model.to_spec(store, f"marginal.{c.name}")
             fit_diags[c.name] = diag
+            note_ = marginal_note(diag, policy) if c.name in by_name else None
+            merged = (merged_values_note(work[c.name], c, model, policy)
+                      if c.name in by_name else None)
+            if note_ or merged:
+                few_notes[c.name] = "; ".join(x for x in (note_, merged) if x)
+        if few_notes:
+            columns = [c.model_copy(update={"notes": [*c.notes, few_notes[c.name]]})
+                       if c.name in few_notes else c for c in columns]
+            by_name = {c.name: c for c in columns}
 
         manifest_encodings: dict[str, ModelSpec] = {}
         manifest_missing: dict[str, ModelSpec] = {}
@@ -567,6 +987,7 @@ class Profiler:
         calibration: TargetSet | None = None
         sealed: TargetSet | None = None
         if modeled:
+            step("encoding")
             feat_df = working.encoded.select([c.name for c in modeled])
             encoder = MixedEncoder.fit(feat_df, modeled, marginals, policy,
                                        stream(self.seed, "encoder"))
@@ -578,6 +999,16 @@ class Profiler:
             # rows that copy another column through the marginals' quantile functions
             chain_kwargs: dict[str, Any] = {"atoms": encoder.latent_atoms,
                                             "values": encoder.latent_values}
+            if places:
+                # every other column is drawn given where the row is (ADR-0017)
+                chain_kwargs["first"] = [t.spec.latent for t in places]
+                # ... and is seen by the later columns through about one bin per cell, so a
+                # column that is nearly a function of the location (a ZIP code, a district)
+                # can follow it at the scale of the cells
+                from ectype.models.chain import DEFAULT_BINS, MAX_BINS
+                chain_kwargs["column_bins"] = {
+                    t.spec.latent: int(min(MAX_BINS, max(DEFAULT_BINS, t.cells.share.size)))
+                    for t in places}
             # the effort level's options for a chain copula (its work budget), then the
             # caller's own for the model that is fitted
             level_joint, level_options = EFFORTS[self.effort]
@@ -588,6 +1019,7 @@ class Profiler:
                 chain_kwargs.update(self.joint_options)
             elif options_for in ("gaussian_copula", "forest_copula"):
                 gauss_kwargs = {**gauss_kwargs, **self.joint_options}
+            step("joint model")
             if self.joint == "auto":
                 # Choose by generated-data fidelity to the calibration targets (never the
                 # sealed ones); see profiling.multivariate.select_joint_by_targets. Samples
@@ -599,9 +1031,9 @@ class Profiler:
                 decode: Any = encoder.decode
                 reference = feat_df
                 view: Any = encoder
-                if transforms or orderings or sums:
+                if transforms or orderings or sums or places:
                     view = StructuredEncoder(encoder, transforms, {**by_name, **hidden},
-                                             orderings, sums=sums)
+                                             orderings, sums=sums, coordinates=places)
                     decode = view.decode
                     reference = df.select([c.name for c in features])
                 if entity_plan:
@@ -631,26 +1063,57 @@ class Profiler:
                 joint = joint_cls.fit(z, list(encoder.latent_columns), policy=policy,
                                       rng=stream(self.seed, "joint"), **joint_kwargs)
                 joint_kind = self.joint
+            if places:
+                # (ADR-0017) only the chain copula has an order to put the place first in;
+                # every other model holds it as one more column of its joint density
+                conditioned = joint_kind == "chain_copula"
+                how = ("generated first: every other column is drawn given the place"
+                       if conditioned else
+                       f"modelled without conditioning: {joint_kind} has no generation order, "
+                       f"so the place is one more column of its joint density and the other "
+                       f"columns depend on it only as far as that model's dependence reaches")
+                for rec in coord_plan.diagnostics["applied"]:
+                    rec["conditioning"] = "first" if conditioned else "none"
+                    rec["joint"] = joint_kind
+                if not conditioned:
+                    unconditioned = {c for t in places for c in (t.spec.latitude,
+                                                                 t.spec.longitude)}
+                    columns = [c.model_copy(update={"notes": [
+                        *c.notes, f"coordinate pair {how} (ADR-0017)"]})
+                        if c.name in unconditioned else c for c in columns]
+                    by_name = {c.name: c for c in columns}
             joint_diag_out = _joint_diagnostics(self.joint, joint_kind, joint,
                                                 self.joint_options,
                                                 fit_diags.get("__joint_selection__"),
                                                 effort=self.effort, named=self.joint_named)
-            if weekly and calendars_diag is not None:
-                from ectype.profiling.calendar import SIM_ROWS, fit_calendars, plan_calendars
-                cal_plan = plan_calendars(list(weekly), transforms, orderings,
-                                          [c.name for c in features])
-                sampler: Any = encoder
-                if transforms or orderings or sums:
-                    sampler = StructuredEncoder(encoder, transforms, {**by_name, **hidden},
-                                                orderings, sums=sums)
-                zs = np.asarray(joint.sample(SIM_ROWS, stream(self.seed, "calendar", "joint")),
+            sampler: Any = encoder
+            if transforms or orderings or sums or places:
+                sampler = StructuredEncoder(encoder, transforms, {**by_name, **hidden},
+                                            orderings, sums=sums, coordinates=places)
+
+            def simulate(component: str) -> pl.DataFrame:
+                """Rows drawn from the fitted model, decoded with the transforms, orderings,
+                sums and coordinate pairs (no calendar, no time of day)."""
+                from ectype.profiling.calendar import SIM_ROWS
+                zs = np.asarray(joint.sample(SIM_ROWS, stream(self.seed, component, "joint")),
                                 dtype=np.float64)
                 if list(joint.columns) != list(encoder.latent_columns):
                     at = {c: j for j, c in enumerate(joint.columns)}
                     zs = zs[:, [at[c] for c in encoder.latent_columns]]
                 zs = zs[np.isfinite(zs).all(axis=1)]
+                out: pl.DataFrame = sampler.decode(zs)
+                return out
+
+            sim: pl.DataFrame | None = None
+            if (weekly and calendars_diag is not None) or intraday_found:
+                step("calendars and time of day")
+            if weekly and calendars_diag is not None:
+                from ectype.profiling.calendar import fit_calendars, plan_calendars
+                cal_plan = plan_calendars(list(weekly), transforms, orderings,
+                                          [c.name for c in features])
+                sim = simulate("calendar")
                 calendars, fitted = fit_calendars(
-                    sampler.decode(zs), cal_plan, weekly, by_name, policy,
+                    sim, cal_plan, weekly, by_name, policy,
                     stream(self.seed, "calendar", "fit"))
                 planned = {c.column for c in calendars}
                 for rec in calendars_diag["applied"]:
@@ -664,33 +1127,90 @@ class Profiler:
                 calendars_diag["following"] = [
                     {"column": c.column, **fitted.get(c.column, {})}
                     for c in calendars if c.column not in weekly]
+            if intraday_found and intraday_diag is not None:
+                from ectype.profiling.calendar import apply_calendars
+                from ectype.profiling.intraday import fit_intraday, plan_intraday
+                from ectype.profiling.intraday import note as intraday_note
+                day_fit: dict[str, dict[str, Any]] = {}
+                day_plan, left_out = plan_intraday(intraday_found, transforms, orderings,
+                                                   [c.name for c in features], by_name)
+                if day_plan:
+                    if sim is None:
+                        sim = simulate("intraday")
+                    if calendars:
+                        sim = apply_calendars(sim, calendars, by_name,
+                                              stream(self.seed, "intraday", "calendar"))
+                    intraday, day_fit = fit_intraday(sim, day_plan, intraday_found, by_name,
+                                                     policy, stream(self.seed, "intraday",
+                                                                    "fit"),
+                                                     keep_day=[c.column for c in calendars])
+                planned_days = {c.column for c in intraday}
+                for rec in intraday_diag["applied"]:
+                    rec.update(day_fit.get(rec["column"], {}))
+                    if rec["column"] not in planned_days:
+                        intraday_diag["not_selected"].append({
+                            **rec, "reason": left_out.get(rec["column"],
+                                                          "not generated by decoding")})
+                intraday_diag["applied"] = [r for r in intraday_diag["applied"]
+                                            if r["column"] in planned_days]
+                intraday_diag["following"] = [
+                    {"column": c.column, **day_fit.get(c.column, {})}
+                    for c in intraday if c.column not in intraday_found]
+                day_notes = {c.column: intraday_note(c, policy) for c in intraday}
+                columns = [c.model_copy(update={"notes": [*c.notes, day_notes[c.name]]})
+                           if day_notes.get(c.name) else c for c in columns]
+                by_name = {c.name: c for c in columns}
+            if entity_plan:
+                # the guard on the groups: rows drawn from the fitted model meet the stored
+                # tables at about the source's rate (labels that do not match would not)
+                from ectype.profiling.entity import check_note, check_tables
+                if sim is None:
+                    sim = simulate("entities")
+                checks = check_tables(entity_plan.tables, df, sim, policy)
+                entity_plan.diagnostics["checks"] = checks
+                bad = {r["key"]: check_note(r) for r in checks if not r["ok"]}
+                if bad:
+                    columns = [c.model_copy(update={"notes": [*c.notes, bad[c.name]]})
+                               if c.name in bad else c for c in columns]
+                    by_name = {c.name: c for c in columns}
             joint_spec = joint.to_spec(store, "joint")
             manifest_encodings, manifest_missing = split_specs(encoder.to_specs(store))
 
-        identifiers = {c.name: _identifier_spec(df, c) for c in columns
-                       if c.role == Role.IDENTIFIER}
+        step("targets")
+        identifiers: dict[str, ModelSpec] = {}
+        id_notes: dict[str, list[str]] = {}
+        for c in columns:
+            if c.role == Role.IDENTIFIER:
+                identifiers[c.name], id_notes[c.name] = _identifier_spec(
+                    full, c, policy, self.seed, self.email_domains)
+        if any(id_notes.values()):
+            columns = [c.model_copy(update={"notes": [*c.notes, *id_notes[c.name]]})
+                       if id_notes.get(c.name) else c for c in columns]
         constants: dict[str, Any] = {}
         for c in columns:
             if c.role == Role.CONSTANT:
-                v = df[c.name].drop_nulls()
+                v = full[c.name].drop_nulls()
                 val = v[0] if v.len() else None
                 if val is not None and hasattr(val, "isoformat"):
                     val = val.isoformat()
                 constants[c.name] = val
 
-        if calibration is None or sealed is None:
-            calibration, sealed = build_targets(
-                df, columns, policy, seed=self.seed, sealed_fraction=self.sealed_fraction,
-                max_pairs=self.max_pairs)
-
-        # Diagnostics follow the same disclosure rule as targets: no pairwise statistics for
-        # columns with rare levels (they could single out a few rows).
+        # (the target pairs and the diagnostics below measure the same pairs on the same rows)
         from ectype.fingerprint.targets import rare_level_columns
+        from ectype.profiling.bivariate import association_cache
 
-        rare = rare_level_columns(df, features, policy)
-        assoc_features = [c for c in features if c.name not in rare]
-        assoc = association_matrix(df, assoc_features, policy, max_pairs=self.max_pairs) \
-            if len(assoc_features) > 1 else {}
+        with association_cache():
+            if calibration is None or sealed is None:
+                calibration, sealed = build_targets(
+                    df, columns, policy, seed=self.seed,
+                    sealed_fraction=self.sealed_fraction, max_pairs=self.max_pairs)
+            # Diagnostics follow the same disclosure rule as targets: no pairwise statistics
+            # for columns with rare levels (they could single out a few rows).
+            rare = rare_level_columns(df, features, policy)
+            assoc_features = [c for c in features if c.name not in rare]
+            assoc = association_matrix(df, assoc_features, policy,
+                                       max_pairs=self.max_pairs) \
+                if len(assoc_features) > 1 else {}
         if rare:
             assoc = {**assoc, "excluded_rare_level_columns": sorted(rare)}
 
@@ -712,8 +1232,8 @@ class Profiler:
 
         cfg = self.config()
         manifest = Manifest(
-            dataset=DatasetInfo(name=self.name, source_records=df.height,
-                                source_columns=df.width),
+            dataset=DatasetInfo(name=self.name, source_records=full.height,
+                                source_columns=full.width),
             columns=columns,
             disclosure_policy=policy,
             disclosure_diagnostics=diag_disclosure,
@@ -735,26 +1255,50 @@ class Profiler:
         manifest.model.transforms = list(transforms)
         manifest.model.orderings = list(orderings)
         manifest.model.calendars = list(calendars)
+        manifest.model.intraday = list(intraday)
         manifest.model.entities = entity_plan.specs(store)
         manifest.model.references = dict(references)
         manifest.model.sums = list(sums)
+        manifest.model.coordinates = coord_plan.specs
+        manifest.model.stand_ins = _stand_in_specs(pools, manifest.model.entities,
+                                                   set(manifest_model_marginals), store)
+        manifest.model.date_numbers = [c.name for c in columns if is_date_number_column(c)]
         manifest.model.column_order = [c.name for c in columns if c.role != Role.EXCLUDED]
         manifest.constraints.confirmed = list(self.constraints)
         if self.suggest_constraints:
             confirmed_exprs = {c.expression for c in self.constraints}
+            from ectype.profiling.constraints import MAX_SUGGESTIONS
             manifest.constraints.suggested = [
-                s for s in suggestions if s.expression not in confirmed_exprs]
+                s for s in suggestions[:MAX_SUGGESTIONS] if s.expression not in confirmed_exprs]
         manifest.diagnostics["structure"] = _json_safe(structure_diag)
         if calendars_diag is not None and (calendars_diag["applied"]
                                            or calendars_diag["not_selected"]):
             manifest.diagnostics["calendars"] = _json_safe(calendars_diag)
+        if intraday_diag is not None and (intraday_diag["applied"]
+                                          or intraday_diag["not_selected"]):
+            manifest.diagnostics["intraday"] = _json_safe(intraday_diag)
         if functions_diag is not None and (functions_diag["applied"]
                                            or functions_diag["not_selected"]):
             manifest.diagnostics["functions"] = _json_safe(functions_diag)
+        if copies_diag is not None and (copies_diag["applied"] or copies_diag["not_selected"]):
+            manifest.diagnostics["copies"] = _json_safe(copies_diag)
         if entity_plan.diagnostics["applied"] or entity_plan.diagnostics["not_selected"]:
             manifest.diagnostics["entities"] = _json_safe(entity_plan.diagnostics)
+        if coord_plan.diagnostics["applied"] or coord_plan.diagnostics["not_selected"]:
+            manifest.diagnostics["coordinates"] = _json_safe(coord_plan.diagnostics)
         if any(sums_diag[k] for k in ("applied", "not_enforced", "not_selected", "skipped")):
             manifest.diagnostics["sums"] = _json_safe(sums_diag)
+        if budget.notes:
+            # (only when a limit was applied: a fit within the budget is what it was before)
+            manifest.diagnostics["budget"] = _json_safe(budget.record())
+        if ratios_diag is not None and (ratios_diag["applied"] or ratios_diag["not_selected"]):
+            manifest.diagnostics["ratios"] = _json_safe(ratios_diag)
+        if not_modelled:
+            manifest.diagnostics["not_modelled"] = _json_safe(not_modelled)
+        if temporal_found is not None and temporal_found["suggested"]:
+            # (written only when something is suggested: a table without one keeps the
+            # fingerprint it had before ADR-0020, byte for byte)
+            manifest.diagnostics["temporal"] = _json_safe(temporal_found)
 
         if self.temporal:
             from ectype.fingerprint.schema import ReservedSection
@@ -774,10 +1318,57 @@ class Profiler:
             diagnostics["pseudonymised_columns"] = pseudonyms
         if joint_diag_out is not None:
             diagnostics["joint"] = joint_diag_out
-        return Fingerprint.build(manifest, store, calibration, sealed,
-                                 diagnostics=_json_safe(diagnostics))
+        fp = Fingerprint.build(manifest, store, calibration, sealed,
+                               diagnostics=_json_safe(diagnostics))
+        step("done")
+        return fp
 
 
-def fit(data: Any, **kwargs: Any) -> Fingerprint:
-    """Shortcut for ``Profiler(**kwargs).fit(data)``."""
-    return Profiler(**kwargs).fit(data)
+def merged_values_note(values: pl.Series, column: ColumnSchema, model: Any,
+                       policy: DisclosurePolicySpec) -> str | None:
+    """The column note when the minimum-support rule merged rare values (ADR-0026, item 9b):
+    a categorical whose rare labels were pooled into ``__other__``, or a whole-number column
+    modelled as a finite support whose rare values were merged into the nearest kept value.
+    Says how many distinct values were merged and how many rows they hold (``"fewer than
+    m"`` below the policy's support), never which values, and the option that keeps them."""
+    m = int(policy.min_category_support)
+    keep = 'Profiler(policy="research") (CLI --policy research) keeps every value'
+    if column.logical_type in (LogicalType.CATEGORICAL, LogicalType.BOOLEAN):
+        k = int(getattr(model, "n_pooled", 0) or 0)
+        if not k:
+            return None
+        kept = {str(x) for x in getattr(model, "labels", [])}
+        lab = values.drop_nulls().cast(pl.String)
+        rows = int((~lab.is_in(sorted(kept))).sum())
+        n = f"{rows} rows" if rows >= m else f"fewer than {m} rows"
+        return (f"{k} categories held by fewer than {m} rows each ({n} in all) are pooled "
+                f"into one '__other__' category and generated as it; {keep}")
+    if getattr(model, "kind", None) != "discrete_empirical" or not column.integer_valued:
+        return None
+    x = column_to_values(values, column)
+    x = x[~np.isnan(x)]
+    support = np.asarray(getattr(model, "values", []), dtype=np.float64)
+    if x.size == 0 or support.size == 0:
+        return None
+    gone = ~np.isin(x, support)
+    vals, counts = np.unique(x[gone], return_counts=True)
+    k = int(vals.size)
+    if not k:
+        return None
+    rows = int(gone.sum())
+    n = f"{rows} rows" if rows >= m else f"fewer than {m} rows"
+    why = (f"held by fewer than {m} rows each" if int(np.max(counts)) < m else
+           f"held by fewer than {m} rows each or beyond the {support.size} values the policy "
+           f"stores")
+    return (f"{k} distinct value(s) {why} ({n} in all) are merged into the nearest kept value "
+            f"and are not generated; {keep}")
+
+
+def fit(data: Any, *, name: str = "dataset", **kwargs: Any) -> Fingerprint:
+    """Shortcut for ``Profiler(name=name, **kwargs).fit(data)``.
+
+    ``name`` is the dataset name recorded in the manifest (shown by ``ectype inspect`` and in
+    reports). Default ``"dataset"``, also when ``data`` is a file path: the file's name is not
+    stored unless you pass it. Every other keyword is a :class:`Profiler` option.
+    """
+    return Profiler(name=name, **kwargs).fit(data)

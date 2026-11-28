@@ -41,9 +41,9 @@ from scipy import optimize, signal, special
 from ectype.errors import GenerationError, ProfilingError
 from ectype.fingerprint.core import ArrayStore
 from ectype.fingerprint.disclosure import (
+    clip_bounds,
     coarsen,
     coarsen_array,
-    quantile_levels,
     resolve_policy,
 )
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec, ModelSpec
@@ -53,11 +53,33 @@ from ectype.profiling.univariate import fit_marginal
 from ectype.rng import stream
 from ectype.temporal.contract import TemporalRequest
 from ectype.temporal.detect import (
+    KNOWN_PERIODS,
     _calendar_cadence,
     detect_periods,
     epoch_us,
     format_duration,
     is_temporal_dtype,
+)
+from ectype.temporal.panel_parts import (
+    DEVIATION_WIDEN,
+    EFFECT_TRUNCATION,
+    MIN_LEVEL_HISTORY,
+    MIN_TREND_HISTORY,
+    NOISE_SCALE_MIN_SD,
+    StateSpec,
+    ar_inflation,
+    choose_scale,
+    discrete_state,
+    dl_tau2,
+    exposure_rows,
+    guard_bounds,
+    hard_bounds,
+    is_whole,
+    lifetime_summary,
+    mean_sampling_var,
+    outage_mask,
+    safe_log,
+    shrunk_effects,
 )
 from ectype.temporal.regular import (
     MAX_AR_ORDER,
@@ -67,19 +89,29 @@ from ectype.temporal.regular import (
     _iso,
     _lstsq,
     _parse_time,
-    _stationary,
     fourier_basis,
 )
 from ectype.types import LogicalType
 
 SECTION_KIND = "panel"
-SECTION_FORMAT = 1
+#: 2: the robust model of ADR-0026 (format 1: engines up to 0.1.1, still read)
+SECTION_FORMAT = 2
 MIN_STEPS = 12
 MIN_ENTITIES = 3
 MAX_REGIMES = 6
 MAX_INNOVATION_SAMPLE = 20_000
 #: a GARCH fit must beat constant variance by this much AIC to be enabled
 GARCH_MIN_AIC_GAIN = 2.0
+#: GARCH persistence (alpha + beta) is fitted and generated at most at this value
+GARCH_MAX_PERSISTENCE = 0.95
+#: a whole-number column whose stored upper bound is at most this is a small count, rounded
+#: at random (``floor(y + U)``) rather than to the nearest whole number
+SMALL_COUNT_MAX = 50.0
+#: parts of the robust model switched off, for measurement only (``benchmarks/panels/
+#: membership.py``): "log_scale", "level_guard", "hard_bounds", "truncation", "moment_ar"
+ABLATIONS: set[str] = set()
+#: the AR recursion is kept with every root inside this modulus
+AR_MAX_ROOT = 0.98
 
 
 @dataclass
@@ -204,13 +236,36 @@ def _lag1(r: np.ndarray) -> float:
     return float(np.clip(rho if math.isfinite(rho) else 0.0, 0.0, 0.95))
 
 
-def fit_garch(e: np.ndarray) -> tuple[Garch | None, dict[str, float]]:
+def fit_garch(e: np.ndarray, *, max_persistence: float = 0.999,
+              holdout: float = 0.0) -> tuple[Garch | None, dict[str, float]]:
     """GARCH(1,1) by Gaussian quasi-MLE on the rows of ``e`` (entities x time, NaN = missing).
 
-    Returns ``(garch or None, {"aic_constant", "aic_garch"})``; the GARCH model is returned
-    only if it beats constant variance by :data:`GARCH_MIN_AIC_GAIN` AIC points.
+    Returns ``(garch or None, {"aic_constant", "aic_garch", ...})``; the GARCH model is
+    returned only if it beats constant variance by :data:`GARCH_MIN_AIC_GAIN` AIC points.
+    ``max_persistence`` bounds ``alpha + beta``. With ``holdout > 0`` the model is fitted on
+    the first ``1 - holdout`` of the periods and must also give the held-out periods a higher
+    Gaussian likelihood than constant variance (``nll_holdout_*`` in the diagnostics).
     """
     e = np.atleast_2d(np.asarray(e, dtype=np.float64))
+    if holdout > 0:
+        cut = int(round(e.shape[1] * (1 - holdout)))
+        if cut < 20 or e.shape[1] - cut < 10:
+            return None, {}
+        g, diag = fit_garch(e[:, :cut], max_persistence=max_persistence)
+        if g is None:
+            return None, diag
+        v = float(np.nanmean(e[:, :cut] ** 2))
+        sd = garch_filter(e, g)[:, cut:]
+        ho = e[:, cut:]
+        ok = np.isfinite(ho)
+        nll_g = float(np.sum(np.log(sd[ok] ** 2) + ho[ok] ** 2 / sd[ok] ** 2))
+        nll_c = float(np.sum(math.log(v) + ho[ok] ** 2 / v))
+        diag = {**diag, "nll_holdout_garch": 0.5 * nll_g, "nll_holdout_constant": 0.5 * nll_c}
+        if nll_g >= nll_c:
+            return None, diag
+        g_full, d_full = fit_garch(e, max_persistence=max_persistence)
+        return g_full, {**d_full, "nll_holdout_garch": 0.5 * nll_g,
+                        "nll_holdout_constant": 0.5 * nll_c}
     ok = np.isfinite(e)
     n = int(ok.sum())
     if n < 100:
@@ -224,7 +279,7 @@ def fit_garch(e: np.ndarray) -> tuple[Garch | None, dict[str, float]]:
 
     def nll(x: np.ndarray) -> float:
         om = v * math.exp(x[0])
-        pers = 0.999 / (1 + math.exp(-x[1]))
+        pers = max_persistence / (1 + math.exp(-x[1]))
         share = 1 / (1 + math.exp(-x[2]))
         a, b = pers * share, pers * (1 - share)
         s2 = np.full(e.shape[0], v)
@@ -245,7 +300,7 @@ def fit_garch(e: np.ndarray) -> tuple[Garch | None, dict[str, float]]:
     res = optimize.minimize(nll, x0, method="L-BFGS-B",
                             bounds=[(-12, 3), (-6, 9), (-8, 6)],
                             options={"maxiter": 200})
-    pers = 0.999 / (1 + math.exp(-res.x[1]))
+    pers = max_persistence / (1 + math.exp(-res.x[1]))
     share = 1 / (1 + math.exp(-res.x[2]))
     g = Garch(v * math.exp(res.x[0]), pers * share, pers * (1 - share))
     aic_c, aic_g = 2 * nll_c + 2, 2 * float(res.fun) + 6
@@ -298,7 +353,7 @@ def fit_pooled_ar(r: np.ndarray, max_order: int = MAX_AR_ORDER) -> tuple[np.ndar
         if best is None or a < best[0] - 1e-9:
             best = (a, phi)
     assert best is not None
-    return _stationary(best[1]), aic
+    return _stationary_bound(best[1]), aic
 
 
 def _ar_innovations(r: np.ndarray, phi: np.ndarray) -> np.ndarray:
@@ -325,12 +380,60 @@ def _sqrtm(c: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------------------------------------
 
 
+@dataclass
+class ColumnPlan:
+    """How one value column is modelled (ADR-0026): a continuous ``series`` on a ``log`` or
+    ``identity`` scale, or a discrete ``state``."""
+
+    name: str
+    kind: str = "series"                 # "series" | "state"
+    dtype: str = "Float64"
+    whole: bool = False
+    scale: str = "identity"              # "log" | "identity"
+    offset: float = 0.0
+    lower: float | None = None           # a bound the output keeps (0 for non-negative)
+    state: StateSpec | None = None
+    exposure: str | None = None          # state column whose ratio to its dominant scales it
+    evidence: dict[str, Any] = field(default_factory=dict)
+    bounds: list[float | None] = field(default_factory=lambda: [None, None])   # hard limits
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": self.kind, "dtype": self.dtype, "whole": self.whole,
+                "scale": self.scale, "offset": self.offset, "lower": self.lower,
+                "state": None if self.state is None else self.state.to_dict(),
+                "exposure": self.exposure, "evidence": dict(self.evidence),
+                "bounds": list(self.bounds)}
+
+    @classmethod
+    def from_dict(cls, name: str, d: dict[str, Any]) -> ColumnPlan:
+        st = d.get("state")
+        return cls(name, str(d.get("kind", "series")), str(d.get("dtype", "Float64")),
+                   bool(d.get("whole", False)), str(d.get("scale", "identity")),
+                   float(d.get("offset", 0.0)),
+                   None if d.get("lower") is None else float(d["lower"]),
+                   None if not st else StateSpec.from_dict(st), d.get("exposure"),
+                   dict(d.get("evidence", {})),
+                   [None if b is None else float(b) for b in (d.get("bounds") or [None, None])])
+
+    def to_model(self, y: np.ndarray) -> np.ndarray:
+        return safe_log(y, self.offset) if self.scale == "log" else y
+
+    def from_model(self, x: np.ndarray) -> np.ndarray:
+        return np.exp(np.minimum(x, 700.0)) - self.offset if self.scale == "log" else x
+
+
 class PanelModel:
-    """Hierarchical panel: global trend/seasonality/regimes + entity-effect distribution."""
+    """Hierarchical panel: global trend/seasonality/regimes + entity-level distribution.
+
+    ``section_format`` 2 (this engine) is the robust model of ADR-0026; a section of format 1
+    (engines up to 0.1.1) loads and generates with its own model and the generation guards of
+    ADR-0026 (stationary AR, bounded GARCH persistence and innovations, whole numbers, stored
+    range)."""
 
     kind: ClassVar[str] = SECTION_KIND
 
     def __init__(self) -> None:
+        self.section_format = SECTION_FORMAT
         self.time_col = ""
         self.entity_col = ""
         self.entity_dtype = "String"
@@ -344,15 +447,27 @@ class PanelModel:
         self.effect_mean = np.zeros(0)
         self.effect_cov = np.zeros((0, 0))
         self.seasonal_scale = False
+        self.entity_trend = False
+        self.drift_bound: dict[str, float] = {}
         self.residual: dict[str, ResidualModel] = {}
         self.copula: GaussianCopula | None = None
         self.lifetime_levels = np.zeros(0)
         self.start_q = np.zeros(0)
         self.length_q = np.zeros(0)
+        self.lifetimes: dict[str, Any] = {}
+        self.gap_rate = 0.0
+        self.plans: dict[str, ColumnPlan] = {}
+        self.innovation_bounds: dict[str, tuple[float, float]] = {}
+        self.innovation_scale: dict[str, float] = {}
+        self.deviation_bounds: dict[str, tuple[float, float]] = {}
+        self.ranges: dict[str, tuple[float | None, float | None]] = {}
         self.lagged_xcorr: dict[str, list[float]] = {}
         self.assumptions: list[str] = []
         self.diagnostics: dict[str, Any] = {}
         self.last_generation: dict[str, Any] = {}
+        #: the rows the continuous model was fitted on (outage and partial periods blanked),
+        #: for the validation targets of the pipeline; never serialised
+        self.fit_frame: pl.DataFrame | None = None
 
     # convenience accessors ---------------------------------------------------------------
     @property
@@ -367,13 +482,26 @@ class PanelModel:
     def end(self) -> dt.date | dt.datetime | None:
         return self.clock.end
 
+    @property
+    def series_cols(self) -> list[str]:
+        return [c for c in self.value_cols
+                if c not in self.plans or self.plans[c].kind == "series"]
+
     # -- fit -------------------------------------------------------------------------------
     def fit(self, df: pl.DataFrame, time_col: str, entity_col: str, value_cols: list[str] | str,
             policy: DisclosurePolicySpec | str | None = None, seed: int = 0, *,
             periods: list[float] | None = None, max_periods: int = 2,
-            max_changepoints: int = MAX_REGIMES - 1, volatility: str = "auto") -> PanelModel:
-        """Fit on a long panel ``df``. ``volatility`` is ``"auto"`` (GARCH if it wins by AIC)
-        or ``"off"``."""
+            max_changepoints: int = MAX_REGIMES - 1, volatility: str = "off",
+            entity_trend: bool = False,
+            schemas: dict[str, ColumnSchema] | None = None) -> PanelModel:
+        """Fit on a long panel ``df``.
+
+        ``volatility``: ``"off"`` (default) or ``"auto"`` (GARCH(1,1) with persistence at most
+        ``GARCH_MAX_PERSISTENCE``, kept only when it beats constant variance by AIC *and* on
+        the last 30% of the periods held out). ``entity_trend``: give every entity a slope of
+        its own (shrunk, from entities with a long enough history, its drift bounded by what
+        the source's entities show); off by default. ``schemas``: the fingerprint's column
+        schemas (whole-number-ness, stored range); inferred from the data when absent."""
         pol = resolve_policy(policy)
         cols = [value_cols] if isinstance(value_cols, str) else list(value_cols)
         for c, what in ((time_col, "time"), (entity_col, "entity")):
@@ -388,8 +516,10 @@ class PanelModel:
                 raise ProfilingError(f"value column {c!r} must be an existing numeric column")
         if volatility not in ("auto", "off"):
             raise ProfilingError(f"unknown volatility option {volatility!r}")
+        schemas = dict(schemas or {})
         self.time_col, self.entity_col, self.value_cols = time_col, entity_col, cols
         self.entity_dtype = "Int64" if df.schema[entity_col].is_integer() else "String"
+        self.entity_trend = bool(entity_trend)
 
         # ---- grid ----------------------------------------------------------------------
         d0 = (df.select([entity_col, time_col, *cols])
@@ -430,15 +560,88 @@ class PanelModel:
         first = np.argmax(present, axis=1)
         last = T - 1 - np.argmax(present[:, ::-1], axis=1)
         t = np.arange(T, dtype=np.float64)
+        m_sup = max(1, pol.min_category_support)
+
+        # ---- what each column is (ADR-0026, sections 1, 2 and 4) -----------------------
+        self.plans = {}
+        for j, c in enumerate(cols):
+            sch = schemas.get(c)
+            vals = Y[j][np.isfinite(Y[j])]
+            whole = bool(df.schema[c].is_integer() or (sch is not None and (
+                sch.integer_valued or sch.logical_type == LogicalType.DISCRETE))
+                or is_whole(vals))
+            plan = ColumnPlan(c, dtype=str(df.schema[c]), whole=whole)
+            plan.state = discrete_state(vals, whole, pol)
+            if plan.state is not None:
+                plan.kind = "state"
+            if sch is not None:
+                self.ranges[c] = (sch.min_value, sch.max_value)
+            elif vals.size:
+                lo, hi = clip_bounds(vals, pol)
+                self.ranges[c] = (lo, hi)
+            self.plans[c] = plan
+        series = [c for c in cols if self.plans[c].kind == "series"]
+        states = [c for c in cols if self.plans[c].kind == "state"]
+        if not series:
+            raise ProfilingError("no value column varies like a series (every one is a "
+                                 "discrete state); nothing for the panel model to fit")
+        excluded = np.zeros((n_ent, T), dtype=bool)
+        outage_info: dict[str, Any] = {}
+        for c in series:
+            j = cols.index(c)
+            sch = schemas.get(c)
+            unit = 1.0 if self.plans[c].whole else (
+                10.0 ** -sch.decimals if sch is not None and sch.decimals is not None
+                else math.inf)
+            mask, info = outage_mask(Y[j], unit)
+            if info["periods"]:
+                outage_info[c] = info
+                excluded |= mask
+        exposure_info: dict[str, Any] = {}
+        for c in series:
+            j = cols.index(c)
+            for s in states:
+                spec = self.plans[s].state
+                assert spec is not None
+                part = exposure_rows(Y[j], Y[cols.index(s)], spec, excluded)
+                if part is not None:
+                    self.plans[c].exposure = s
+                    exposure_info[c] = {"column": s, "periods": int(part.sum())}
+                    excluded = excluded | part
+                    break
+        X = np.full((len(series), n_ent, T), np.nan)
+        for k, c in enumerate(series):
+            y = np.where(excluded, np.nan, Y[cols.index(c)])
+            plan = self.plans[c]
+            plan.scale, plan.offset, plan.evidence = choose_scale(y, plan.whole, pol)
+            if "log_scale" in ABLATIONS:
+                plan.scale, plan.offset = "identity", 0.0
+            plan.offset = coarsen(plan.offset, pol)
+            v = y[np.isfinite(y)]
+            if v.size and float(v.min()) >= 0:
+                plan.lower = 0.0
+            rlo, rhi = self.ranges.get(c, (None, None))
+            hb = (hard_bounds(v, rlo, rhi, pol) if "hard_bounds" not in ABLATIONS
+                  else (None, None))
+            plan.bounds = [hb[0], hb[1]]
+            X[k] = plan.to_model(y)
+        # the frame of fitted rows, for the validation targets
+        fit_cols: dict[str, Any] = {entity_col: d0[entity_col], time_col: d0[time_col]}
+        ex_rows = excluded[ent_codes, steps]
+        for c in cols:
+            v = d0[c].to_numpy().astype(np.float64)
+            fit_cols[c] = np.where(ex_rows & (self.plans[c].kind == "series"), np.nan, v)
+        self.fit_frame = pl.DataFrame(fit_cols).with_columns(
+            [pl.col(c).fill_nan(None) for c in cols])
 
         # ---- global time effects (two-way fixed effects) -------------------------------
-        deltas = np.stack([_time_effects(Y[j]) for j in range(len(cols))])
+        deltas = np.stack([_time_effects(X[k]) for k in range(len(series))])
         if periods is not None:
             per = sorted(float(p) for p in periods)
         else:
             found: set[float] = set()
-            for j in range(len(cols)):
-                found.update(detect_periods(deltas[j], cadence=ck.cadence,
+            for k in range(len(series)):
+                found.update(detect_periods(deltas[k], cadence=ck.cadence,
                                             max_periods=max_periods))
             per = []
             for p in sorted(found):
@@ -447,88 +650,133 @@ class PanelModel:
             per = per[:max_periods]
         per = [p for p in per if 2.0 <= p < T / 2.0]
         self.periods = [coarsen(p, pol) for p in per]
-        for j, c in enumerate(cols):
-            w = np.maximum(np.isfinite(Y[j]).sum(axis=0), 0.5).astype(np.float64)
-            self.global_[c] = self._fit_global(t, deltas[j], self.periods, pol,
+        for k, c in enumerate(series):
+            w = np.maximum(np.isfinite(X[k]).sum(axis=0), 0.5).astype(np.float64)
+            self.global_[c] = self._fit_global(t, deltas[k], self.periods, pol,
                                                max_changepoints, w)
 
-        # ---- entity effects ------------------------------------------------------------
-        lengths = last - first + 1
-        self.seasonal_scale = bool(self.periods) and float(
-            np.mean(lengths >= max(self.periods))) >= 0.8
-        npar = 3 if self.seasonal_scale else 2
-        self.param_names = [f"{c}.{k}" for c in cols
-                            for k in ("intercept", "slope", "seasonal_scale")[:npar]]
-        mids = 0.5 * (first + last)
-        thetas: list[np.ndarray] = []
-        covs: list[np.ndarray] = []
-        used: list[int] = []
-        resid = np.full_like(Y, np.nan)
-        g_vals = {c: self.global_[c](t) for c in cols}
-        s_vals = {c: self.global_[c].seasonal_part(t) for c in cols}
-        min_len = npar + 4
-        rho = 0.0
-        for _pass in range(2):
-            # pass 1: OLS; pass 2: prewhitened by the pooled lag-1 residual autocorrelation
-            # (Cochrane-Orcutt) so the per-entity sampling covariance is honest
-            thetas, covs, used = [], [], []
-            for i in range(n_ent):
-                th_i, cv_i, ok_i, r_i = [], [], True, []
-                for j, c in enumerate(cols):
-                    m = np.isfinite(Y[j, i])
-                    u = np.where(m, Y[j, i] - g_vals[c], np.nan)
-                    x = [np.ones(T), t - mids[i]]
-                    if npar == 3:
-                        x.append(s_vals[c])
-                    xm = np.column_stack(x)
-                    if rho > 0:
-                        uw = u[1:] - rho * u[:-1]
-                        xw = xm[1:] - rho * xm[:-1]
-                    else:
-                        uw, xw = u, xm
-                    ok = np.isfinite(uw)
-                    if ok.sum() < min_len or np.linalg.matrix_rank(xw[ok]) < npar:
-                        ok_i = False
-                        break
-                    b, sse = _lstsq(xw[ok], uw[ok])
-                    r_i.append((j, m, u[m] - xm[m] @ b))
-                    s2 = sse / max(1, ok.sum() - npar)
-                    th_i.append(b + (np.array([0, 0, 1.0]) if npar == 3 else 0.0))
-                    cv_i.append(s2 * np.linalg.inv(xw[ok].T @ xw[ok]))
-                if ok_i:
-                    thetas.append(np.concatenate(th_i))
-                    covs.append(_block_diag(cv_i))
-                    used.append(i)
-                    for j, m, r in r_i:
-                        resid[j, i, m] = r
-            if len(used) < MIN_ENTITIES:
-                raise ProfilingError(f"only {len(used)} entities are long enough (>= "
-                                     f"{min_len} steps) to estimate entity effects")
-            if _pass == 0:
-                rho = _pooled_lag1(resid)
-                if rho < 0.05:
-                    break
-        th = np.asarray(thetas)
-        samp = np.mean(np.asarray(covs), axis=0)
-        emp = np.cov(th, rowvar=False).reshape(th.shape[1], th.shape[1])
-        # method of moments: between-entity covariance = empirical - mean sampling covariance
-        cov = _psd(emp - samp, floor=0.0)
-        self.effect_mean = coarsen_array(th.mean(axis=0), pol)
-        self.effect_cov = coarsen_array(cov, pol)
-        # entities not used for the effects: residuals around the population-mean effects
-        for i in sorted(set(range(n_ent)) - set(used)):
-            for j, c in enumerate(cols):
-                yy = Y[j, i]
-                m = np.isfinite(yy)
-                resid[j, i, m] = yy[m] - self._entity_mean(c, t[m], mids[i], self.effect_mean)
+        # ---- entity levels (and slopes): shrunk, short histories down-weighted ----------
+        U = np.stack([X[k] - self.global_[c](t)[None, :] for k, c in enumerate(series)])
+        n_obs = np.isfinite(U).sum(axis=2)                       # (k, entities)
+        n_min = n_obs.min(axis=0)
+        level_ok = n_min >= MIN_LEVEL_HISTORY
+        with np.errstate(all="ignore"):
+            a = np.nanmean(U, axis=2)                            # (k, entities)
+        E = U - a[:, :, None]
+        long_ok = n_min >= 8
+        s2 = np.array([float(np.nanmean(E[k][long_ok] ** 2)) if long_ok.any() else
+                       float(np.nanmean(E[k] ** 2)) for k in range(len(series))])
+        rho = np.array([_pooled_lag1(E[k][long_ok]) for k in range(len(series))])
+        if int(level_ok.sum()) < MIN_ENTITIES:
+            raise ProfilingError(f"only {int(level_ok.sum())} entities have "
+                                 f">= {MIN_LEVEL_HISTORY} periods to estimate entity levels")
+        av = a[:, level_ok].T
+        # the sampling variance of an entity mean is that of the noise process generation
+        # uses (the AR(1) by moments, section 5), so that the spread of the generated entity
+        # means is the source's: the between-entity variance plus that sampling variance,
+        # subtracted once here and added once by the simulated noise
+        vv = np.column_stack([
+            _ar1_mean_var(*_moment_ar1(np.where(long_ok[:, None], E[k], np.nan),
+                                       stationary=True), n_obs[k, level_ok])
+            if long_ok.any() else mean_sampling_var(s2[k], rho[k], n_obs[k, level_ok])
+            for k in range(len(series))])
+        names = [f"{c}.level" for c in series]
+        # entity noise scale (log within-entity sd): kept for an identity-scale column when it
+        # varies across entities by more than NOISE_SCALE_MIN_SD (an additive column whose
+        # noise grows with the entity's size, such as profit by branch); estimated on entities with 8 or more
+        # periods, with the sampling variance of a log sd of autocorrelated values
+        with np.errstate(all="ignore"):
+            ls = 0.5 * np.log(np.nanmean(E ** 2, axis=2) * n_obs / np.maximum(n_obs - 1, 1))
+        lv = np.stack([np.where(long_ok, (1 + rho[k] ** 2) / (1 - rho[k] ** 2)
+                                / (2 * np.maximum(n_obs[k] - 1, 1)), 1e6)
+                       for k in range(len(series))])
+        ls = np.where(long_ok[None, :] & np.isfinite(ls), ls, np.nan)
+        noise_cols: list[int] = []
+        for k in range(len(series)):
+            if self.plans[series[k]].scale == "log":
+                continue          # on a log scale the noise is already relative to the level
+            okk = np.isfinite(ls[k]) & level_ok
+            if okk.sum() >= max(MIN_ENTITIES, m_sup):
+                tau2_k, _ = dl_tau2(ls[k, okk], lv[k, okk])
+                if math.sqrt(tau2_k) >= NOISE_SCALE_MIN_SD:
+                    noise_cols.append(k)
+        if noise_cols:
+            fill = np.nanmean(ls, axis=1)
+            lsf = np.where(np.isfinite(ls), ls, fill[:, None])
+            av = np.column_stack([av, lsf[noise_cols][:, level_ok].T])
+            vv = np.column_stack([vv, lv[noise_cols][:, level_ok].T])
+            names += [f"{series[k]}.noise" for k in noise_cols]
+        mu, cov = shrunk_effects(av, vv)
+        # a spread between entities is a statement about the entities: stored only when at
+        # least min_category_support of them have levels (ADR-0026, privacy); otherwise every
+        # generated entity gets the pooled mean level
+        spread_stored = int(level_ok.sum()) >= m_sup
+        if not spread_stored:
+            cov = np.zeros_like(cov)
+        slope_mu = np.zeros(0)
+        slope_cov = np.zeros((0, 0))
+        min_trend = max(MIN_TREND_HISTORY, T // 4)
+        trend_ok = n_min >= min_trend
+        self.drift_bound = {}
+        if self.entity_trend and int(trend_ok.sum()) >= 2 * m_sup:
+            mids = 0.5 * (first + last)
+            bs, bv, drift = [], [], []
+            for k in range(len(series)):
+                bk, vk, dk = [], [], []
+                for i in np.flatnonzero(trend_ok):
+                    e = E[k, i]
+                    ok = np.isfinite(e)
+                    tc = t[ok] - mids[i]
+                    stt = float(np.sum(tc ** 2))
+                    b = float(np.sum(tc * e[ok]) / stt) if stt > 0 else 0.0
+                    bk.append(b)
+                    vk.append(s2[k] * ar_inflation(rho[k]) / max(stt, 1e-12))
+                    dk.append(abs(b) * 0.5 * (last[i] - first[i]))
+                bs.append(bk)
+                bv.append(vk)
+                drift.append(dk)
+            slope_mu, slope_cov = shrunk_effects(np.asarray(bs).T, np.asarray(bv).T)
+            for k, c in enumerate(series):
+                self.drift_bound[c] = coarsen(float(clip_bounds(np.asarray(drift[k]),
+                                                                pol)[1]), pol)
+                # residuals around each entity's own slope
+                for i in np.flatnonzero(trend_ok):
+                    E[k, i] = E[k, i] - bs[k][list(np.flatnonzero(trend_ok)).index(i)] * (
+                        t - mids[i])
+            names += [f"{c}.slope" for c in series]
+        elif self.entity_trend:
+            self.entity_trend = False
+        for pos, k in enumerate(noise_cols):
+            centre = mu[len(series) + pos]
+            fac = np.where(np.isfinite(ls[k]), np.exp(ls[k] - centre), 1.0)
+            E[k] = E[k] / fac[:, None]
+            s2[k] = float(np.nanmean(E[k][long_ok] ** 2))
+        mean = np.r_[mu, slope_mu]
+        full = np.zeros((mean.size, mean.size))
+        full[: mu.size, : mu.size] = cov
+        if slope_mu.size:
+            full[mu.size:, mu.size:] = slope_cov
+        self.param_names = names
+        self.effect_mean = coarsen_array(mean, pol)
+        self.effect_cov = coarsen_array(_psd(full, floor=0.0), pol)
+        self.seasonal_scale = False
 
-        # ---- residual process ----------------------------------------------------------
+        # ---- residual process (stationary AR, bounded innovations) --------------------
         innov_std: dict[str, np.ndarray] = {}
-        for j, c in enumerate(cols):
-            phi, aic = fit_pooled_ar(resid[j])
-            phi = _stationary(coarsen_array(phi, pol)) if phi.size else phi
-            e = _ar_innovations(resid[j], phi)
-            g, gdiag = fit_garch(e) if volatility == "auto" else (None, {})
+        self.residual, self.innovation_bounds, self.deviation_bounds = {}, {}, {}
+        for k, c in enumerate(series):
+            r = np.where(long_ok[:, None], E[k], np.nan)
+            phi_ls, aic = fit_pooled_ar(r)
+            # AR(1) by moments of what an entity shows over its own history: its variance
+            # around its own mean and the variance of its period-to-period change (ADR-0026,
+            # section 5); the AIC orders of the pooled least-squares fit are diagnostics
+            phi_m, w_target = _moment_ar1(r)
+            phi = np.array([coarsen(phi_m, pol)]) if phi_m > 0 else np.zeros(0)
+            if "moment_ar" in ABLATIONS:
+                phi = _stationary_bound(coarsen_array(phi_ls, pol)) if phi_ls.size else phi_ls
+            e = _ar_innovations(r, phi)
+            g, gdiag = fit_garch(e, max_persistence=GARCH_MAX_PERSISTENCE,
+                                 holdout=0.3) if volatility == "auto" else (None, {})
             if g is not None:
                 g = Garch(coarsen(g.omega, pol), coarsen(g.alpha, pol), coarsen(g.beta, pol))
                 z = e / garch_filter(e, g)
@@ -536,6 +784,9 @@ class PanelModel:
                 z = e
             innov_std[c] = z
             vals = z[np.isfinite(z)]
+            self.innovation_bounds[c] = guard_bounds(vals, pol)
+            self.deviation_bounds[c] = guard_bounds(E[k][np.isfinite(E[k])], pol,
+                                                    DEVIATION_WIDEN)
             rng = stream(seed, "temporal", "panel", "innovation", c)
             if vals.size > MAX_INNOVATION_SAMPLE:
                 vals = vals[np.sort(rng.choice(vals.size, MAX_INNOVATION_SAMPLE,
@@ -544,47 +795,88 @@ class PanelModel:
                                       logical_type=LogicalType.CONTINUOUS,
                                       physical_dtype="Float64")
             marg, mdiag = fit_marginal(vals, col_schema, pol, rng)
+            # the within-entity variance a generated entity shows over a source-like lifetime
+            # matches the source's: innovations are scaled by the ratio, found by simulating
+            # 400 entities of the median length (truncation and rounding included)
+            n_len = int(np.median(n_obs[k, long_ok])) if long_ok.any() else T
+            self.innovation_scale[c] = (1.0 if "moment_ar" in ABLATIONS else coarsen(
+                _within_scale(marg, phi, g, self.innovation_bounds[c], w_target, n_len,
+                              stream(seed, "temporal", "panel", "within_scale", c)), pol))
             self.residual[c] = ResidualModel(
                 phi=phi, innovation=marg, garch=g, dtype=str(df.schema[c]),
-                diagnostics={"ar_aic": {k: coarsen(v, pol) for k, v in aic.items()},
-                             "garch_aic": {k: coarsen(v, pol) for k, v in gdiag.items()},
+                diagnostics={"ar_aic": {kk: coarsen(v, pol) for kk, v in aic.items()},
+                             "garch_aic": {kk: coarsen(v, pol) for kk, v in gdiag.items()},
                              "innovation_marginal": mdiag.get("chosen"),
-                             "residual_std": coarsen(float(np.nanstd(resid[j])), pol)})
+                             "residual_std": coarsen(float(np.nanstd(r)), pol)})
 
         self.copula = None
         self.lagged_xcorr = {}
-        if len(cols) > 1:
-            stack = np.stack([innov_std[c] for c in cols])
+        if len(series) > 1:
+            stack = np.stack([innov_std[c] for c in series])
             ok = np.isfinite(stack).all(axis=0)
-            if ok.sum() > 10 * len(cols):
+            if ok.sum() > 10 * len(series):
                 z = np.column_stack([
                     special.ndtri(np.clip(self.residual[c].innovation.cdf(innov_std[c][ok]),
-                                          1e-6, 1 - 1e-6)) for c in cols])
-                self.copula = GaussianCopula.fit(z, cols, policy=pol)
-            for ia in range(len(cols)):
-                for ib in range(len(cols)):
+                                          1e-6, 1 - 1e-6)) for c in series])
+                self.copula = GaussianCopula.fit(z, series, policy=pol)
+            for ia in range(len(series)):
+                for ib in range(len(series)):
                     if ia == ib:
                         continue
-                    xs = [_xcorr(resid[ia], resid[ib], k) for k in range(0, 4)]
-                    self.lagged_xcorr[f"{cols[ia]}|{cols[ib]}"] = [coarsen(v, pol) for v in xs]
+                    xs = [_xcorr(E[ia], E[ib], kk) for kk in range(0, 4)]
+                    self.lagged_xcorr[f"{series[ia]}|{series[ib]}"] = [coarsen(v, pol)
+                                                                       for v in xs]
 
-        # ---- lifetimes -----------------------------------------------------------------
-        lev = quantile_levels(n_ent, pol)
-        self.lifetime_levels = lev
-        start_frac = first / T
-        len_frac = lengths / np.maximum(1, T - first)
-        self.start_q = coarsen_array(np.quantile(start_frac, lev), pol)
-        self.length_q = coarsen_array(np.quantile(len_frac, lev), pol)
+        # ---- lifetimes and gaps --------------------------------------------------------
+        self.lifetimes = lifetime_summary(first, last, T, pol)
+        span = int((last - first + 1).sum())
+        gaps = span - int(present.sum())
+        self.gap_rate = coarsen(gaps / span, pol) if gaps >= m_sup and span else 0.0
 
+        # ---- what was found, for the profile output and the report ---------------------
+        short = int(np.sum(n_min < MIN_TREND_HISTORY))
         self.diagnostics = {
-            "n_steps": T, "n_entities": n_ent, "n_entities_with_effects": len(used),
-            "residual_lag1_autocorrelation": coarsen(rho, pol),
-            "regimes": {c: len(g.regimes) for c, g in self.global_.items()},
+            "n_steps": T, "n_entities": n_ent,
+            "n_entities_with_effects": int(level_ok.sum()),
+            "residual_lag1_autocorrelation": {c: coarsen(float(rho[k]), pol)
+                                              for k, c in enumerate(series)},
+            "regimes": {c: len(g.regimes) - 1 for c, g in self.global_.items()},
             "periods_source": "supplied" if periods is not None else "fft",
             "balanced": bool(np.all(first == 0) and np.all(last == T - 1)),
+            "scales": {c: {"scale": self.plans[c].scale, "offset": self.plans[c].offset,
+                           **self.plans[c].evidence} for c in series},
+            "states": {c: st.to_dict() for c in states
+                       if (st := self.plans[c].state) is not None},
+            "short_history": {"min_periods_for_trend": min_trend,
+                              "entities_below": _count(short, m_sup),
+                              "entities_without_level": _count(int(np.sum(~level_ok)),
+                                                               m_sup)},
+            "entity_trend": self.entity_trend,
+            "entity_spread_stored": spread_stored,
+            "outages": {c: {"periods": _count(v["periods"], m_sup),
+                            "entities": _count(v["entities"], m_sup),
+                            "runs": _count(v["runs"], m_sup)}
+                        for c, v in outage_info.items()},
+            "partial_periods": {c: {"column": v["column"],
+                                    "periods": _count(v["periods"], m_sup)}
+                                for c, v in exposure_info.items()},
+            "seasonality": self._season_note(T),
         }
         self.assumptions = self._assumptions()
         return self
+
+    def _season_note(self, T: int) -> dict[str, Any]:
+        known = KNOWN_PERIODS.get(self.cadence, ())
+        natural = max(known) if known else None
+        out: dict[str, Any] = {"periods": list(self.periods), "natural_period": natural}
+        if self.periods:
+            out["status"] = "found"
+        elif natural is not None and T < 3 * natural:
+            out["status"] = "not_assessable"
+            out["cycles"] = round(T / natural, 2)
+        else:
+            out["status"] = "none_found"
+        return out
 
     def _fit_global(self, t: np.ndarray, d: np.ndarray, per: list[float],
                     pol: DisclosurePolicySpec, max_cp: int,
@@ -614,7 +906,7 @@ class PanelModel:
                                regimes)
 
     def _entity_mean(self, c: str, t: np.ndarray, mid: float, theta: np.ndarray) -> np.ndarray:
-        """Deterministic part of column ``c`` for an entity with effects ``theta``."""
+        """Deterministic part of column ``c`` (format 1) for an entity with effects ``theta``."""
         g = self.global_[c]
         npar = 3 if self.seasonal_scale else 2
         j = self.value_cols.index(c) * npar
@@ -626,13 +918,34 @@ class PanelModel:
     def _assumptions(self) -> list[str]:
         out = [f"new_period generation extrapolates the global linear trend and continues the "
                f"last regime beyond the training window ({self.start} .. {self.end}); this is a "
-               f"modeling assumption, not a verified forecast",
-               "entity effects (intercept, slope" + (", seasonal scale" if self.seasonal_scale
-                                                     else "") +
-               ") are assumed multivariate normal across entities; synthetic entities are new "
-               "draws, not copies of source entities",
-               "the pooled AR residual process is assumed stationary and shared by all "
-               "entities"]
+               f"modeling assumption, not a verified forecast"]
+        if self.section_format >= 2:
+            logs = [c for c in self.series_cols if self.plans[c].scale == "log"]
+            if logs:
+                out.append(f"{', '.join(logs)}: modeled on a log scale (entity levels and "
+                           f"noise multiplicative)")
+            out.append("entity levels" + (" and slopes" if self.entity_trend else "") +
+                       f" are assumed normal across entities (truncated at "
+                       f"{EFFECT_TRUNCATION:g} standard deviations); synthetic entities are "
+                       "new draws, not copies of source entities")
+            if not self.entity_trend:
+                out.append("entities have no trend of their own; the global trend and "
+                           "level shifts are shared by all")
+            if self.diagnostics.get("outages"):
+                out.append("outage periods (runs of zeros) were left out of the fit and are "
+                           "not generated")
+            if self.lifetimes and not (self.lifetimes.get("start_q") is not None):
+                if self.lifetimes.get("shares", {}).get("late") or \
+                        self.lifetimes.get("shares", {}).get("both"):
+                    out.append("start dates of entities that start late are drawn uniformly "
+                               "over the window (too few such entities to store more)")
+        else:
+            out.append("entity effects (intercept, slope" + (", seasonal scale"
+                                                            if self.seasonal_scale else "") +
+                       ") are assumed multivariate normal across entities; synthetic entities "
+                       "are new draws, not copies of source entities")
+        out.append("the pooled AR residual process is assumed stationary and shared by all "
+                   "entities")
         if any(r.garch is not None for r in self.residual.values()):
             out.append("residual volatility follows a GARCH(1,1) recursion")
         if self.lagged_xcorr:
@@ -641,15 +954,9 @@ class PanelModel:
         return out
 
     # -- generate ----------------------------------------------------------------------------
-    def generate(self, request: TemporalRequest, seed: int) -> pl.DataFrame:
-        if not self.global_ or self.start is None or self.end is None:
-            raise GenerationError("model is not fitted")
-        # n_entities=None: as many (new) entities as the source panel had
-        request = request.with_entities(self.n_entities, model="this panel model")
-        if request.freq is not None and request.freq != self.cadence:
-            raise GenerationError(f"this model was fitted at cadence {self.cadence!r}; it cannot "
-                                  f"generate at freq {request.freq!r}")
+    def _window(self, request: TemporalRequest) -> tuple[pl.Series, np.ndarray]:
         ck = self.clock
+        assert self.start is not None and self.end is not None
         if request.mode == "new_period":
             start = request.start or ck._index(self.end, 2, None)[1]
             idx = ck._index(start, None if request.end is not None
@@ -669,53 +976,32 @@ class PanelModel:
         if not np.allclose(steps, np.round(steps)):
             raise GenerationError(f"start {start} is not aligned with the fitted cadence "
                                   f"{self.cadence!r} from {self.start}")
+        return idx, steps
+
+    def generate(self, request: TemporalRequest, seed: int) -> pl.DataFrame:
+        if not self.global_ or self.start is None or self.end is None:
+            raise GenerationError("model is not fitted")
+        # n_entities=None: as many (new) entities as the source panel had
+        request = request.with_entities(self.n_entities, model="this panel model")
+        if request.freq is not None and request.freq != self.cadence:
+            raise GenerationError(f"this model was fitted at cadence {self.cadence!r}; it cannot "
+                                  f"generate at freq {request.freq!r}")
+        idx, steps = self._window(request)
         K, n_ent = idx.len(), int(request.n_entities or 1)
-
-        # lifetimes
-        if request.count_policy == "natural" and self.start_q.size:
-            rl = stream(seed, "temporal", "panel", "lifetimes")
-            u = rl.random((n_ent, 2))
-            sf = np.interp(u[:, 0], self.lifetime_levels, self.start_q)
-            lf = np.interp(u[:, 1], self.lifetime_levels, self.length_q)
-            first = np.clip(np.floor(sf * K), 0, K - 1).astype(np.int64)
-            length = np.clip(np.round(lf * (K - first)), 1, K - first).astype(np.int64)
-        else:
-            first = np.zeros(n_ent, dtype=np.int64)
-            length = np.full(n_ent, K, dtype=np.int64)
+        first, length = self._lifetimes(request, K, n_ent, seed)
         last = first + length - 1
-        mids = 0.5 * (steps[first] + steps[last])
-
-        # entity effects
-        re = stream(seed, "temporal", "panel", "entity_effects")
-        zz = special.ndtri(np.clip(re.random((n_ent, self.effect_mean.size)), 1e-12,
-                                   1 - 1e-12))
-        theta = self.effect_mean + zz @ _sqrtm(self.effect_cov).T
-
-        # residuals
-        max_p = max(r.phi.size for r in self.residual.values())
-        burn = int(request.warmup_periods) + 10 * max_p + 50
-        total = burn + K
-        d = len(self.value_cols)
-        ri = stream(seed, "temporal", "panel", "innovations")
-        if self.copula is not None:
-            u = special.ndtr(self.copula.sample(n_ent * total, ri))
-        else:
-            u = ri.random((n_ent * total, d))
-        u = np.clip(u, 1e-12, 1 - 1e-12).reshape(n_ent, total, d)
-        out_vals: dict[str, np.ndarray] = {}
-        for j, c in enumerate(self.value_cols):
-            rm = self.residual[c]
-            z = rm.innovation.ppf(u[:, :, j].ravel()).reshape(n_ent, total)
-            e = _garch_simulate(z, rm.garch) if rm.garch is not None else z
-            r = signal.lfilter([1.0], np.r_[1.0, -rm.phi], e, axis=1) if rm.phi.size else e
-            y = np.empty((n_ent, K))
-            for i in range(n_ent):
-                y[i] = self._entity_mean(c, steps, mids[i], theta[i])
-            out_vals[c] = y + r[:, burn:]
-
-        # long frame within lifetimes
         k_idx = np.arange(K)
         alive = (k_idx[None, :] >= first[:, None]) & (k_idx[None, :] <= last[:, None])
+        if request.count_policy == "natural" and self.gap_rate > 0:
+            rg = stream(seed, "temporal", "panel", "gaps")
+            inner = alive & (k_idx[None, :] > first[:, None]) & (k_idx[None, :] < last[:, None])
+            alive &= ~(inner & (rg.random(alive.shape) < self.gap_rate))
+        if self.section_format >= 2:
+            out_vals, touched = self._simulate(steps, first, last, n_ent, request, seed)
+        else:
+            out_vals, touched = self._simulate_v1(steps, first, last, n_ent, request, seed)
+
+        # long frame within lifetimes: one row per (entity, period), by construction
         ei, ki = np.nonzero(alive)
         width = max(6, len(str(n_ent)))
         if self.entity_dtype == "Int64":
@@ -725,12 +1011,218 @@ class PanelModel:
         cols: dict[str, Any] = {self.entity_col: ids,
                                 self.time_col: idx.gather(ki).alias(self.time_col)}
         for c in self.value_cols:
-            cols[c] = _cast_values(out_vals[c][ei, ki], self.residual[c].dtype, c)
+            dtype = (self.plans[c].dtype if c in self.plans else self.residual[c].dtype)
+            cols[c] = _cast_values(out_vals[c][ei, ki], dtype, c)
         beyond = request.mode == "new_period" and float(steps.max()) > self.n_steps - 1
         self.last_generation = {"mode": request.mode, "n_rows": int(ei.size),
-                                "n_entities": n_ent, "burn_in": burn,
-                                "trend_extrapolated": bool(beyond)}
+                                "n_entities": n_ent,
+                                "trend_extrapolated": bool(beyond),
+                                "rows_touched": {k: int(np.sum(v[ei, ki]))
+                                                 for k, v in touched.items()}}
         return pl.DataFrame(cols)
+
+    def _lifetimes(self, request: TemporalRequest, K: int, n_ent: int,
+                   seed: int) -> tuple[np.ndarray, np.ndarray]:
+        first = np.zeros(n_ent, dtype=np.int64)
+        length = np.full(n_ent, K, dtype=np.int64)
+        if request.count_policy != "natural":
+            return first, length
+        rl = stream(seed, "temporal", "panel", "lifetimes")
+        if self.section_format < 2:
+            if not self.start_q.size:
+                return first, length
+            u = rl.random((n_ent, 2))
+            sf = np.interp(u[:, 0], self.lifetime_levels, self.start_q)
+            lf = np.interp(u[:, 1], self.lifetime_levels, self.length_q)
+            first = np.clip(np.floor(sf * K), 0, K - 1).astype(np.int64)
+            length = np.clip(np.round(lf * (K - first)), 1, K - first).astype(np.int64)
+            return first, length
+        sh = self.lifetimes.get("shares", {})
+        u = rl.random((n_ent, 4))
+        late = u[:, 2] < float(sh.get("late", 0.0))
+        early = u[:, 3] < float(sh.get("early", 0.0))
+        sq, sl = self.lifetimes.get("start_q"), self.lifetimes.get("start_levels")
+        sf = (np.interp(u[:, 0], np.asarray(sl), np.asarray(sq)) if sq is not None
+              else u[:, 0])
+        first = np.where(late, np.clip(np.floor(sf * K), 1, K - 1), 0).astype(np.int64)
+        lq, ll = self.lifetimes.get("length_q"), self.lifetimes.get("length_levels")
+        lf = (np.interp(u[:, 1], np.asarray(ll), np.asarray(lq)) if lq is not None
+              else u[:, 1])
+        rem = K - first
+        length = np.where(early, np.clip(np.round(lf * rem), 1, np.maximum(rem - 1, 1)),
+                          rem).astype(np.int64)
+        return first, length
+
+    def _innovations(self, n_ent: int, total: int, seed: int,
+                     cols: list[str]) -> np.ndarray:
+        ri = stream(seed, "temporal", "panel", "innovations")
+        d = len(cols)
+        if self.copula is not None and d > 1:
+            u = special.ndtr(self.copula.sample(n_ent * total, ri))
+        else:
+            u = ri.random((n_ent * total, d))
+        return np.clip(u, 1e-12, 1 - 1e-12).reshape(n_ent, total, d)
+
+    def _draw_residual(self, c: str, u: np.ndarray) -> np.ndarray:
+        """Innovations (truncated to the stored bounds), volatility, AR filter."""
+        rm = self.residual[c]
+        b = self.innovation_bounds.get(c)
+        if b is not None:
+            flo, fhi = (float(v) for v in rm.innovation.cdf(np.array([b[0], b[1]])))
+            if fhi > flo:
+                u = flo + u * (fhi - flo)
+        z = rm.innovation.ppf(u.ravel()).reshape(u.shape)
+        if b is not None:
+            z = np.clip(z, b[0], b[1])
+        z = z * self.innovation_scale.get(c, 1.0)
+        g = _bounded_garch(rm.garch) if rm.garch is not None else None
+        e = _garch_simulate(z, g) if g is not None else z
+        phi = _stationary_bound(rm.phi) if rm.phi.size else rm.phi
+        return signal.lfilter([1.0], np.r_[1.0, -phi], e, axis=1) if phi.size else e
+
+    def _simulate(self, steps: np.ndarray, first: np.ndarray, last: np.ndarray, n_ent: int,
+                  request: TemporalRequest, seed: int
+                  ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        series = self.series_cols
+        K = steps.size
+        # entity effects: normal, truncated at EFFECT_TRUNCATION sd (redrawn coordinates)
+        re = stream(seed, "temporal", "panel", "entity_effects")
+        zz = special.ndtri(np.clip(re.random((n_ent, self.effect_mean.size)), 1e-12,
+                                   1 - 1e-12))
+        for _ in range(20 if "truncation" not in ABLATIONS else 0):
+            bad = np.abs(zz) > EFFECT_TRUNCATION
+            if not bad.any():
+                break
+            zz[bad] = re.standard_normal(int(bad.sum()))
+        if "truncation" not in ABLATIONS:
+            zz = np.clip(zz, -EFFECT_TRUNCATION, EFFECT_TRUNCATION)
+        # a normal truncated at +-c has variance 1 - 2 c phi(c) / (2 Phi(c) - 1): scaled
+        # back, so the drawn effects have the stored standard deviation
+        c_ = EFFECT_TRUNCATION
+        tv = 1.0 - 2.0 * c_ * math.exp(-0.5 * c_ * c_) / math.sqrt(2 * math.pi) / (
+            math.erf(c_ / math.sqrt(2.0)))
+        zz = zz / math.sqrt(tv) if "truncation" not in ABLATIONS else zz
+        theta = self.effect_mean + zz @ _sqrtm(self.effect_cov).T
+        touched: dict[str, np.ndarray] = {}
+        for k, c in enumerate(series):
+            # an entity's level stays within the column's stored range on the model scale
+            # (a normal over levels of a population with two kinds of entities, rates and
+            # counts, would otherwise draw levels no source entity has)
+            lo, hi = self.ranges.get(c, (None, None))
+            g_mean = float(np.mean(self.global_[c](steps)))
+            with np.errstate(all="ignore"):
+                a = (float(self.plans[c].to_model(np.array([lo]))[0]) - g_mean
+                     if lo is not None else -math.inf)
+                b = (float(self.plans[c].to_model(np.array([hi]))[0]) - g_mean
+                     if hi is not None else math.inf)
+            a = a if math.isfinite(a) else -math.inf
+            b = b if math.isfinite(b) else math.inf
+            if a < b and "level_guard" not in ABLATIONS:
+                hit = (theta[:, k] < a) | (theta[:, k] > b)
+                theta[:, k] = np.clip(theta[:, k], a, b)
+                touched[f"{c}.level_guard"] = np.repeat(hit[:, None], steps.size, axis=1)
+        mids = 0.5 * (steps[first] + steps[last])
+        max_p = max(self.residual[c].phi.size for c in series)
+        burn = int(request.warmup_periods) + 10 * max_p + 50
+        total = burn + K
+        u = self._innovations(n_ent, total, seed, series)
+        out: dict[str, np.ndarray] = {}
+        for k, c in enumerate(series):
+            plan = self.plans[c]
+            r = self._draw_residual(c, u[:, :, k])[:, burn:]
+            db = self.deviation_bounds.get(c)
+            hit = np.zeros(r.shape, dtype=bool)
+            if db is not None:
+                hit = (r < db[0]) | (r > db[1])
+                r = np.clip(r, db[0], db[1])
+            if f"{c}.noise" in self.param_names:
+                pos = self.param_names.index(f"{c}.noise")
+                r = r * np.exp(theta[:, pos] - self.effect_mean[pos])[:, None]
+            x = self.global_[c](steps)[None, :] + theta[:, k][:, None] + r
+            if self.entity_trend and f"{c}.slope" in self.param_names:
+                b = theta[:, self.param_names.index(f"{c}.slope")]
+                half = 0.5 * np.maximum(last - first, 1)
+                bound = self.drift_bound.get(c, math.inf) / half
+                b = np.clip(b, -bound, bound)
+                x = x + b[:, None] * (steps[None, :] - mids[:, None])
+            y = plan.from_model(x)
+            touched[f"{c}.deviation_guard"] = hit
+            out[c] = y
+        rs = stream(seed, "temporal", "panel", "states")
+        for c in self.value_cols:
+            plan = self.plans[c]
+            if plan.kind != "state" or plan.state is None:
+                continue
+            st = plan.state
+            vals = np.r_[st.dominant, st.values]
+            p = np.r_[max(0.0, 1.0 - sum(st.shares)), st.shares]
+            out[c] = rs.choice(vals, size=(n_ent, K), p=p / p.sum())
+        for c in series:
+            plan = self.plans[c]
+            if plan.exposure and plan.exposure in out:
+                ex = self.plans[plan.exposure].state
+                if ex is not None and ex.dominant > 0:
+                    out[c] = out[c] * out[plan.exposure] / ex.dominant
+        for c in series:
+            plan = self.plans[c]
+            y = out[c]
+            if plan.lower is not None:
+                # values below the bound (on a log scale only those within the offset of
+                # it): set to the bound before rounding; counted
+                low = y < plan.lower - (0.5 if plan.whole else 0.0)
+                touched[f"{c}.lower_bound"] = low
+                y = np.maximum(y, plan.lower)
+            blo, bhi = plan.bounds
+            if blo is not None or bhi is not None:
+                # limits of the column (a percentage's 100, an hour's 23): clipped, counted
+                lo_, hi_ = (-math.inf if blo is None else blo), (math.inf if bhi is None
+                                                                  else bhi)
+                touched[f"{c}.hard_bound"] = (y < lo_) | (y > hi_)
+                y = np.clip(y, lo_, hi_)
+            if plan.whole:
+                hi = self.ranges.get(c, (None, None))[1]
+                if hi is not None and hi <= SMALL_COUNT_MAX:
+                    # small counts: unbiased random rounding, so that consecutive periods
+                    # are not tied more often than counts are
+                    rr = stream(seed, "temporal", "panel", "rounding", c)
+                    y = np.floor(y + rr.random(y.shape))
+                else:
+                    y = np.round(y)
+            out[c] = y
+        return out, touched
+
+    def _simulate_v1(self, steps: np.ndarray, first: np.ndarray, last: np.ndarray,
+                     n_ent: int, request: TemporalRequest, seed: int
+                     ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        """A format-1 section: its own model, with the generation guards of ADR-0026."""
+        K = steps.size
+        mids = 0.5 * (steps[first] + steps[last])
+        re = stream(seed, "temporal", "panel", "entity_effects")
+        zz = special.ndtri(np.clip(re.random((n_ent, self.effect_mean.size)), 1e-12,
+                                   1 - 1e-12))
+        theta = self.effect_mean + zz @ _sqrtm(self.effect_cov).T
+        max_p = max(r.phi.size for r in self.residual.values())
+        burn = int(request.warmup_periods) + 10 * max_p + 50
+        total = burn + K
+        u = self._innovations(n_ent, total, seed, self.value_cols)
+        out: dict[str, np.ndarray] = {}
+        touched: dict[str, np.ndarray] = {}
+        for j, c in enumerate(self.value_cols):
+            r = self._draw_residual(c, u[:, :, j])
+            y = np.empty((n_ent, K))
+            for i in range(n_ent):
+                y[i] = self._entity_mean(c, steps, mids[i], theta[i])
+            y = y + r[:, burn:]
+            lo, hi = self.ranges.get(c, (None, None))
+            if lo is not None and hi is not None and hi > lo:
+                a, b = lo - 0.5 * (hi - lo), hi + 0.5 * (hi - lo)
+                if lo >= 0:
+                    a = 0.0
+                hit = (y < a) | (y > b)
+                touched[f"{c}.range_guard"] = hit
+                y = np.clip(y, a, b)
+            out[c] = y
+        return out, touched
 
     # -- serialisation -----------------------------------------------------------------------
     def to_section(self, store: ArrayStore, prefix: str = "temporal.") -> dict[str, Any]:
@@ -753,9 +1245,28 @@ class PanelModel:
                       "innovation": r.innovation.to_spec(store, f"{prefix}{c}.innovation.")
                       .model_dump(mode="json"),
                       "diagnostics": r.diagnostics}
+            if c in self.innovation_bounds:
+                res[c]["innovation_bounds"] = list(self.innovation_bounds[c])
+            if c in self.deviation_bounds:
+                res[c]["deviation_bounds"] = list(self.deviation_bounds[c])
+            if c in self.innovation_scale:
+                res[c]["innovation_scale"] = self.innovation_scale[c]
         ck = self.clock
-        return {
-            "kind": SECTION_KIND, "format": SECTION_FORMAT, "enabled": True,
+        lt: dict[str, Any] = {}
+        if self.section_format >= 2:
+            lt = {"shares": dict(self.lifetimes.get("shares", {}))}
+            for key in ("start_levels", "start_q", "length_levels", "length_q"):
+                if self.lifetimes.get(key) is not None:
+                    lt[key] = store.put(f"{prefix}lifetimes.{key}",
+                                        np.asarray(self.lifetimes[key], dtype=np.float64))
+        else:
+            lt = {"levels": store.put(f"{prefix}lifetimes.levels", self.lifetime_levels),
+                  "start_fraction": store.put(f"{prefix}lifetimes.start_fraction",
+                                              self.start_q),
+                  "length_fraction": store.put(f"{prefix}lifetimes.length_fraction",
+                                               self.length_q)}
+        sec: dict[str, Any] = {
+            "kind": SECTION_KIND, "format": self.section_format, "enabled": True,
             "time_col": self.time_col, "entity_col": self.entity_col,
             "entity_dtype": self.entity_dtype,
             "time_dtype": {"kind": ck.time_kind, "time_unit": ck.time_unit,
@@ -765,17 +1276,14 @@ class PanelModel:
             "value_cols": list(self.value_cols), "periods": list(self.periods),
             "global": glob,
             "entity_effects": {
-                "distribution": "multivariate_normal",
+                "distribution": ("truncated_normal" if self.section_format >= 2
+                                 else "multivariate_normal"),
                 "params": list(self.param_names),
                 "seasonal_scale": self.seasonal_scale,
                 "mean": store.put(f"{prefix}entity_effects.mean", self.effect_mean),
                 "covariance": store.put(f"{prefix}entity_effects.covariance",
                                         self.effect_cov)},
-            "lifetimes": {
-                "levels": store.put(f"{prefix}lifetimes.levels", self.lifetime_levels),
-                "start_fraction": store.put(f"{prefix}lifetimes.start_fraction", self.start_q),
-                "length_fraction": store.put(f"{prefix}lifetimes.length_fraction",
-                                             self.length_q)},
+            "lifetimes": lt,
             "residual": res,
             "innovation_copula": (self.copula.to_spec(store, f"{prefix}innovation.")
                                   .model_dump(mode="json") if self.copula is not None
@@ -784,6 +1292,15 @@ class PanelModel:
             "assumptions": list(self.assumptions),
             "diagnostics": dict(self.diagnostics),
         }
+        if self.section_format >= 2:
+            sec["columns"] = {c: p.to_dict() for c, p in self.plans.items()}
+            sec["entity_effects"]["truncation"] = EFFECT_TRUNCATION
+            sec["entity_effects"]["method"] = "empirical_bayes"
+            sec["entity_effects"]["drift_bound"] = dict(self.drift_bound)
+            sec["entity_trend"] = self.entity_trend
+            sec["gap_rate"] = self.gap_rate
+            sec["ranges"] = {c: list(v) for c, v in self.ranges.items()}
+        return sec
 
     @classmethod
     def from_section(cls, section: dict[str, Any], store: ArrayStore) -> PanelModel:
@@ -793,6 +1310,7 @@ class PanelModel:
             raise GenerationError(f"unsupported {SECTION_KIND} section format "
                                   f"{section.get('format')}")
         m = cls()
+        m.section_format = int(section.get("format", 1))
         ck = m.clock
         m.time_col, m.entity_col = str(section["time_col"]), str(section["entity_col"])
         m.entity_dtype = str(section.get("entity_dtype", "String"))
@@ -805,7 +1323,14 @@ class PanelModel:
         m.n_entities = int(section["n_entities"])
         m.value_cols = [str(c) for c in section["value_cols"]]
         m.periods = [float(p) for p in section.get("periods", [])]
+        for c, pd in (section.get("columns") or {}).items():
+            m.plans[str(c)] = ColumnPlan.from_dict(str(c), pd)
+        for c, rg in (section.get("ranges") or {}).items():
+            m.ranges[str(c)] = (None if rg[0] is None else float(rg[0]),
+                                None if rg[1] is None else float(rg[1]))
         for c in m.value_cols:
+            if c not in section["global"]:
+                continue
             g = section["global"][c]
             m.global_[c] = GlobalComponent(
                 float(g["intercept"]), float(g["slope"]),
@@ -822,16 +1347,33 @@ class PanelModel:
                                                 float(gs["beta"])),
                 dtype=str(r.get("dtype", "Float64")),
                 diagnostics=dict(r.get("diagnostics", {})))
+            if r.get("innovation_bounds") is not None:
+                lo, hi = r["innovation_bounds"]
+                m.innovation_bounds[c] = (float(lo), float(hi))
+            if r.get("deviation_bounds") is not None:
+                lo, hi = r["deviation_bounds"]
+                m.deviation_bounds[c] = (float(lo), float(hi))
+            if r.get("innovation_scale") is not None:
+                m.innovation_scale[c] = float(r["innovation_scale"])
         ee = section["entity_effects"]
         m.param_names = [str(p) for p in ee["params"]]
-        m.seasonal_scale = bool(ee["seasonal_scale"])
+        m.seasonal_scale = bool(ee.get("seasonal_scale", False))
         m.effect_mean = np.asarray(store.get(ee["mean"]), dtype=np.float64)
         m.effect_cov = np.asarray(store.get(ee["covariance"]), dtype=np.float64).reshape(
             m.effect_mean.size, m.effect_mean.size)
+        m.drift_bound = {str(k): float(v) for k, v in (ee.get("drift_bound") or {}).items()}
+        m.entity_trend = bool(section.get("entity_trend", False))
+        m.gap_rate = float(section.get("gap_rate", 0.0))
         lt = section["lifetimes"]
-        m.lifetime_levels = np.asarray(store.get(lt["levels"]), dtype=np.float64)
-        m.start_q = np.asarray(store.get(lt["start_fraction"]), dtype=np.float64)
-        m.length_q = np.asarray(store.get(lt["length_fraction"]), dtype=np.float64)
+        if m.section_format >= 2:
+            m.lifetimes = {"shares": dict(lt.get("shares", {}))}
+            for key in ("start_levels", "start_q", "length_levels", "length_q"):
+                if lt.get(key) is not None:
+                    m.lifetimes[key] = np.asarray(store.get(lt[key]), dtype=np.float64)
+        else:
+            m.lifetime_levels = np.asarray(store.get(lt["levels"]), dtype=np.float64)
+            m.start_q = np.asarray(store.get(lt["start_fraction"]), dtype=np.float64)
+            m.length_q = np.asarray(store.get(lt["length_fraction"]), dtype=np.float64)
         cop = section.get("innovation_copula")
         m.copula = GaussianCopula.from_spec(ModelSpec.model_validate(cop), store) if cop else None
         m.lagged_xcorr = {str(k): [float(x) for x in v]
@@ -840,17 +1382,213 @@ class PanelModel:
         m.diagnostics = dict(section.get("diagnostics", {}))
         return m
 
+    def apply_schemas(self, columns: dict[str, ColumnSchema]) -> None:
+        """For a format-1 section: take each value column's stored range from the
+        fingerprint's schema (the generation guard of ADR-0026)."""
+        for c in self.value_cols:
+            sch = columns.get(c)
+            if sch is not None and c not in self.ranges:
+                self.ranges[c] = (sch.min_value, sch.max_value)
+
+
+def _ar1_mean_var(phi: float, s2: float, n: np.ndarray) -> np.ndarray:
+    """Variance of the mean of ``n`` consecutive values of a stationary AR(1) with coefficient
+    ``phi`` and variance ``s2``: ``s2 (1 + 2 sum_k (1 - k/n) phi^k) / n``."""
+    n = np.maximum(np.asarray(n, dtype=np.float64), 1.0)
+    out = np.empty_like(n)
+    for i, ni in enumerate(n):
+        k = np.arange(1, int(ni))
+        out[i] = s2 * (1.0 + 2.0 * float(np.sum((1.0 - k / ni) * phi ** k))) / ni
+    return out
+
+
+def _moment_ar1(r: np.ndarray, stationary: bool = False) -> tuple[float, float]:
+    """``(phi, W)``: the AR(1) coefficient whose realised moments over the entities' own
+    lengths match the rows of ``r`` (entities x time, NaN = missing): ``W``, the mean
+    within-entity variance (each entity's own mean removed, ``ddof=1``; the entities weighted
+    by their degrees of freedom, so one short entity cannot set it), and ``D``, the squared
+    change between consecutive periods (its largest 1% left out, see below). For AR(1) with
+    variance ``s2``,
+    ``E[D] = 2 s2 (1 - phi)`` and ``E[W] = s2 c(phi, n)`` with ``c`` the expected share of
+    the variance left once an entity's mean of ``n`` values is removed; ``phi`` is searched on
+    ``[0, AR_MAX_ROOT]``. Returns ``(0, W)`` when the rows show no persistence. With
+    ``stationary``, the second value is the process variance ``s2`` instead of ``W``."""
+    ws, ns = [], []
+    d2: list[np.ndarray] = []
+    for row in r:
+        ok = np.isfinite(row)
+        if ok.sum() < 8:
+            continue
+        v = row[ok]
+        ws.append(float(np.var(v, ddof=1)))
+        ns.append(int(ok.sum()))
+        dd = np.diff(row)
+        d2.append(dd[np.isfinite(dd)] ** 2)
+    if not ws:
+        return 0.0, float(np.nanvar(r))
+    dof = np.asarray(ns, dtype=np.float64) - 1.0
+    w_obs = float(np.sum(np.asarray(ws) * dof) / np.sum(dof))
+    # the change from one period to the next, robustly: a few spikes (promotions) would
+    # otherwise set the persistence of every week. The largest 1% of the squared changes
+    # are left out and the mean of the rest is divided by 0.925, its share for normal
+    # changes
+    sq = np.sort(np.concatenate(d2)) if d2 else np.zeros(0)
+    keep = sq[: max(1, int(math.floor(0.99 * sq.size)))]
+    d_obs = float(np.mean(keep) / 0.925) if sq.size else 0.0
+    if d_obs <= 0 or w_obs <= 0:
+        return 0.0, w_obs
+    n = np.asarray(ns, dtype=np.float64)
+    best, best_err = 0.0, math.inf
+    for phi in np.arange(0.0, AR_MAX_ROOT + 1e-9, 0.002):
+        s2 = d_obs / (2.0 * (1.0 - phi))
+        c = []
+        for ni in np.unique(n):
+            k = np.arange(1, int(ni))
+            v = (1.0 + 2.0 * np.sum((1.0 - k / ni) * phi ** k)) / ni
+            c.append((ni / (ni - 1.0)) * (1.0 - v) * float(np.sum(n == ni)) * (ni - 1.0))
+        pred = s2 * float(np.sum(c)) / float(np.sum(n - 1.0))
+        err = abs(pred - w_obs)
+        if err < best_err:
+            best, best_err = float(phi), err
+    if stationary:
+        return best, d_obs / (2.0 * (1.0 - best))
+    return best, w_obs
+
+
+def _within_scale(marg: MarginalModel, phi: np.ndarray, g: Garch | None,
+                  bounds: tuple[float, float], target: float, n_len: int,
+                  rng: np.random.Generator, n_sim: int = 400) -> float:
+    """Factor on the innovations so that simulated entities of ``n_len`` periods show the
+    within-entity variance ``target`` (their own mean removed); within [0.5, 2]."""
+    n_len = max(8, int(n_len))
+    burn = 10 * phi.size + 50
+    u = rng.random((n_sim, burn + n_len))
+    z = np.clip(marg.ppf(u.ravel()).reshape(u.shape), bounds[0], bounds[1])
+    gb = _bounded_garch(g) if g is not None else None
+    e = _garch_simulate(z, gb) if gb is not None else z
+    r = signal.lfilter([1.0], np.r_[1.0, -phi], e, axis=1) if phi.size else e
+    w = float(np.mean(np.var(r[:, burn:], axis=1, ddof=1)))
+    if not (w > 0 and target > 0):
+        return 1.0
+    return float(np.clip(math.sqrt(target / w), 0.5, 2.0))
+
+
+def describe_panel(section: dict[str, Any], policy: str | None = None) -> list[str]:
+    """What a panel fit found and did, in plain sentences, for the profile output and the
+    report (ADR-0026, section 7): the scale of each value column and why, discrete states and
+    their pooled values, entities with short histories (a count), outage runs and partial
+    periods (counts of periods and entities, never which), seasonality, and the grid.
+    ``policy`` names the disclosure profile, for the sentence on pooled values."""
+    out: list[str] = []
+    if int(section.get("format", 1)) < 2:
+        out.append("Panel model of an engine before 0.2 (section format 1): raw scale, "
+                   "generated with the generation guards of this engine.")
+        return out
+    d = section.get("diagnostics") or {}
+    for c, sc in (d.get("scales") or {}).items():
+        scale = sc.get("scale")
+        what = ("on a log scale" + (f" (log of the value plus {sc.get('offset'):g})"
+                                    if sc.get("offset") else "")
+                if scale == "log" else "on its own scale")
+        out.append(f"{c}: modelled {what}: {sc.get('reason', '')}.")
+    for c, st in (d.get("states") or {}).items():
+        line = f"{c}: a discrete state, {st.get('dominant'):g} on most rows"
+        kept = st.get("values") or []
+        if kept:
+            line += "; also " + ", ".join(f"{x:g}" for x in kept)
+        n_pool = int(st.get("n_pooled_values") or 0)
+        if n_pool:
+            rows = st.get("pooled_rows")
+            line += (f"; {n_pool} rarer value(s)"
+                     + (f" on {rows} rows" if rows is not None else "")
+                     + " held by too few rows each for the disclosure policy"
+                     + (f" ({policy})" if policy else "")
+                     + " were pooled away and are not generated (Profiler(policy=\"research\")"
+                       " keeps every value)")
+        out.append(line + ".")
+    if d.get("entity_spread_stored") is False:
+        out.append("Fewer entities than the disclosure policy's minimum support have a level: "
+                   "the spread between entities is not stored, and every generated entity "
+                   "gets the pooled mean level.")
+    sh = d.get("short_history") or {}
+    trend = bool(section.get("entity_trend", False))
+    below = sh.get("entities_below")
+    out.append(("Entity trends: on (shrunk; entities with fewer than "
+                f"{sh.get('min_periods_for_trend')} periods contribute no slope: {below})."
+                if trend else
+                "Entity trends: off (the default): entities share the global trend. "
+                f"Entities with fewer than {sh.get('min_periods_for_trend')} periods: "
+                f"{below}; their levels are shrunk toward the mean.")
+               + (f" Entities with fewer than 3 periods left out of the levels: "
+                  f"{sh.get('entities_without_level')}."
+                  if sh.get("entities_without_level") not in (None, 0) else ""))
+    for c, o in (d.get("outages") or {}).items():
+        out.append(f"{c}: outage periods (runs of zeros on entities whose values are "
+                   f"otherwise far from zero): {o.get('periods')} periods on "
+                   f"{o.get('entities')} entities, left out of the fit; generated panels "
+                   f"have none.")
+    for c, pp in (d.get("partial_periods") or {}).items():
+        out.append(f"{c}: partial periods: {pp.get('periods')} rows where {pp.get('column')} "
+                   f"is below its usual value and {c} is proportionally lower, left out of "
+                   f"the fit of {c}.")
+    se = d.get("seasonality") or {}
+    status = se.get("status")
+    if status == "found":
+        out.append("Seasonality: found, period(s) " + ", ".join(f"{p:g}" for p in
+                                                                 se.get("periods", []))
+                   + " steps.")
+    elif status == "not_assessable":
+        out.append(f"Seasonality: could not be assessed: the history is {se.get('cycles')} "
+                   f"cycles of the natural period ({se.get('natural_period'):g} steps); "
+                   f"three are needed to tell. None was fitted.")
+    elif status == "none_found":
+        out.append("Seasonality: none found.")
+    out.append("Generated panels have one row per entity per period; a request with no "
+               "window or size reproduces the source's window, cadence, number of "
+               "entities and lifetimes.")
+    return out
+
+
+def _count(n: int, m: int) -> int | str:
+    """A count of rows, entities or runs as stored: itself when at least the policy's
+    ``min_category_support``, else ``"fewer than m"`` (or 0)."""
+    return int(n) if n >= m or n == 0 else f"fewer than {m}"
+
+
+def _stationary_bound(phi: np.ndarray, max_root: float = AR_MAX_ROOT) -> np.ndarray:
+    """``phi`` shrunk until every root of the AR polynomial is inside ``max_root``."""
+    phi = np.asarray(phi, dtype=np.float64)
+    for _ in range(400):
+        if phi.size == 0 or np.all(np.abs(np.roots(np.r_[1.0, -phi])) <= max_root):
+            return phi
+        phi = phi * 0.98
+    return np.zeros(0)  # pragma: no cover
+
+
+def _bounded_garch(g: Garch, max_persistence: float = GARCH_MAX_PERSISTENCE) -> Garch:
+    """``g`` with ``alpha + beta`` scaled down to ``max_persistence``, keeping the
+    unconditional variance."""
+    p = g.alpha + g.beta
+    if p <= max_persistence:
+        return g
+    s = max_persistence / p
+    a, b = g.alpha * s, g.beta * s
+    return Garch(g.unconditional * (1.0 - a - b), a, b)
+
 
 # ---------------------------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------------------------
 
 
-def _time_effects(y: np.ndarray, iters: int = 50) -> np.ndarray:
+def _time_effects(y: np.ndarray, iters: int = 50, min_slope_rows: int = 8) -> np.ndarray:
     """``delta_t`` of ``y_it = alpha_i + b_i t + delta_t`` (entities x time, NaN = missing).
 
     Entity intercepts *and* slopes are removed (normalised to mean zero), so ``delta`` is free
     of the composition drift that heterogeneous slopes and staggered lifetimes would cause.
+    Only entities with at least ``min_slope_rows`` values get a slope, and the slopes are
+    centred on their precision-weighted mean (weights: the spread of the entity's times), so
+    a short entity's slope cannot tilt ``delta`` (ADR-0026, section 3).
     """
     m = np.isfinite(y)
     mf = m.astype(np.float64)
@@ -861,7 +1599,7 @@ def _time_effects(y: np.ndarray, iters: int = 50) -> np.ndarray:
     tbar = (mf * t).sum(axis=1) / cnt_i
     tc = np.where(m, t[None, :] - tbar[:, None], 0.0)
     stt = (tc ** 2).sum(axis=1)
-    slope_ok = stt > 0
+    slope_ok = (stt > 0) & (m.sum(axis=1) >= min_slope_rows)
     alpha = np.zeros(y.shape[0])
     slope = np.zeros(y.shape[0])
     delta = np.zeros(y.shape[1])
@@ -874,7 +1612,8 @@ def _time_effects(y: np.ndarray, iters: int = 50) -> np.ndarray:
         a_new = v.sum(axis=1) / cnt_i
         b_new = np.where(slope_ok, (v * tc).sum(axis=1) / np.where(slope_ok, stt, 1.0), 0.0)
         a_new -= a_new.mean()
-        b_new -= b_new[slope_ok].mean() if slope_ok.any() else 0.0
+        if slope_ok.any():
+            b_new -= float(np.sum(b_new[slope_ok] * stt[slope_ok]) / np.sum(stt[slope_ok]))
         b_new = np.where(slope_ok, b_new, 0.0)
         done = max(np.max(np.abs(a_new - alpha)), np.max(np.abs(b_new - slope))) < 1e-9
         alpha, slope = a_new, b_new
@@ -933,5 +1672,5 @@ def _garch_simulate(z: np.ndarray, g: Garch) -> np.ndarray:
     return out
 
 
-__all__ = ["GlobalComponent", "Garch", "PanelModel", "Regime", "detect_level_shifts",
+__all__ = ["ColumnPlan", "describe_panel", "GlobalComponent", "Garch", "PanelModel", "Regime", "detect_level_shifts",
            "fit_garch", "fit_pooled_ar", "garch_filter"]

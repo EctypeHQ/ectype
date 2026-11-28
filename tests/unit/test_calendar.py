@@ -68,11 +68,13 @@ def _d(df: pl.DataFrame, col: str) -> np.ndarray:
     return (s.cast(pl.Int32) if s.dtype == pl.Date else s).cast(pl.Int64).to_numpy()
 
 
-def _generate(fp: Fingerprint, n: int = N, seed: int = 1, *, calendars: bool = True
-              ) -> pl.DataFrame:
+def _generate(fp: Fingerprint, n: int = N, seed: int = 1, *, calendars: bool = True,
+              intraday: bool = True) -> pl.DataFrame:
     gen = Generator(fp)
     if not calendars:
         gen.encoder.calendars = []
+    if not intraday:                    # the time-of-day step of ADR-0018, which runs next
+        gen.encoder.intraday = []
     return gen.generate(n, seed=seed)
 
 
@@ -502,9 +504,15 @@ def test_timestamps_get_a_calendar_of_whole_days():
     f = Profiler(seed=0).fit(df)
     assert [(c.column, c.unit, c.base) for c in f.manifest.model.calendars] == [
         ("opened", "us", None), ("closed", "us", "opened")]
-    syn, plain = _generate(f), _generate(f, calendars=False)
-    assert syn.schema == df.schema
+    # (the calendar alone: the time-of-day step after it maps the time of day, and keeps the
+    # day the calendar chose, which the shares below check with both steps)
+    syn = _generate(f, intraday=False)
+    plain = _generate(f, calendars=False, intraday=False)
+    both = _generate(f)
+    assert syn.schema == df.schema == both.schema
     for col in ("opened", "closed"):
+        assert np.max(np.abs(_shares(_d(both, col), US_PER_DAY)
+                             - _shares(_d(df, col), US_PER_DAY))) < 0.03
         new, old = _d(syn, col), _d(plain, col)
         assert np.all((new - old) % DAY == 0)            # the time of day is not touched
         assert np.max(np.abs(new - old)) <= 6 * DAY
@@ -541,7 +549,7 @@ def _edit_manifest(src, dst, edit):
 def test_round_trip_and_older_files(tmp_path, fp):
     path = fp.save(tmp_path / "v.dfp")
     loaded = Fingerprint.load(path)
-    assert loaded.manifest.fingerprint_version == "0.4.0"
+    assert loaded.manifest.fingerprint_version == "0.5.0"
     assert loaded.manifest.model.calendars == fp.manifest.model.calendars
     assert loaded.content_hash() == fp.content_hash()
     assert Generator(loaded).generate(500, seed=9).equals(Generator(fp).generate(500, seed=9))
@@ -623,10 +631,12 @@ def test_merge_keeps_a_calendar_every_component_has(fp):
     syn = Generator(merged).generate(N, seed=3)
     assert _shares(_d(syn, "start"))[2:4].sum() < 0.01
     assert (_d(syn, "end") >= _d(syn, "start")).all()
-    # a component without one: the mixture does not restore the pattern, and says so
+    # a component without one: the mixture does not restore the pattern for all its rows;
+    # the component that has one restores it in its own rows, and the notes say so
     plain = Profiler(seed=1, structure="off").fit(_visits(seed=5))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         mixed = merge([fp, plain], [0.5, 0.5], n_sample=2000)
     assert mixed.manifest.model.calendars == []
-    assert any("is not restored in the mixture" in n for n in mixed.diagnostics["scenario"]["notes"])
+    assert any("restored in the rows of the components that have one" in n
+               for n in mixed.diagnostics["scenario"]["notes"])

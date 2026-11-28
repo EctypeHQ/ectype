@@ -396,3 +396,27 @@ def test_expressions_stay_within_the_grammars_length():
     df = pl.DataFrame({"x": x, "cell": x // 100})        # 30 segments
     found, _ = _detect(df)
     assert found["cell"].family == "step" and len(found["cell"].expression) <= MAX_LENGTH
+
+
+@pytest.mark.parametrize("distinct", [5, 300, 4000])
+def test_sort_free_majority_matches_the_sorted_one(distinct, monkeypatch):
+    """``_majority_sorted`` (ADR-0024) gives exactly what ``_majority_along`` gives, ties
+    between codes included, with the table and with its fallback."""
+    from ectype.profiling import functional as fn
+
+    r = np.random.default_rng(distinct)
+    n = 5000
+    x = r.integers(0, distinct, n).astype(float) * 0.5
+    x[r.random(n) < 0.05] = np.nan
+    codes = r.integers(0, 4, n).astype(np.int64)
+    codes[r.random(n) < 0.05] = -1
+    ok = np.isfinite(x) & (codes >= 0)
+    rank = np.full(n, -1, dtype=np.int64)
+    rank[np.isfinite(x)] = np.unique(x[np.isfinite(x)], return_inverse=True)[1].ravel()
+    order = np.argsort(rank, kind="stable")
+    want = fn._majority_along(x[ok], codes[ok])
+    for cells in (fn._TABLE_CELLS, 0):
+        monkeypatch.setattr(fn, "_TABLE_CELLS", cells)
+        got = fn._majority_sorted(x, codes, rank, order, ok)
+        for a, b in zip(want, got):
+            assert np.array_equal(a, b)

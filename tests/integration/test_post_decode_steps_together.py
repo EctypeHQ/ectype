@@ -170,8 +170,11 @@ def test_scenario_operations(fp, source):
     assert out[TOTAL].mean() > 1.1 * source[TOTAL].mean()
     tuned = calibrate(fp, budget_iterations=1, n_samples=2000, seed=1).fingerprint
     _all_hold(Generator(tuned).generate(3000, seed=2), source)
-    with pytest.raises(ScenarioError, match="entity groups"):
-        merge([fp, fp])
+    # a merge with a scenario of the same fit keeps the sum, the group and the keys
+    # (ADR-0025): every component holds them in the same way
+    both = merge([fp, moved], [0.5, 0.5], n_sample=2000)
+    assert len(both.manifest.model.sums) == 1 and len(both.manifest.model.entities) == 1
+    _all_hold(Generator(both).generate(3000, seed=2), source)
 
 
 def test_a_reference_key_next_to_a_sum(source):
@@ -184,8 +187,14 @@ def test_a_reference_key_next_to_a_sum(source):
     out = Generator(a).generate(3000, seed=1)
     assert _sum_broken(out) == 0
     assert not set(out["batch_id"].to_list()) & set(plain["batch_id"].to_list())
-    with pytest.raises(ScenarioError, match="computes totals or parts"):
-        merge([a, Profiler(seed=2).fit(shipments(seed=5, depots=False))])
+    # every input computes the sum: the merge keeps it (ADR-0025) ...
+    kept = merge([a, Profiler(seed=2).fit(shipments(seed=5, depots=False))], n_sample=2000)
+    assert len(kept.manifest.model.sums) == 1
+    assert _sum_broken(Generator(kept).generate(3000, seed=1)) == 0
+    # ... and one input without it is refused, with both ways out
+    with pytest.raises(ScenarioError, match="the sum") as err:
+        merge([a, Profiler(seed=2, structure="off").fit(shipments(seed=5, depots=False))])
+    assert "--constraint" in str(err.value) and "--structure confirmed" in str(err.value)
     off = [Profiler(seed=s, structure="off").fit(shipments(seed=d, depots=False))
            for s, d in ((1, 0), (2, 5))]
     both = merge(off)

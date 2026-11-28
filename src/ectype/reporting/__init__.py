@@ -45,6 +45,9 @@ if TYPE_CHECKING:  # pragma: no cover
 
 #: the page's default size budget, in UTF-8 bytes
 DEFAULT_MAX_BYTES = 5_000_000
+
+#: the name a fingerprint stores when it is given none (``Profiler(name="dataset")``)
+UNNAMED = "dataset"
 #: the smallest budget accepted
 MIN_MAX_BYTES = 100_000
 #: values of ``detail``: ``auto`` chooses from the number of columns and the budget
@@ -248,13 +251,17 @@ def _view_of(source: Any) -> ReportView:
 
 def report(source: Fingerprint | str | os.PathLike[str], *, detail: str = "auto",
            columns: Sequence[str] | None = None, max_bytes: int = DEFAULT_MAX_BYTES,
-           title: str | None = None) -> ProfileReport:
+           title: str | None = None, display_name: str | None = None) -> ProfileReport:
     """The profile report of a fingerprint (a loaded :class:`Fingerprint` or a ``.dfp`` path).
 
     ``detail`` is ``"auto"`` (full detail up to :data:`FULL_MAX_COLUMNS` columns, compact up
     to :data:`COMPACT_MAX_COLUMNS`, a list beyond, and one level lower while the page is over
     ``max_bytes``) or a level to render as asked: ``"full"``, ``"compact"`` or ``"list"``.
     ``columns`` reports on a selection of the columns. ``title`` replaces the page's heading.
+    ``display_name`` is the name the page and the summary show when the fingerprint has no name
+    of its own (its stored name is the default ``"dataset"``, or empty); for a ``.dfp`` path it
+    defaults to the file's name without its extension. It is display only: nothing is stored
+    in the fingerprint.
 
     Raises :class:`ValueError` for an unknown ``detail``, a ``max_bytes`` below 100,000 or an
     unknown column; :class:`TypeError` for a source that is neither a fingerprint nor a path.
@@ -268,10 +275,16 @@ def report(source: Fingerprint | str | os.PathLike[str], *, detail: str = "auto"
         raise ValueError(f"max_bytes must be at least {MIN_MAX_BYTES:,}, not {max_bytes:,}")
     if title is not None and not isinstance(title, str):
         raise TypeError(f"title must be a string, not {type(title).__name__}")
+    if display_name is not None and not isinstance(display_name, str):
+        raise TypeError(f"display_name must be a string, not {type(display_name).__name__}")
     if columns is not None and isinstance(columns, str):
         raise TypeError("columns must be a list of column names, not a single string")
 
     view = _view_of(source)
+    if display_name is None and isinstance(source, str | os.PathLike):
+        display_name = Path(source).stem or None
+    if display_name and view.overview.name in ("", UNNAMED):
+        view.overview.name = display_name          # the view only, never the fingerprint
     notices: list[str] = []
     subject = "This table"
     if columns is not None:

@@ -184,10 +184,13 @@ ectype compare customers.dfp customers-later.dfp
 ```
 
 `profile` prints a short summary, says which joint model it fitted and why, and points you at
-the suggested constraints:
+the suggested constraints. The fingerprint is named `dataset` unless you pass `--name`: the
+file's name is not stored, because it can name a client or a project and a fingerprint is
+meant to be shared.
 
 ```text
 wrote customers.dfp
+  name: dataset (give the fingerprint a name with --name customers)
   1000 rows x 9 columns, policy=standard, targets=46 calibration + 40 sealed
   joint model: chain_copula (effort="balanced", the default)
   5 suggested constraints (review with: ectype constraints customers.dfp --list)

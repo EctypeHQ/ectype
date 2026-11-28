@@ -16,7 +16,6 @@ import numpy as np
 import polars as pl
 import pytest
 
-from ectype.errors import ScenarioError
 from ectype.fingerprint.comparison import compare
 from ectype.fingerprint.core import Fingerprint
 from ectype.fingerprint.disclosure import resolve_policy
@@ -165,9 +164,11 @@ def test_the_group_is_found_and_nothing_else(fp):
     assert group.source == "detected"
     schemas = {c.name: c for c in fp.manifest.columns}
     for a in LOOKED_UP:
-        assert "attribute of 'bank_code'" in schemas[a].notes[-1]
-    assert schemas[ANCHOR].notes[-1].startswith("anchor of the detected entity group")
-    assert schemas["bank_city"].notes[-1].count("not reproduced") == 1       # the dirty rows
+        # (a pooled categorical also notes its pooled labels, ADR-0026)
+        assert any("attribute of 'bank_code'" in n for n in schemas[a].notes)
+    assert any(n.startswith("anchor of the detected entity group")
+               for n in schemas[ANCHOR].notes)
+    assert " ".join(schemas["bank_city"].notes).count("not reproduced") == 1  # the dirty rows
     for a in PERSONAL:
         assert schemas[a].role == Role.PSEUDONYM
     assert schemas[KEY].role == Role.FEATURE
@@ -261,9 +262,11 @@ def test_entity_frequencies_and_the_pooled_bucket(fp, plain, synthetic, source):
         have = out[col].value_counts(normalize=True).rename({"proportion": "q"})
         both = want.join(have, on=col, how="full", coalesce=True).fill_null(0.0)
         assert 0.5 * (both["p"] - both["q"]).abs().sum() < 0.12, col
-    # their personal attributes are all below the support minimum: pooled, like the key
+    # their personal attributes are all below the support minimum: pooled, like the key, and
+    # written as fresh stand-ins of their own pools (ADR-0019), never as a kept token
     for a in PERSONAL:
-        assert (out[a] == "__other__").mean() > 0.95
+        kept_a = set(fp.arrays.get(fp.manifest.model.marginals[a].arrays["labels"]).tolist())
+        assert (~out[a].is_in(sorted(kept_a))).mean() > 0.95
 
 
 def test_the_key_depends_on_other_columns_about_as_a_plain_categorical(fp, plain, synthetic,
@@ -366,8 +369,11 @@ def test_scenarios_keep_the_group_or_say_why_not(fp):
     out = Generator(moved).generate(3000, seed=1)
     mapping = population().select(KEY, "bank_kind", "bank_state")
     assert _inconsistent(out, mapping, ["bank_kind", "bank_state"]) == 0.0
-    with pytest.raises(ScenarioError, match="entity groups"):
-        merge([fp, fp])
+    # a merge of inputs that hold the same group keeps it (ADR-0025)
+    both = merge([fp, moved], [0.5, 0.5], n_sample=2000)
+    assert [g.key for g in both.manifest.model.entities] == [KEY]
+    out = Generator(both).generate(3000, seed=1)
+    assert _inconsistent(out, mapping, ["bank_kind", "bank_state"]) == 0.0
 
 
 def test_tokens_of_the_personal_attributes_are_those_of_their_marginals(fp, synthetic):

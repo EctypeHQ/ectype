@@ -323,3 +323,20 @@ The differences in the table are therefore not the rule's. The branch also carri
 - The benchmark harnesses (`benchmarks/compete`, `benchmarks/multiseed.py`, `benchmarks/scale.py`) call `Profiler()` under the names `ectype` and `default` and describe it as the Gaussian copula. They and the published results in `docs/results` were not edited: a re-run on this branch measures the chain copula under those names, and the Gaussian baseline needs a name of its own there.
 - The dirty-row numbers that are judgements are marked as such above. The private table whose valuation sum prompted the rule was not available; the rule was tested on a fabricated five-part sum that holds on 99.3% of its rows and on the four public tables above.
 - Entity groups use the shared limits but keep their own test of "isolated"; the scatter test for row-level relationships looks at no more than 64 other columns of a wide table.
+
+## Addendum (2026-11-27): the stored dataset name
+This ADR sets what `ectype.fit`, `Profiler()` and `ectype profile` do by default; this addendum adds one more default.
+
+**Decision.** A fingerprint stores the dataset name `"dataset"` unless a name is given: `Profiler(name=...)`, `ectype.fit(data, name=...)` or `ectype profile --name`. That holds when the table is given as a file path too. An earlier commit on this branch named a fit from a path after the file's stem; it is reverted. `ectype profile` in 0.1.0 also stored the input file's stem; it no longer does. The fingerprint that `ectype report` fits from a table on the fly has the same default name.
+
+**Why.** A file name can carry a client or project name (`acme_payroll_2024.csv`) into a fingerprint, which is meant to be shared. The project's promise is that privacy defaults only get safer between releases, so the name is stored only when someone chooses it.
+
+**Making the name easy to give.** After a fit without `--name`, `ectype profile` prints one line, for example `name: dataset (give the fingerprint a name with --name sales_2024)`. The suggestion uses the file's stem on the terminal only; it is not written anywhere. `ectype inspect` and the profile report show the stored name (`dataset`) as any other.
+
+**Report headings are not stored names.** `ectype report <table>` and `ectype report <fingerprint.dfp>` head the page with `--title` if given, else the fingerprint's stored name if it is not the default, else the name (without extension) of the file the report was asked for; `ectype.report(path)` does the same, and `ectype.report(fp, display_name=...)` takes the name to show. This is display at report time: nothing is stored in any fingerprint, and a report never changes the fingerprint it reads. The rule differs from the stored name on purpose: a report of a table already shows that table's statistics, so its heading is not the disclosure question that a name stored in a shareable fingerprint is, and the person who asked for the page named the file.
+
+**Implementation.** The signature is `Profiler(..., name: str = "dataset", ...)` and `fit(data, *, name: str = "dataset", **kwargs)`, as in 0.1.0 (the branch had `name: str | None = None`, with `None` meaning "from the path"). With no case left for `None`, a plain default says what is stored. `Profiler.dataset_name()`, added with the reverted behaviour and never released, is removed.
+
+**Tests.** `tests/report/test_report_cli.py`: the heading in each case, and that reporting leaves the fingerprint's bytes unchanged. `tests/unit/test_dataset_name.py`: the name from every entry point, the line `ectype profile` prints, and that a default fit from a path whose stem is a distinctive string (from Python and from the CLI) does not contain that string anywhere in the saved fingerprint's bytes (the file and every member, UTF-8 and UTF-32).
+
+**Compatibility.** The configuration hash does not include the name, so it is unchanged. The content of a fingerprint fitted from a path without a name differs from the branch before this addendum in `dataset.name` only; generated rows do not depend on the name.

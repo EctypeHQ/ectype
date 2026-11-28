@@ -83,12 +83,17 @@ from ectype.fingerprint.schema import (
     CalendarSpec,
     ColumnSchema,
     ConstraintSpec,
+    CoordinateSpec,
     DatasetInfo,
+    EntitySpec,
+    IntradaySpec,
     Manifest,
     ModelSection,
     ModelSpec,
+    OrderingSpec,
     Provenance,
     ReservedSection,
+    SumSpec,
     TargetsSection,
     TransformSpec,
 )
@@ -225,6 +230,8 @@ class MixtureMarginal(MarginalModel):
 def support_grid(m: MarginalModel) -> np.ndarray:
     """Sorted support points of a discrete marginal (finite or truncated at 1e-12 tails)."""
     if isinstance(m, AffineMarginal):
+        if m.spread:                    # written by stochastic rounding: whole numbers
+            return m._spread_pmf()[0]
         return m.a + m.b * support_grid(m.inner)
     if isinstance(m, MixtureMarginal):
         return np.unique(np.concatenate([support_grid(c) for w, c in
@@ -236,7 +243,7 @@ def support_grid(m: MarginalModel) -> np.ndarray:
     hi = float(np.asarray(m.ppf(np.array([1 - 1e-12])))[0])
     if not (math.isfinite(lo) and math.isfinite(hi)) or hi - lo > MAX_GRID:
         raise ScenarioError(f"cannot build the support of discrete marginal {m.kind!r} for a "
-                            f"mixture (range {lo}..{hi})")
+                            f"mixture (its range is too wide to enumerate)")
     return np.arange(math.floor(lo), math.ceil(hi) + 1, dtype=np.float64)
 
 
@@ -395,15 +402,35 @@ def _source_columns(comp: dict[str, Any]) -> list[str]:
 
 
 def _column_schemas(comp: dict[str, Any]) -> dict[str, ColumnSchema]:
-    """Schemas of a component's encoded columns (hidden latents included) and of its transform
-    targets."""
+    """Schemas of a component's encoded columns (hidden latents included), of its transform
+    targets and of the columns its sums and coordinate pairs compute."""
     return {c["name"]: ColumnSchema.model_validate(c)
-            for c in [*comp["columns"], *comp.get("targets", [])]}
+            for c in [*comp["columns"], *comp.get("targets", []), *comp.get("outputs", [])]}
+
+
+def _sums(comp: dict[str, Any]) -> list[SumSpec]:
+    return [SumSpec.model_validate(s) for s in comp.get("sums", [])]
+
+
+def _pairs(comp: dict[str, Any]) -> list[CoordinateSpec]:
+    return [CoordinateSpec.model_validate(p) for p in comp.get("coordinates", [])]
+
+
+def _direct(comp: dict[str, Any]) -> set[str]:
+    """The source columns a component models directly, with a marginal of their own that
+    describes the values it generates: not computed, not scaled to a total afterwards."""
+    from ectype.profiling.sums import scaled_columns
+
+    return set(comp["marginals"]) - set(scaled_columns(_sums(comp)))
 
 
 def _can_be_null(comp: dict[str, Any], col: str) -> bool:
     """Whether a component can generate a null in ``col``: its own indicator or, for a column
-    a transform computes, a null input or a missing gap."""
+    a transform computes, a null input or a missing gap (for a column a sum or a coordinate
+    pair computes: whether its schema allows one)."""
+    if any(c["name"] == col for c in comp.get("outputs", [])) or col in {
+            p for s in _sums(comp) if s.mode == "scale" for p in s.parts}:
+        return bool(_column_schemas(comp)[col].nullable)
     t = next((t for t in _transforms(comp) if t.target == col), None)
     if t is None:
         return _missing_rate(comp, col) > 0
@@ -448,12 +475,72 @@ def measured_marginal(values: np.ndarray, col: ColumnSchema) -> MarginalModel:
 
 
 @dataclass
+class _Layout:
+    """How the merged (top-level) model generates each source column, derived from the
+    component sections alone: ``direct`` (a marginal of its own), ``latent`` (through the
+    hidden column ``encoded[name]`` of a kept structure) or ``computed`` (an identity target,
+    a column a kept sum computes, the second half of a kept coordinate pair)."""
+
+    #: the transforms every component shares (kept by the mixture)
+    transforms: list[TransformSpec]
+    #: the sums every component computes (ADR-0025: all inputs must)
+    sums: list[SumSpec]
+    #: the coordinate pairs every component models with the same cells
+    pairs: list[CoordinateSpec]
+    #: the generated source columns, in order
+    source: list[str]
+    kind: dict[str, str]
+    encoded: dict[str, str]
+
+
+def _layout(components: Sequence[dict[str, Any]], weights: np.ndarray) -> _Layout:
+    from ectype.scenarios.shared import shared_sums
+
+    transforms = shared_transforms(components)
+    sums = shared_sums(components, weights)
+    pairs = _pairs(components[0])
+    out = _Layout(transforms, sums, pairs, _source_columns(components[0]), {}, {})
+    for t in transforms:
+        if t.kind in ("difference", "copy"):
+            out.kind[t.target], out.encoded[t.target] = "latent", Structure.latent(t)
+        else:
+            out.kind[t.target] = "computed"
+    for x in sums:
+        if x.mode in ("split", "ratio"):          # a ratio (ADR-0023) like a split's share
+            for part in x.parts:
+                out.kind[part] = "computed"
+            for latent, part in zip(x.latents, x.parts):
+                out.kind[part], out.encoded[part] = "latent", latent
+        elif x.mode == "sum" and x.total is not None:
+            out.kind[x.total] = "computed"
+    for p in pairs:
+        out.kind[p.latitude], out.encoded[p.latitude] = "latent", p.latent
+        out.kind[p.longitude] = "computed"
+    for name in out.source:
+        out.kind.setdefault(name, "direct")
+    return out
+
+
+def _needs_measure(comp: dict[str, Any], layout: _Layout) -> list[str]:
+    """The columns the mixture models directly that ``comp`` does not (it computes them, or
+    scales them to a total): their marginal there is measured on a sample of its rows. The
+    targets of its transforms first, in their order, then the others in source order."""
+    direct = _direct(comp)
+    names = [t.target for t in _transforms(comp)
+             if layout.kind.get(t.target) == "direct" and t.target not in direct]
+    names += [c for c in layout.source
+              if layout.kind[c] == "direct" and c not in direct and c not in names]
+    return names
+
+
+@dataclass
 class _Top:
     """The merged (top-level) model of a mixture, derived from its component sections alone
     (so the manifest written by ``merge`` and the joint's own copy always agree)."""
 
-    #: encoded columns: the directly modeled source columns and, in place of their targets,
-    #: the latents of the shared ``difference`` transforms
+    #: encoded columns: the directly modeled source columns and, in place of the columns a
+    #: kept structure generates, its hidden columns (gaps, near-copy differences, shares,
+    #: places)
     columns: list[ColumnSchema]
     marginals: dict[str, MarginalModel]
     encodings: dict[str, ModelSpec]
@@ -464,28 +551,35 @@ class _Top:
     schemas: dict[str, ColumnSchema]
     #: the generated source columns, in order
     source: list[str]
+    #: the sums and coordinate pairs every component shares (kept by the mixture)
+    sums: list[SumSpec] = field(default_factory=list)
+    pairs: list[CoordinateSpec] = field(default_factory=list)
 
 
 def _top_level(components: Sequence[dict[str, Any]], weights: np.ndarray, store: ArrayStore
                ) -> _Top:
+    from ectype.profiling.coordinates import place_schema
     from ectype.profiling.structure import latent_schema
+    from ectype.profiling.sums import share_schemas
 
-    transforms = shared_transforms(components)
+    layout = _layout(components, weights)
+    transforms = layout.transforms
     shared = {t.target: t for t in transforms}
-    source = _source_columns(components[0])
+    source = layout.source
     comp_models = [_component_models(c, store) for c in components]
     comp_schemas = [_column_schemas(c) for c in components]
+    shares = share_schemas(layout.sums)
 
     def null_rate(k: int, name: str) -> float:
         """Null rate of a source column in component ``k``."""
         comp = components[k]
-        if name in comp["marginals"]:
-            return _missing_rate(comp, name)
         if name in comp.get("measured", {}):
             return float(comp["measured"][name]["missing_rate"])
-        return float(comp_schemas[k][name].null_fraction)       # a shared transform target
+        if name in comp["marginals"]:
+            return _missing_rate(comp, name)
+        return float(comp_schemas[k][name].null_fraction)       # computed by kept structure
 
-    top = _Top([], {}, {}, {}, transforms, {}, source)
+    top = _Top([], {}, {}, {}, transforms, {}, source, list(layout.sums), list(layout.pairs))
     for name in source:
         missing_in = [k for k, s in enumerate(comp_schemas) if name not in s]
         if missing_in:
@@ -493,23 +587,31 @@ def _top_level(components: Sequence[dict[str, Any]], weights: np.ndarray, store:
                                 f"{name!r}")
         rate = float(sum(w * null_rate(k, name) for k, w in enumerate(weights)))
         top.schemas[name] = _merged_schema([s[name] for s in comp_schemas], rate)
-        t = shared.get(name)
-        if t is None:                               # modeled directly
+    for name in source:
+        kind = layout.kind[name]
+        if kind == "computed":
+            continue
+        if kind == "direct":
             encoded, col = name, top.schemas[name]
             unmodeled = [k for k, cm in enumerate(comp_models) if name not in cm]
             if unmodeled:
                 raise ScenarioError(
                     f"mixture component {unmodeled[0]} computes column {name!r} through a "
-                    f"transform the other components do not share, but carries no measured "
+                    f"structure the other components do not share, but carries no measured "
                     f"marginal for it")
-        elif t.kind == "difference":                # its latent, in its place
-            encoded = Structure.latent(t)
-            gap_rate = float(sum(w * _missing_rate(c, encoded)
-                                 for w, c in zip(weights, components)))
-            col = latent_schema(t).model_copy(update={
-                "null_fraction": min(max(gap_rate, 0.0), 1.0), "nullable": gap_rate > 0})
-        else:                                       # an identity target stays derived
-            continue
+        else:                                       # its hidden column, in its place
+            encoded = layout.encoded[name]
+            rate = float(sum(w * _missing_rate(c, encoded)
+                             for w, c in zip(weights, components)))
+            t = shared.get(name)
+            if t is not None:
+                base = latent_schema(t, top.schemas)
+            elif encoded in shares:
+                base = shares[encoded]
+            else:
+                base = place_schema(next(p for p in layout.pairs if p.latent == encoded))
+            col = base.model_copy(update={
+                "null_fraction": min(max(rate, 0.0), 1.0), "nullable": rate > 0})
         m = _top_marginal(col, [cm[encoded] for cm in comp_models], weights)
         top.columns.append(col)
         top.marginals[encoded] = m
@@ -533,23 +635,40 @@ def _encoder(columns: list[ColumnSchema], marginals: dict[str, MarginalModel],
 
 
 class _TopEncoder:
-    """Re-encodes the rows of a mixture (source columns) with the merged encoder. For the
-    ``difference`` transforms the mixture keeps, the hidden gap is derived from the row first
-    (``sign * (target - base)``, never clamped). Where the base is null the gap says nothing
-    (the target is null whatever it is), so it gets a value of the latent's support: its
-    missingness indicator then keeps the meaning it has in a fitted fingerprint, "target
-    missing although its base is present"."""
+    """Re-encodes the rows of a mixture (source columns) with the merged encoder. The hidden
+    columns of the structure the mixture keeps are derived from the row first: each pair's
+    place, each kept transform's latent (a gap ``sign * (target - base)``, never clamped, or a
+    near-copy's difference) and each kept split's shares. A hidden column whose value says
+    nothing about the row gets a value of its support, so that its missingness indicator keeps
+    the meaning it has in a fitted fingerprint: a gap where the base is null (the target is
+    null whatever it is; "target missing although its base is present"), a share where the
+    total is null or zero (every part is then null, or zero, whatever the share is)."""
 
     def __init__(self, top: _Top, store: ArrayStore | None) -> None:
+        from ectype.profiling.coordinates import load_tables
+        from ectype.profiling.sums import share_schemas
+
         self.inner = _encoder(top.columns, top.marginals, top.encodings, top.missing, store)
         self.transforms = list(top.transforms)
-        self.schemas = dict(top.schemas)
+        self.sums = list(top.sums)
+        self.tables = load_tables(top.pairs, store) if top.pairs and store is not None else []
+        self.schemas = {**top.schemas, **share_schemas(self.sums)}
         self.latent_columns = list(self.inner.latent_columns)
-        self._gaps = [(t, float(np.asarray(top.marginals[Structure.latent(t)].ppf(
-            np.array([0.5])))[0])) for t in top.transforms if t.kind == "difference"]
+
+        def middle(name: str) -> float:
+            return float(np.asarray(top.marginals[name].ppf(np.array([0.5])))[0])
+
+        self._gaps = [(t, middle(Structure.latent(t))) for t in top.transforms
+                      if t.kind == "difference"]
+        self._shares = [(s, [(x, middle(x)) for x in s.latents]) for s in self.sums
+                        if s.mode in ("split", "ratio") and s.latents]
 
     def encode(self, df: pl.DataFrame, rng: np.random.Generator) -> np.ndarray:
-        if self._gaps:
+        if self.tables:
+            from ectype.profiling.coordinates import forward as places
+
+            df = places(df, self.tables, rng)
+        if self.transforms:
             from ectype.io.values import column_to_values
             from ectype.profiling.structure import forward
 
@@ -562,6 +681,20 @@ class _TopEncoder:
                 if lost.any():
                     df = df.with_columns(pl.Series(name, np.where(lost, fill, gap),
                                                    dtype=pl.Float64).fill_nan(None))
+        if self._shares:
+            from ectype.profiling.sums import sums_forward
+
+            df, unknown = sums_forward(df, self.sums, self.schemas)
+            fills = []
+            for _s, latents in self._shares:
+                for name, fill in latents:
+                    lost = unknown[name]
+                    if lost.any():
+                        v = df.get_column(name).cast(pl.Float64).fill_null(np.nan).to_numpy()
+                        fills.append(pl.Series(name, np.where(lost, fill, v),
+                                               dtype=pl.Float64).fill_nan(None))
+            if fills:
+                df = df.with_columns(fills)
         return self.inner.encode(df, rng)
 
 
@@ -614,12 +747,25 @@ class MixtureOfFingerprints(JointModel):
                                         "encoder")
                 perm = np.array([pos[c] for c in latent], dtype=np.int64)
             transforms = _transforms(comp)
-            if transforms:
-                # the component's own transforms run inside its sampling: its rows come out in
+            orderings = [OrderingSpec.model_validate(o) for o in comp.get("orderings", [])]
+            calendars = [CalendarSpec.model_validate(c) for c in comp.get("calendars", [])]
+            intraday = [IntradaySpec.model_validate(d) for d in comp.get("intraday", [])]
+            sums, pairs = _sums(comp), _pairs(comp)
+            if transforms or orderings or calendars or intraday or sums or pairs:
+                # the component's own structure runs inside its sampling: its rows come out in
                 # source columns, and its hidden latents never leave it
+                from ectype.profiling.coordinates import load_tables as load_pairs
                 from ectype.profiling.structure import StructuredEncoder
 
-                encoder = StructuredEncoder(encoder, transforms, _column_schemas(comp))
+                encoder = StructuredEncoder(encoder, transforms, _column_schemas(comp),
+                                            orderings, calendars, sums, intraday=intraday,
+                                            coordinates=load_pairs(pairs, store))
+            if comp.get("entities"):
+                from ectype.profiling.entity import EntityEncoder
+                from ectype.profiling.entity import load_tables as load_groups
+
+                encoder = EntityEncoder(encoder, load_groups(
+                    [EntitySpec.model_validate(g) for g in comp["entities"]], store))
             self._components.append(_Component(encoder, joint, perm,
                                                _scoped_nodes(comp.get("constraints", []))))
         top = _top_level(comps, self.weights, store)
@@ -720,6 +866,45 @@ class MixtureOfFingerprints(JointModel):
         return cls(spec, store)
 
 
+@JOINTS.register()
+class StructuredMixture(MixtureOfFingerprints):
+    """A :class:`MixtureOfFingerprints` whose components compute columns through sums or
+    coordinate pairs (ADR-0025). It runs the same way; the kind is separate so that an engine
+    that does not run those steps inside a component refuses the fingerprint instead of
+    failing to find the computed columns."""
+
+    kind = "mixture_of_structured_fingerprints"
+
+
+#: the joint kinds of a merged fingerprint
+MIXTURE_KINDS = (MixtureOfFingerprints.kind, StructuredMixture.kind)
+
+
+def _shared_calendars(fps: Sequence[Fingerprint]) -> frozenset[str]:
+    """The date columns whose weekly pattern the mixture restores for all of its rows: every
+    input has a calendar for the column, of the same period, unit and method. Each input
+    restores its other calendars in its own rows."""
+    out = set()
+    for cal in fps[0].manifest.model.calendars:
+        form = (cal.period, cal.unit, cal.method)
+        if all(any(x.column == cal.column and (x.period, x.unit, x.method) == form
+                   for x in fp.manifest.model.calendars) for fp in fps):
+            out.add(cal.column)
+    return frozenset(out)
+
+
+def _sum_key(s: SumSpec) -> tuple[Any, ...]:
+    from ectype.scenarios.shared import sum_key
+
+    return sum_key(s)
+
+
+def _sum_text(s: SumSpec) -> str:
+    from ectype.profiling.sums import sum_text
+
+    return sum_text(s)
+
+
 def _scoped_nodes(specs: Sequence[dict[str, Any]]) -> list[tuple[str, Any]]:
     from ectype.compiler.plan import enforced_node
 
@@ -772,52 +957,67 @@ def _merged_references(fps: Sequence[Fingerprint]) -> dict[str, Any]:
 
 
 def _check_compatible(fps: Sequence[Fingerprint]) -> None:
+    from ectype.scenarios.shared import check_coordinates, check_entities, check_sums
+
     base = fps[0].manifest
-    grouped = [i for i, fp in enumerate(fps) if fp.manifest.model.entities]
-    if grouped:
-        raise ScenarioError(
-            f"cannot merge: fingerprint(s) {grouped} have entity groups (model.entities, "
-            f"ADR-0013), whose tables belong to one source; fit the fingerprints with "
-            f"structure='off' to merge them")
     sig = [(c.name, str(c.logical_type), str(c.role)) for c in base.columns]
     for i, fp in enumerate(fps[1:], start=1):
         m = fp.manifest
         other = [(c.name, str(c.logical_type), str(c.role)) for c in m.columns]
         if other != sig:
-            diff = sorted(set(map(str, other)) ^ set(map(str, sig)))
+            diff = sorted({a[0] for a in set(other) ^ set(sig)})
             raise ScenarioError(f"cannot merge: fingerprint {i} has a different schema than "
-                                f"fingerprint 0 (columns, logical types or roles differ: "
-                                f"{diff[:6]})")
+                                f"fingerprint 0 (the columns, logical types or roles of "
+                                f"{diff[:6]} differ)")
         if m.disclosure_policy != base.disclosure_policy:
             raise ScenarioError(f"cannot merge: fingerprint {i} uses disclosure policy "
                                 f"{m.disclosure_policy.profile!r}, fingerprint 0 uses "
-                                f"{base.disclosure_policy.profile!r} (policies must match)")
+                                f"{base.disclosure_policy.profile!r} (policies must match: "
+                                f"fit every input under the same policy, Python: "
+                                f"Profiler(policy=...); command line: ectype profile "
+                                f"--policy ...)")
+        mine = {d.column: d.expression for d in base.model.derived}
+        theirs = {d.column: d.expression for d in m.model.derived}
         if [(d.column, d.expression) for d in m.model.derived] != \
                 [(d.column, d.expression) for d in base.model.derived]:
-            raise ScenarioError(f"cannot merge: fingerprint {i} has different derived columns")
-        if m.model.sums or base.model.sums:
-            which = i if m.model.sums else 0
+            cols = sorted(c for c in {*mine, *theirs} if mine.get(c) != theirs.get(c))
             raise ScenarioError(
-                f"cannot merge: fingerprint {which} computes totals or parts "
-                f"(model.sums, {len(fps[which].manifest.model.sums)} sum(s)); a mixture of "
-                f"compositions is not supported. Fit the fingerprints with structure='off' to "
-                f"merge them")
+                f"cannot merge: fingerprint {i} computes the derived column(s) {cols} "
+                f"differently from fingerprint 0, or only one of them computes them (a column "
+                f"that is a function of another, ADR-0011, or a declared derived column). "
+                f"Either state the same derivation in every fit (Python: "
+                f"Profiler(derived={{...}}); command line: ectype profile --derived "
+                f"COL=EXPR), or fit every input without the relationships the profiler finds "
+                f"by itself (Python: Profiler(structure='confirmed'); command line: ectype "
+                f"profile --structure confirmed)")
         # the generated source columns: components may reach them through different
         # structural transforms (a hidden latent in one, the column itself in another)
         if generated_columns(m) != generated_columns(base):
+            cols = sorted(generated_columns(m) ^ generated_columns(base))
             raise ScenarioError(f"cannot merge: fingerprint {i} models a different set of "
-                                f"columns")
+                                f"columns than fingerprint 0 ({cols[:6]} differ)")
         if m.model.constants != base.model.constants:
             raise ScenarioError(f"cannot merge: fingerprint {i} has different constant columns "
-                                f"({m.model.constants} vs {base.model.constants})")
+                                f"than fingerprint 0 "
+                                f"({sorted({*m.model.constants, *base.model.constants})})")
+    check_sums(fps)
+    check_entities(fps)
+    check_coordinates(fps)
 
 
-def _component_section(fp: Fingerprint, k: int, store: ArrayStore) -> dict[str, Any]:
+def _component_section(fp: Fingerprint, k: int, store: ArrayStore,
+                       shared_calendars: frozenset[str] = frozenset()) -> dict[str, Any]:
+    """A component's model as the mixture runs it. Its hidden latents and its own structure
+    (transforms, orderings, sums, coordinate pairs, the time of day, entity groups and the
+    weekly patterns the mixture does not restore for all of them, ``shared_calendars``) go
+    with it, so its rows are generated as its own generator would, constraints aside."""
     model = fp.manifest.model
     transforms: list[TransformSpec] = []
-    if model.transforms:
+    structured = bool(model.transforms or model.sums or model.coordinates)
+    plan = None
+    if structured:
         # the encoded columns as the component's own generator sees them: each hidden latent
-        # where its target sits (the compiler also validates the transforms)
+        # where its target sits (the compiler also validates the structure)
         from ectype.compiler.plan import compile_plan
 
         try:
@@ -843,12 +1043,34 @@ def _component_section(fp: Fingerprint, k: int, store: ArrayStore) -> dict[str, 
         "missingness": {c: s.model_dump(mode="json") for c, s in model.missingness.items()},
         "joint": joint.model_dump(mode="json"),
     }
+    schemas = {c.name: c for c in fp.manifest.columns}
     if transforms:
-        schemas = {c.name: c for c in fp.manifest.columns}
-        generated = generated_columns(fp.manifest)
         raw["transforms"] = [t.model_dump(mode="json") for t in transforms]
         raw["targets"] = [schemas[t.target].model_dump(mode="json") for t in transforms]
+    if structured:
+        generated = generated_columns(fp.manifest)
         raw["source_columns"] = [c.name for c in fp.manifest.columns if c.name in generated]
+    if model.sums or model.coordinates:
+        # (format: an engine that does not know these keys cannot generate the component's
+        # computed columns; the mixture then has a joint kind it refuses, ``StructuredMixture``)
+        from ectype.profiling.sums import computed_columns
+
+        made = [*computed_columns(model.sums),
+                *(c for p in model.coordinates for c in (p.latitude, p.longitude))]
+        raw["outputs"] = [schemas[c].model_dump(mode="json") for c in made]
+        if model.sums:
+            raw["sums"] = [s.model_dump(mode="json") for s in model.sums]
+        if model.coordinates:
+            raw["coordinates"] = [p.model_dump(mode="json") for p in model.coordinates]
+    if model.orderings:
+        raw["orderings"] = [o.model_dump(mode="json") for o in model.orderings]
+    own = [c for c in model.calendars if c.column not in shared_calendars]
+    if own:
+        raw["calendars"] = [c.model_dump(mode="json") for c in own]
+    if model.intraday:
+        raw["intraday"] = [d.model_dump(mode="json") for d in model.intraday]
+    if model.entities:
+        raw["entities"] = [g.model_dump(mode="json") for g in model.entities]
     mapping = {}
     for ref in sorted(_refs_in(raw, fp.arrays)):
         name = ref.removeprefix("arrays/").removesuffix(".npy")
@@ -858,6 +1080,13 @@ def _component_section(fp: Fingerprint, k: int, store: ArrayStore) -> dict[str, 
 
 #: largest tolerated gap between a requested component weight and its achieved share
 SHARE_TOLERANCE = 0.02
+#: the share check draws each component's rows until the merged rules accept this many ...
+SHARE_ACCEPTED = 2_000
+#: ... or until it has drawn this many rows of the component
+SHARE_MAX_ROWS = 400_000
+#: a share is refused only when it is off by more than the tolerance plus this many standard
+#: errors of its estimate
+SHARE_Z = 3.0
 
 
 class _Samples:
@@ -993,16 +1222,18 @@ def _shared_constraints(fps: Sequence[Fingerprint], samples: _Samples
 
 
 def _measure_direct_targets(fps: Sequence[Fingerprint], comps: list[dict[str, Any]],
-                            samples: _Samples, store: ArrayStore) -> dict[int, list[str]]:
-    """For every component, measure the columns it computes through a transform that not every
-    component shares (see ``measured_marginal``) on a sample generated from it, and record the
+                            samples: _Samples, store: ArrayStore, weights: np.ndarray
+                            ) -> dict[int, list[str]]:
+    """For every component, measure the columns the mixture models directly but the component
+    does not (it computes them through a transform not every component shares, or scales them
+    to a total; see ``measured_marginal``) on a sample generated from it, and record the
     marginal and null rate in its section. Returns those columns per component."""
     from ectype.io.values import column_to_values
 
-    shared = {t.target for t in shared_transforms(comps)}
+    layout = _layout(comps, weights)
     out: dict[int, list[str]] = {}
     for k, comp in enumerate(comps):
-        names = [t.target for t in _transforms(comp) if t.target not in shared]
+        names = _needs_measure(comp, layout)
         if not names:
             continue
         sample, schemas = samples[k], _column_schemas(comp)
@@ -1027,10 +1258,14 @@ def _verify_shares(fp: Fingerprint, w: np.ndarray, *, seed: int, n: int, op: str
                    ) -> dict[str, Any]:
     """Component shares the merged generator achieves after constraint rejection.
 
-    Rows are drawn from the mixture with their component labels; the share of component ``k``
-    is ``w_k a_k / sum_j w_j a_j`` where ``a_k`` is the acceptance rate of its rows under the
-    merged hard constraints. Raises :class:`ScenarioError` if any share deviates from its
-    weight by more than ``SHARE_TOLERANCE``.
+    The share of component ``k`` is ``w_k a_k / sum_j w_j a_j`` where ``a_k`` is the acceptance
+    rate of its rows under the merged hard constraints. Each ``a_k`` is measured on rows drawn
+    from that component alone, in rounds of ``n`` rows until the rules accept
+    ``SHARE_ACCEPTED`` of them (or ``SHARE_MAX_ROWS`` were drawn), so a component whose rows
+    the rules mostly reject is measured on enough accepted rows; the standard error of each
+    share follows from the binomial errors of the rates. Raises :class:`ScenarioError` if a
+    share is off its weight by more than ``SHARE_TOLERANCE`` plus ``SHARE_Z`` standard errors
+    (a gap beyond sampling noise).
     """
     from ectype.generation.generator import Generator
     from ectype.rng import stream
@@ -1039,34 +1274,45 @@ def _verify_shares(fp: Fingerprint, w: np.ndarray, *, seed: int, n: int, op: str
     joint = gen.joint
     if not isinstance(joint, MixtureOfFingerprints):  # pragma: no cover - defensive
         return {}
-    rows = joint.sample_rows(int(n), stream(seed, "scenario", op, "shares"))
-    labels = rows.get_column("__component__").to_numpy()
-    if gen.plan.constraints:
-        bad = gen.rejection_mask(rows.drop("__component__"))
-    else:
-        bad = np.zeros(rows.height, dtype=bool)
-    acc = np.ones(len(w))
-    for k in range(len(w)):
-        mk = labels == k
-        if mk.any():
-            acc[k] = 1.0 - float(bad[mk].mean())
+    rng = stream(seed, "scenario", op, "shares")
+    k_all = len(w)
+    acc = np.ones(k_all)
+    drawn = np.zeros(k_all, dtype=np.int64)
+    for k, comp in enumerate(joint._components):
+        if w[k] <= 0 or not gen.plan.constraints:
+            continue
+        ok = 0
+        while True:
+            rows = joint._component_rows(k, comp, int(n), rng)
+            bad = gen.rejection_mask(rows)
+            ok += int((~bad).sum())
+            drawn[k] += rows.height
+            if ok >= SHARE_ACCEPTED or drawn[k] >= SHARE_MAX_ROWS:
+                break
+        acc[k] = ok / max(int(drawn[k]), 1)
     mass = w * acc
     if mass.sum() <= 0:
         raise ScenarioError("merge: the merged constraints reject every row of every "
                             "component")
-    achieved = mass / mass.sum()
+    total = float(mass.sum())
+    achieved = mass / total
+    # delta method: d s_k / d a_j = w_k (delta_kj total - w_j a_k) / total^2
+    var_a = np.where(drawn > 0, acc * (1.0 - acc) / np.maximum(drawn, 1), 0.0)
+    grad = (np.diag(w) * total - np.outer(w * acc, w)) / total ** 2
+    se = np.sqrt((grad ** 2) @ var_a)
     out = {"requested": [float(x) for x in w], "achieved": [float(x) for x in achieved],
-           "acceptance": [float(x) for x in acc], "n": int(n),
+           "acceptance": [float(x) for x in acc], "n": int(drawn.sum()),
+           "rows": [int(x) for x in drawn], "standard_error": [float(x) for x in se],
            "tolerance": SHARE_TOLERANCE}
-    gap = np.abs(achieved - w)
+    gap = np.abs(achieved - w) - SHARE_Z * se
     if np.any(gap > SHARE_TOLERANCE):
         k = int(np.argmax(gap))
         raise ScenarioError(
             f"merge: constraint rejection changes the component shares: component {k} was "
-            f"requested at {w[k]:.4f} but would make up {achieved[k]:.4f} of the rows "
-            f"(acceptance per component {np.round(acc, 4).tolist()}; tolerance "
-            f"{SHARE_TOLERANCE}). The hard constraints shared by all components reject one "
-            f"component's rows much more often than another's.")
+            f"requested at {w[k]:.4f} but would make up a share off by more than "
+            f"{SHARE_TOLERANCE} plus {SHARE_Z:g} standard errors (in the error's details). "
+            f"The hard constraints shared by all components reject one component's rows much "
+            f"more often than another's.", details=json_safe(out))
     return out
 
 
@@ -1119,7 +1365,8 @@ def merge(fps: Sequence[Fingerprint], weights: Sequence[float] | None = None, *,
         notes.append("temporal sections are not merged; the merged fingerprint has none")
 
     store = ArrayStore()
-    comps = [_component_section(fp, k, store) for k, fp in enumerate(fps)]
+    calendars = _shared_calendars(fps)
+    comps = [_component_section(fp, k, store, calendars) for k, fp in enumerate(fps)]
     samples = _Samples(fps, seed=seed, n=min(int(n_sample), 4000), op=_op)
     constraints, scoped, dropped = _shared_constraints(fps, samples)
     for entry in scoped:
@@ -1132,7 +1379,7 @@ def merge(fps: Sequence[Fingerprint], weights: Sequence[float] | None = None, *,
                      f"component's rows: {[(d['id'], d['components']) for d in scoped]}")
     # structural transforms: a column that only some components compute through a transform
     # is modeled directly by the mixture, from a marginal measured on those components
-    measured = _measure_direct_targets(fps, comps, samples, store)
+    measured = _measure_direct_targets(fps, comps, samples, store, w)
     top = _top_level(comps, w, store)
     top_cols, top_marg, top_enc, top_miss = top.columns, top.marginals, top.encodings, \
         top.missing
@@ -1149,8 +1396,8 @@ def merge(fps: Sequence[Fingerprint], weights: Sequence[float] | None = None, *,
         m = top_marg[col.name]
         if isinstance(m, MixtureMarginal):
             specs = [ModelSpec.model_validate(
-                c["marginals"][col.name] if col.name in c["marginals"]
-                else c["measured"][col.name]["marginal"]) for c in comps]
+                c["measured"][col.name]["marginal"] if col.name in c.get("measured", {})
+                else c["marginals"][col.name]) for c in comps]
             model.marginals[col.name] = mixture_spec(m.kind, specs, w)
         else:
             model.marginals[col.name] = m.to_spec(store, f"marginal.{col.name}.")
@@ -1198,7 +1445,7 @@ def merge(fps: Sequence[Fingerprint], weights: Sequence[float] | None = None, *,
                  for fp in fps]
         same = [x for x in peers if x is not None
                 and (x.period, x.unit, x.method) == (cal.period, cal.unit, cal.method)]
-        if cal.column not in generated or len(same) != len(fps):
+        if cal.column not in generated or cal.column not in calendars:
             no_calendar.append(cal.column)
             continue
         anchors = [a for a in cal.anchors if a in generated and all(a in x.anchors for x in same)]
@@ -1222,16 +1469,45 @@ def merge(fps: Sequence[Fingerprint], weights: Sequence[float] | None = None, *,
                      f"the weighted mean of the components' kernels: "
                      f"{[c.column for c in model.calendars]}")
     if no_calendar:
-        notes.append(f"the weekly pattern of {sorted(set(no_calendar))} is not restored in the "
-                     f"mixture (not every component has a calendar for the column, or the "
-                     f"mixture does not generate it by decoding)")
+        notes.append(f"the weekly pattern of {sorted(set(no_calendar))} is restored in the rows "
+                     f"of the components that have one, not by the mixture (not every "
+                     f"component has the same calendar for the column)")
+    # the time of day (ADR-0018): each component restores its own (map, heaping and step) in
+    # its rows; its map was fitted to its own model, so the mixture keeps only what every
+    # component shares exactly, a column's step (the finest one that every component's steps
+    # are multiples of) and its ties, which hold its rows to it after a mutation
+    no_day: list[str] = []
+    for dspec in base.model.intraday:
+        day_peers = [next((x for x in fp.manifest.model.intraday
+                           if x.column == dspec.column), None) for fp in fps]
+        day_same = [x for x in day_peers if x is not None and x.unit == dspec.unit]
+        if dspec.column not in generated or len(day_same) != len(fps):
+            no_day.append(dspec.column)
+            continue
+        anchors = [a for a in dspec.anchors if a in generated
+                   and all(a in x.anchors for x in day_same)]
+        model.intraday.append(IntradaySpec(
+            column=dspec.column, unit=dspec.unit, method=dspec.method,
+            step=math.gcd(*(int(x.step) for x in day_same)), anchors=anchors,
+            base=dspec.base if dspec.base in anchors else None))
+    no_day += [x.column for fp in fps[1:] for x in fp.manifest.model.intraday
+               if x.column not in no_day and all(x.column != k.column for k in model.intraday)]
+    if model.intraday:
+        notes.append(f"the time of day of {[c.column for c in model.intraday]} is restored in "
+                     f"each component's rows; the mixture keeps its step")
+    if no_day:
+        notes.append(f"the time of day of {sorted(set(no_day))} is restored in the rows of the "
+                     f"components that have it, not by the mixture (not every component has "
+                     f"it)")
     latent = [c.name for c in top_cols] + [f"{MISSING_PREFIX}{c}" for c in
                                            [x.name for x in top_cols] if c in top_miss]
     joint_arrays: dict[str, str] = {}
     for k, comp in enumerate(comps):
         for i, ref in enumerate(sorted(_refs_in(comp, store))):
             joint_arrays[f"c{k}.{i}"] = ref
-    model.joint = ModelSpec(kind=MixtureOfFingerprints.kind, params={
+    kind = (StructuredMixture.kind if any("sums" in c or "coordinates" in c for c in comps)
+            else MixtureOfFingerprints.kind)
+    model.joint = ModelSpec(kind=kind, params={
         "columns": latent, "weights": [float(x) for x in w], "components": comps},
         arrays=joint_arrays)
     model.identifiers = dict(base.model.identifiers)
@@ -1239,6 +1515,39 @@ def merge(fps: Sequence[Fingerprint], weights: Sequence[float] | None = None, *,
     model.constants = dict(base.model.constants)
     model.derived = list(base.model.derived)
     model.column_order = list(base.model.column_order)
+    model.date_numbers = list(base.model.date_numbers)
+    # the structure every input shares, kept by the mixture (ADR-0025): sums and coordinate
+    # pairs through their hidden columns, entity groups with the union of their tables
+    model.sums = list(top.sums)
+    kept_sum_ids = {c.expression: c.id for c in constraints}
+    for i, x in enumerate(model.sums):
+        own_sum = next((y for y in base.model.sums if _sum_key(y) == _sum_key(x)), None)
+        cid = None if own_sum is None or own_sum.constraint is None else             kept_sum_ids.get(own.get(own_sum.constraint, ""))
+        model.sums[i] = x.model_copy(update={"constraint": cid})
+    model.coordinates = list(top.pairs)
+    if model.sums:
+        notes.append(f"{len(model.sums)} sum(s) every component computes are kept: "
+                     f"{[_sum_text(x) for x in model.sums]}")
+    if model.coordinates:
+        notes.append(f"{len(model.coordinates)} coordinate pair(s) every component models with "
+                     f"the same cells are kept")
+    if base.model.entities:
+        from ectype.scenarios.shared import merged_entities
+
+        model.entities = merged_entities(fps, w, store)
+        notes.append(f"{len(model.entities)} entity group(s) every component has are kept, "
+                     f"with the union of the components' tables: "
+                     f"{[g.key for g in model.entities]}")
+    # the pools of fresh stand-ins (ADR-0019) of two fits number their stand-ins on their own:
+    # a pool is kept only when every input has the same one; otherwise the pooled rows of the
+    # column come out as the pooled level, as before stand-ins existed
+    from ectype.scenarios.shared import shared_stand_ins
+
+    model.stand_ins, pooled_back = shared_stand_ins(fps, store)
+    if pooled_back:
+        notes.append(f"the pooled rows of pseudonymised column(s) {pooled_back} are generated "
+                     f"as '__other__' in the mixture: the stand-ins of pooled rows (ADR-0019) "
+                     f"belong to one fit and are not merged")
 
     if dropped:
         msg = (f"merge: {len(dropped)} component-specific hard constraint(s) dropped (not "
@@ -1248,9 +1557,12 @@ def merge(fps: Sequence[Fingerprint], weights: Sequence[float] | None = None, *,
         warnings.warn(msg, UserWarning, stacklevel=2)
 
     columns = [top.schemas.get(c.name, c) for c in base.columns]
+    from ectype.scenarios.provenance import origin as input_origin
+
     hashes = [fp.content_hash() for fp in fps]
+    origins = [input_origin(fp) for fp in fps]
     lineage = {"op": _op, "parents": hashes, "weights": [float(x) for x in w],
-               **(_extra or {})}
+               **(_extra or {}), "origins": json_safe(origins)}
     config = {"mode": _op, "weights": [float(x) for x in w], "components": hashes,
               "seed": int(seed), "n_sample": int(n_sample),
               "max_pairs": base.provenance.config.get("max_pairs", 200)}
@@ -1274,8 +1586,9 @@ def merge(fps: Sequence[Fingerprint], weights: Sequence[float] | None = None, *,
                            "probability equal to its weight (not parameter interpolation)",
             weights=[float(x) for x in w],
             components=[{"index": k, "dataset": fp.manifest.dataset.name, "hash": h,
-                         "source_records": fp.manifest.dataset.source_records}
-                        for k, (fp, h) in enumerate(zip(fps, hashes))]),
+                         "source_records": fp.manifest.dataset.source_records,
+                         "origin": json_safe(o)}
+                        for k, (fp, h, o) in enumerate(zip(fps, hashes, origins))]),
     )
     manifest.constraints.confirmed = constraints
     manifest.diagnostics["merge_dropped_constraints"] = json_safe(dropped)
@@ -1285,7 +1598,8 @@ def merge(fps: Sequence[Fingerprint], weights: Sequence[float] | None = None, *,
             "shared": [Structure.formula(t) for t in top.transforms],
             "measured": {str(k): v for k, v in sorted(measured.items())}})
     draft = untargeted(manifest, store, {"scenario": {"op": _op, "notes": notes}})
-    shares = _verify_shares(draft, w, seed=seed, n=max(int(n_sample), 2000), op=_op)
+    shares = _verify_shares(draft, w, seed=seed, n=min(max(int(n_sample), 2000), 20_000),
+                            op=_op)
     manifest.diagnostics["merge_component_shares"] = json_safe(shares)
     draft = untargeted(manifest, store, {"scenario": {"op": _op, "notes": notes}})
     gen_seed = sample_seed(seed, _op)
@@ -1325,7 +1639,7 @@ def component_proportions(fp: Fingerprint, n: int, seed: int = 0) -> np.ndarray:
     from ectype.rng import stream
 
     spec = fp.manifest.model.joint
-    if spec is None or spec.kind != MixtureOfFingerprints.kind:
+    if spec is None or spec.kind not in MIXTURE_KINDS:
         raise ScenarioError("not a merged fingerprint")
     joint = MixtureOfFingerprints.from_spec(spec, fp.arrays)
     labels = joint.component_labels(int(n), stream(seed, "scenario", "proportions"))
@@ -1386,7 +1700,7 @@ def extrapolate(fp: Fingerprint, *, seed: int = 0, **request: Any) -> Extrapolat
                                model_kind=str(section.get("kind")), assumptions=assumptions)
 
 
-__all__ = ["SHARE_TOLERANCE", "DiscreteMixtureMarginal", "ExtrapolationResult", "MixtureMarginal",
-           "MixtureOfFingerprints", "component_proportions", "extrapolate", "generate_merged",
+__all__ = ["MIXTURE_KINDS", "SHARE_TOLERANCE", "DiscreteMixtureMarginal", "ExtrapolationResult",
+           "MixtureMarginal", "MixtureOfFingerprints", "StructuredMixture", "component_proportions", "extrapolate", "generate_merged",
            "interpolate", "measured_marginal", "merge", "mixture_spec", "shared_transforms",
            "support_grid"]

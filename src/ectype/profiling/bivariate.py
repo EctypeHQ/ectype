@@ -16,6 +16,9 @@ to at most ``max_rows`` rows (default 20000).
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from itertools import combinations
 from typing import Any
 
@@ -51,6 +54,23 @@ def _measure_for(a: ColumnSchema, b: ColumnSchema) -> str | None:
     return None
 
 
+_CACHE: ContextVar[dict[tuple[Any, ...], dict[str, Any]] | None] = ContextVar(
+    "ectype_association_cache", default=None)
+
+
+@contextmanager
+def association_cache() -> Iterator[None]:
+    """Within the block, :func:`association_matrix` computes the strength of a pair of
+    columns once per frame, seed and row cap, however many times it is asked (the fit asks
+    twice: for the target pairs and for its diagnostics). Results are identical with or
+    without the cache."""
+    token = _CACHE.set({})
+    try:
+        yield
+    finally:
+        _CACHE.reset(token)
+
+
 def association_matrix(df: pl.DataFrame, columns: list[ColumnSchema],
                        policy: DisclosurePolicySpec | str | None = None, *,
                        max_pairs: int = 200, max_rows: int = 20_000, seed: int = 0
@@ -65,6 +85,15 @@ def association_matrix(df: pl.DataFrame, columns: list[ColumnSchema],
          "diagnostics": {"n_rows_used", "n_pairs", "threshold", "skipped_columns", ...}}
     """
     pol = resolve_policy(policy)
+    cache = _CACHE.get()
+    memo: dict[str, Any] = {"df": df, "strength": {}, "num": {}, "cat": {}}
+    if cache is not None:
+        key = (id(df), df.height, int(seed), int(max_rows), pol.model_dump_json())
+        hit = cache.get(key)
+        if hit is not None and hit["df"] is df:
+            memo = hit
+        else:
+            cache[key] = memo
     usable = [c for c in columns if is_numeric_like(c) or is_category(c)]
     skipped = [c.name for c in columns if c not in usable]
     if df.height > max_rows:
@@ -78,11 +107,16 @@ def association_matrix(df: pl.DataFrame, columns: list[ColumnSchema],
     num: dict[str, np.ndarray] = {}
     cat: dict[str, tuple[np.ndarray, int]] = {}
     for c in usable:
+        ck = (c.name, c.logical_type)
         if is_numeric_like(c):
-            num[c.name] = numeric_values(sub[c.name], c)
+            if ck not in memo["num"]:
+                memo["num"][ck] = numeric_values(sub[c.name], c)
+            num[c.name] = memo["num"][ck]
         if c.logical_type in (LogicalType.CATEGORICAL, LogicalType.BOOLEAN):
-            labels, codes, _ = category_codes_from_data(sub[c.name], pol)
-            cat[c.name] = (codes, len(labels))
+            if ck not in memo["cat"]:
+                labels, codes, _ = category_codes_from_data(sub[c.name], pol)
+                memo["cat"][ck] = (codes, len(labels))
+            cat[c.name] = memo["cat"][ck]
 
     names = [c.name for c in usable]
     pos = {nm: i for i, nm in enumerate(names)}
@@ -92,7 +126,10 @@ def association_matrix(df: pl.DataFrame, columns: list[ColumnSchema],
         m = _measure_for(a, b)
         if m is None:
             continue
-        if m == "spearman":
+        pk = (a.name, a.logical_type, b.name, b.logical_type)
+        if pk in memo["strength"]:
+            s = memo["strength"][pk]
+        elif m == "spearman":
             s = abs(spearman(num[a.name], num[b.name]))
         elif m == "cramers_v":
             ca, ka = cat[a.name]
@@ -106,8 +143,10 @@ def association_matrix(df: pl.DataFrame, columns: list[ColumnSchema],
             y = num[ncol.name]
             ok = np.isfinite(codes) & np.isfinite(y)
             s = correlation_ratio(codes[ok].astype(np.int64), y[ok], k, bias_correct=True)
-        s = float(np.clip(s if np.isfinite(s) else 0.0, 0.0, 1.0))
-        s = coarsen(s, pol)
+        if pk not in memo["strength"]:
+            s = float(np.clip(s if np.isfinite(s) else 0.0, 0.0, 1.0))
+            s = coarsen(s, pol)
+            memo["strength"][pk] = s
         mat[pos[a.name], pos[b.name]] = mat[pos[b.name], pos[a.name]] = s
         pairs.append({"columns": [a.name, b.name], "measure": m, "strength": s})
 

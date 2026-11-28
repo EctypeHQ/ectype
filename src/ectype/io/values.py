@@ -45,10 +45,10 @@ def category_codes(s: pl.Series, categories: np.ndarray) -> np.ndarray:
     cats = [str(c) for c in categories]
     lookup = {c: float(i) for i, c in enumerate(cats)}
     other = lookup.get(OTHER, np.nan)
-    raw = category_labels(s).to_list()
-    out = np.empty(len(raw), dtype=np.float64)
-    for i, v in enumerate(raw):
-        out[i] = np.nan if v is None else lookup.get(v, other)
+    labels = category_labels(s)
+    out = labels.replace_strict(lookup, default=other, return_dtype=pl.Float64) \
+        .to_numpy().astype(np.float64)
+    out[labels.is_null().to_numpy()] = np.nan    # (a null takes no default)
     return out
 
 
@@ -93,6 +93,87 @@ def as_boolean(s: pl.Series) -> pl.Series:
 NUMERIC_PARSE_PREFIX = "numeric_parse"
 
 
+#: ``ColumnSchema.pattern`` of a date written as a whole number ``YYYYMMDD`` (ADR-0022): the
+#: column is a ``datetime`` date whose source dtype is a number
+DATE_NUMBER_PATTERN = "%Y%m%d"
+
+
+def is_date_number_column(col: ColumnSchema) -> bool:
+    """A date column written as whole numbers ``YYYYMMDD`` (ADR-0022)."""
+    return (col.logical_type == LogicalType.DATETIME and col.pattern == DATE_NUMBER_PATTERN
+            and not col.physical_dtype.startswith(("String", "Utf8", "Date", "Datetime")))
+
+
+def date_number_days(values: np.ndarray) -> np.ndarray:
+    """Days since 1970-01-01 of ``YYYYMMDD`` numbers; NaN for a value that is not a valid
+    date (or not finite)."""
+    v = np.asarray(values, dtype=np.float64)
+    out = np.full(v.shape, np.nan)
+    ok = np.isfinite(v) & (v >= 0) & (v < 1e8)
+    ok[ok] = v[ok] == np.rint(v[ok])
+    if not ok.any():
+        return out
+    s = pl.Series(np.rint(v[ok]).astype(np.int64)).cast(pl.String).str.to_date(
+        DATE_NUMBER_PATTERN, strict=False)
+    out[ok] = s.cast(pl.Int32).cast(pl.Float64).fill_null(np.nan).to_numpy()
+    return out
+
+
+def days_date_number(days: np.ndarray) -> np.ndarray:
+    """``YYYYMMDD`` numbers of whole days since 1970-01-01 (NaN stays NaN)."""
+    d = np.asarray(days, dtype=np.float64)
+    out = np.full(d.shape, np.nan)
+    ok = np.isfinite(d)
+    if ok.any():
+        s = pl.Series(np.rint(d[ok]).astype(np.int64)).cast(pl.Int32).cast(pl.Date)
+        out[ok] = (s.dt.year().cast(pl.Int64) * 10_000 + s.dt.month().cast(pl.Int64) * 100
+                   + s.dt.day().cast(pl.Int64)).cast(pl.Float64).to_numpy()
+    return out
+
+
+#: separates the parse rule of a numeric-string ``pattern`` from its written form (ADR-0022):
+#: ``numeric_parse;w=12;d=0:1,1:1,3:0;na=-`` is the rule ``numeric_parse`` with values right-
+#: aligned to 12 characters (``w=-12``: left-aligned), written with 1 decimal in the decades
+#: [1, 10) and [10, 100) and none from 1000 on, and missing values written as ``-``. A reader
+#: that knows only the rule writes the numbers its own way.
+STYLE_SEPARATOR = ";"
+#: decade key of the value zero in the ``d=`` list
+ZERO_DECADE = -99
+
+
+def numeric_rule(pattern: str | None) -> str | None:
+    """The parse rule of a numeric-string pattern, without its written form."""
+    return None if pattern is None else str(pattern).split(STYLE_SEPARATOR, 1)[0]
+
+
+def numeric_style(pattern: str | None) -> tuple[int, dict[int, int], str | None]:
+    """``(width, decimals by decade, NA token)`` of a numeric-string pattern: width 0 when
+    values are not padded (negative: left-aligned), an empty map when no decade has a form of
+    its own, ``None`` when missing values are written as nulls. Unknown parts are ignored."""
+    width, decimals, na = 0, {}, None
+    for part in str(pattern or "").split(STYLE_SEPARATOR)[1:]:
+        key, _, val = part.partition("=")
+        try:
+            if key == "w":
+                width = int(val)
+            elif key == "d":
+                decimals = {int(b): int(d) for b, d in
+                            (item.split(":") for item in val.split(",") if item)}
+            elif key == "na":
+                na = val
+        except ValueError:
+            continue
+    return width, decimals, na
+
+
+def decade_of(x: np.ndarray) -> np.ndarray:
+    """Decade of each value: ``floor(log10 |x|)``, ``ZERO_DECADE`` for zero."""
+    a = np.abs(np.asarray(x, dtype=np.float64))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        d = np.floor(np.log10(np.where(a > 0, a, 1.0)))
+    return np.where(a > 0, d, ZERO_DECADE).astype(np.int64)
+
+
 def _is_numeric_string(col: ColumnSchema) -> bool:
     return col.logical_type in (LogicalType.CONTINUOUS, LogicalType.DISCRETE)         and bool(col.pattern) and str(col.pattern).startswith(NUMERIC_PARSE_PREFIX)
 
@@ -103,17 +184,28 @@ def _numeric_strings(name: str, vals: np.ndarray, null: np.ndarray, col: ColumnS
     other values with the source's detected number of decimals (``col.decimals``; positional
     notation without trailing zeros when unknown), a ``%`` suffix for the ``numeric_parse:%``
     pattern, nulls as null."""
-    suffix = "%" if str(col.pattern).endswith(":%") else ""
+    suffix = "%" if str(numeric_rule(col.pattern)).endswith(":%") else ""
+    width, by_decade, na = numeric_style(col.pattern)
+    decade = decade_of(np.where(np.isfinite(vals), vals, 0.0)) if by_decade else None
     out: list[str | None] = []
-    for x, m in zip(vals, null):
+    for i, (x, m) in enumerate(zip(vals, null)):
         if m or not np.isfinite(x):
-            out.append(None)
+            out.append(na)
+            continue
+        if decade is not None and int(decade[i]) in by_decade:
+            text = f"{float(x):.{by_decade[int(decade[i])]}f}"
         elif col.integer_valued:
-            out.append(f"{int(x)}{suffix}")
+            text = f"{int(x)}"
         elif col.decimals is not None:
-            out.append(f"{float(x):.{int(col.decimals)}f}{suffix}")
+            text = f"{float(x):.{int(col.decimals)}f}"
         else:
-            out.append(np.format_float_positional(float(x), trim="-") + suffix)
+            text = np.format_float_positional(float(x), trim="-")
+        text += suffix
+        out.append(text.rjust(width) if width > 0 else text.ljust(-width) if width < 0
+                   else text)
+    if na is not None:
+        na_text = na.rjust(width) if width > 0 else na.ljust(-width) if width < 0 else na
+        out = [na_text if (m or not np.isfinite(x)) else t for t, x, m in zip(out, vals, null)]
     return pl.Series(name, out, dtype=pl.String)
 
 
@@ -134,6 +226,10 @@ def column_to_values(s: pl.Series, col: ColumnSchema,
             raise ValueError(f"categories required to encode column {col.name!r}")
         return category_codes(s, categories)
     if lt == LogicalType.DATETIME:
+        if (col.pattern == DATE_NUMBER_PATTERN
+                and (s.dtype.is_numeric() or s.dtype == pl.String)):
+            num = s.cast(pl.Float64, strict=False).fill_null(np.nan).to_numpy()
+            return date_number_days(num)
         if s.dtype == pl.Date:
             return s.cast(pl.Int32).cast(pl.Float64).fill_null(np.nan).to_numpy()
         if isinstance(s.dtype, pl.Datetime):
@@ -220,6 +316,9 @@ def values_to_column(v: np.ndarray, col: ColumnSchema,
         num = s.cast(pl.Float64, strict=False) if target.is_numeric() else s
         return num.cast(target, strict=False)
     if lt == LogicalType.DATETIME:
+        if is_date_number_column(col):
+            num = pl.Series(name, days_date_number(np.where(null, np.nan, v))).fill_nan(None)
+            return num.cast(_target_dtype(col), strict=False)
         if col.is_date or col.datetime_unit == "d":
             ints = np.where(null, 0, np.rint(v)).astype(np.int64)
             s = pl.Series(name, ints).cast(pl.Int32).cast(pl.Date)

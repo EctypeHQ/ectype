@@ -208,9 +208,54 @@ def test_soft_suggestion_records_violations():
 
 
 def test_max_candidates_limits_screening(planted_result):
-    df, cols, _, _ = planted_result
+    """Beyond the budget only orderings and identities are still looked at (all at once, on
+    a row sample), and every candidate that look considered counts in the multiplicity."""
+    df, cols, full, _ = planted_result
     sugg = suggest_constraints(df, cols, "standard", max_candidates=40)
-    assert all(s.candidates_screened <= 40 for s in sugg)
+    fams = {s.family for s in sugg}
+    assert fams <= {"bound", "ordering", "identity"}       # nullability etc. not reached
+    by = _by_expr(sugg)
+    assert "start <= end" in by
+    assert "abs(total - qty * price) <= 0.01" in by
+    m = sugg[0].candidates_screened
+    assert all(s.candidates_screened == m for s in sugg)
+    assert 40 < m <= max(s.candidates_screened for s in full)
+
+
+def test_beyond_budget_finds_what_a_wide_table_hides():
+    """A wide table: the ordering and the sum sit in the last columns, after hundreds of
+    pairs of unrelated ones. The budget alone never reaches them."""
+    r = np.random.default_rng(3)
+    n = 3000
+    d: dict[str, object] = {f"u{i:02d}": r.normal(0, 1, n).round(3) for i in range(60)}
+    a = r.integers(0, 500, n)
+    b = r.integers(0, 500, n)
+    d["part_a"], d["part_b"], d["whole"] = a, b, a + b
+    lo = r.gamma(2.0, 10.0, n).round(1)
+    d["low"], d["high"] = lo, (lo + r.gamma(1.0, 5.0, n)).round(1)
+    df = pl.DataFrame(d)
+    cols = profile_structure(df, policy="standard")
+    sugg = suggest_constraints(df, cols, "standard", limit=None)
+    exprs = {s.expression for s in sugg}
+    assert "low <= high" in exprs or "low < high" in exprs
+    assert any("whole" in e and "part_a" in e and "part_b" in e for e in exprs)
+    # the budget was spent: without the look neither is found
+    import ectype.profiling.constraints as C
+    orig = C._beyond_budget
+    try:
+        C._beyond_budget = lambda *a, **k: ([], 0, 0)    # type: ignore[assignment]
+        none = {s.expression for s in suggest_constraints(df, cols, "standard", limit=None)}
+    finally:
+        C._beyond_budget = orig
+    assert not any("whole" in e for e in none)
+    assert "low <= high" not in none and "low < high" not in none
+
+
+def test_limit_keeps_the_strongest(planted_result):
+    df, cols, full, _ = planted_result
+    every = suggest_constraints(df, cols, "standard", seed=0, limit=None)
+    assert [s.id for s in every[:len(full)]] == [s.id for s in full]
+    assert len(every) >= len(full)
 
 
 def test_confirm_constraint_on_output(planted_result):

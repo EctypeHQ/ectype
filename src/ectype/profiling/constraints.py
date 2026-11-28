@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import combinations, permutations
@@ -91,6 +91,13 @@ MAX_FD_LEVELS = 1000
 BOUND_BAND_FRACTION = 0.1            # band width as a fraction of the 10-90 % spread
 BOUND_TAIL_MIN_K = 10                # the bound tail model uses the max(10, sqrt(n)) nearest values
 UNIQUE_MIN_ROWS = 50
+# beyond the candidate budget (``_beyond_budget``): the sample of the vectorised look, the
+# rows above the soft rate it lets an ordering break on, the sample of the identity look,
+# and the most candidates it hands to the full check
+PRESCREEN_ROWS = 2000
+PRESCREEN_SLACK = 2
+PRESCREEN_IDENTITY_ROWS = 16
+MAX_PRESCREENED = 20_000
 
 _RELATIONAL_ROLES = (Role.FEATURE, Role.DERIVED)
 _FAMILY_ORDER = {"identity": 0, "ordering": 1, "nullability": 2, "bound": 3, "fd": 4, "unique": 5}
@@ -132,6 +139,8 @@ class _Ctx:
     cats: dict[str, tuple[np.ndarray, list[str]]]   # name -> (codes with -1 for null, labels)
     nulls: dict[str, np.ndarray]
     soft_max: int
+    #: :func:`_scale` of each numeric column, computed once (an identity check needs three)
+    scales: dict[str, float] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -201,8 +210,8 @@ def _prepare(df: pl.DataFrame, columns: list[ColumnSchema], policy: DisclosurePo
             uniq = labels.drop_nulls().unique().sort().to_list()
             if 2 <= len(uniq) <= MAX_FD_LEVELS:
                 lookup = {u: i for i, u in enumerate(uniq)}
-                codes = np.array([-1 if x is None else lookup[x] for x in labels.to_list()],
-                                 dtype=np.int64)
+                codes = labels.replace_strict(lookup, return_dtype=pl.Int64).fill_null(-1) \
+                    .to_numpy().astype(np.int64)
                 cats[name] = (codes, [str(u) for u in uniq])
     return _Ctx(df=df, n=n, policy=policy, seed=seed, by_name=by_name, nums=nums, cats=cats,
                 nulls=nulls, soft_max=_allowed_violations(n))
@@ -221,21 +230,36 @@ def _ordering(ctx: _Ctx, a: str, b: str) -> list[_Raw]:
     if n < MIN_SUPPORT:
         return []
     x, y = x[ok], y[ok]
-    rng = stream(ctx.seed, "constraints", "ordering", a, b)
-    perms = [y[rng.permutation(n)] for _ in range(N_SHUFFLES)]
+    # Every value is finite here, so ``y > x`` is ``not x >= y``: two passes count all four
+    # comparisons, and the shuffles are drawn only when a direction holds (they come from
+    # this pair's own stream, so leaving them out changes nothing else).
+    x_gt = int(np.count_nonzero(x > y))
+    x_ge = int(np.count_nonzero(x >= y))
+    counts = {"x": (x_gt, x_ge), "y": (n - x_ge, n - x_gt)}
+    shuffled: list[tuple[int, int]] = []
+
+    def shuffles() -> tuple[int, int]:
+        """``sum(x > p)`` and ``sum(x >= p)`` over the shuffles ``p`` of ``y``."""
+        if not shuffled:
+            rng = stream(ctx.seed, "constraints", "ordering", a, b)
+            perms = [y[rng.permutation(n)] for _ in range(N_SHUFFLES)]
+            shuffled.append((sum(int(np.count_nonzero(x > p)) for p in perms),
+                             sum(int(np.count_nonzero(x >= p)) for p in perms)))
+        return shuffled[0]
+
     trials = n * N_SHUFFLES
     out: list[_Raw] = []
-    for lo, hi, lo_name, hi_name in ((x, y, a, b), (y, x, b, a)):
-        gt = int(np.sum(lo > hi))
-        ge = int(np.sum(lo >= hi))
+    for lo_name, hi_name, side in ((a, b, "x"), (b, a, "y")):
+        gt, ge = counts[side]
         if gt > ctx.soft_max:
             continue
-        if lo is x:
-            p_gt = _rate(sum(int(np.sum(x > p)) for p in perms), trials)
-            p_ge = _rate(sum(int(np.sum(x >= p)) for p in perms), trials)
+        s_gt, s_ge = shuffles()
+        if side == "x":
+            p_gt = _rate(s_gt, trials)
+            p_ge = _rate(s_ge, trials)
         else:
-            p_gt = _rate(sum(int(np.sum(p > x)) for p in perms), trials)
-            p_ge = _rate(sum(int(np.sum(p >= x)) for p in perms), trials)
+            p_gt = _rate(trials - s_ge, trials)
+            p_ge = _rate(trials - s_gt, trials)
         if ge <= ctx.soft_max:
             op, v, p0 = "<", ge, p_ge
         else:
@@ -352,9 +376,15 @@ def _identity_node(op: str, c: str, a: str, b: str, mode: str, atol: float, rtol
     return Binary("<=", diff, tol)
 
 
+def _col_scale(ctx: _Ctx, name: str) -> float:
+    if name not in ctx.scales:
+        ctx.scales[name] = _scale(ctx.nums[name].values)
+    return ctx.scales[name]
+
+
 def _identity(ctx: _Ctx, op: str, c: str, a: str, b: str, screen_idx: np.ndarray) -> list[_Raw]:
     nc, na, nb = ctx.nums[c], ctx.nums[a], ctx.nums[b]
-    sc, sa, sb = _scale(nc.values), _scale(na.values), _scale(nb.values)
+    sc, sa, sb = _col_scale(ctx, c), _col_scale(ctx, a), _col_scale(ctx, b)
     if min(sc, sa, sb) <= 0:
         return []
     if op == "+":
@@ -545,8 +575,36 @@ def _label(conf: float) -> str:
     return "low"
 
 
-def _tasks(ctx: _Ctx, seed: int) -> list[tuple[int, Callable[[], list[_Raw]]]]:
-    """Candidate tasks in priority order as (number of candidates, thunk)."""
+class _IdentityTasks:
+    """The identity candidates ``c == a op b`` over the numeric columns, the last family of
+    :func:`_tasks`, enumerated lazily (a table of 280 numeric columns has 21 million of them,
+    and building them all took most of the time of a wide table's suggestions). Iterating
+    gives the tasks in the order the list used to hold them."""
+
+    def __init__(self, ctx: _Ctx, names: list[str], screen_idx: np.ndarray) -> None:
+        self.ctx, self.names, self.screen_idx = ctx, names, screen_idx
+
+    def __len__(self) -> int:
+        n = len(self.names)
+        return 6 * (n * (n - 1) * (n - 2) // 6)
+
+    def keys(self) -> Iterator[tuple[str, str, str, str]]:
+        """``(op, c, a, b)`` in task order."""
+        for trio in combinations(self.names, 3):
+            for c in trio:
+                a, b = (t for t in trio if t != c)
+                for op in ("+", "*"):
+                    yield op, c, a, b
+
+    def __iter__(self) -> Iterator[tuple[int, Callable[[], list[_Raw]]]]:
+        for op, c, a, b in self.keys():
+            yield 1, partial(_identity, self.ctx, op, c, a, b, self.screen_idx)
+
+
+def _tasks(ctx: _Ctx, seed: int) -> tuple[list[tuple[int, Callable[[], list[_Raw]]]],
+                                          _IdentityTasks | None]:
+    """Candidate tasks in priority order as (number of candidates, thunk): every family but
+    the identities as a list, and the identities, which come last, lazily (or None)."""
     tasks: list[tuple[int, Callable[[], list[_Raw]]]] = []
     num_names = [k for k, v in ctx.nums.items() if v.kind == "num"]
     names = list(ctx.nums)
@@ -580,28 +638,167 @@ def _tasks(ctx: _Ctx, seed: int) -> list[tuple[int, Callable[[], list[_Raw]]]]:
     for name in ctx.nulls:
         tasks.append((1, partial(_unique, ctx, name)))
     # identities (last: the most numerous family)
+    idents = None
     if num_names and ctx.n > 0:
         rng = stream(seed, "constraints", "identity_screen")
         k = min(ctx.n, IDENTITY_SCREEN_ROWS)
         screen_idx = np.sort(rng.choice(ctx.n, size=k, replace=False))
-        for trio in combinations(num_names, 3):
-            for c in trio:
-                a, b = (t for t in trio if t != c)
-                for op in ("+", "*"):
-                    tasks.append((1, partial(_identity, ctx, op, c, a, b, screen_idx)))
-    return tasks
+        idents = _IdentityTasks(ctx, num_names, screen_idx)
+    return tasks, idents
+
+
+def _prescreen_rows(ctx: _Ctx, seed: int, k: int) -> np.ndarray:
+    rng = stream(seed, "constraints", "prescreen")
+    return np.sort(rng.choice(ctx.n, size=min(ctx.n, k), replace=False))
+
+
+def _orderings_that_may_hold(ctx: _Ctx, pairs: list[tuple[str, str]], seed: int
+                             ) -> list[tuple[str, str]]:
+    """The pairs of ``pairs`` whose ordering, in one direction or the other, breaks on at
+    most ``PRESCREEN_SLACK`` more rows of a :data:`PRESCREEN_ROWS` sample than the soft rate
+    allows (rows with both values present; at least ``MIN_SUPPORT`` of them, or the pair is
+    kept for the full check). A vectorised look at every pair: the full test
+    (:func:`_ordering`) runs only on these."""
+    if not pairs:
+        return []
+    idx = _prescreen_rows(ctx, seed, PRESCREEN_ROWS)
+    names = sorted({x for p in pairs for x in p})
+    pos = {c: i for i, c in enumerate(names)}
+    X = np.column_stack([ctx.nums[c].values[idx] for c in names])
+    ok = np.isfinite(X)
+    allow = _allowed_violations(len(idx)) + PRESCREEN_SLACK
+    keep: list[tuple[str, str]] = []
+    by_first: dict[str, list[str]] = {}
+    for a, b in pairs:
+        by_first.setdefault(a, []).append(b)
+    for a, partners in by_first.items():
+        i = pos[a]
+        js = np.array([pos[b] for b in partners], dtype=np.int64)
+        both = ok[:, [i]] & ok[:, js]
+        with np.errstate(invalid="ignore"):
+            gt = ((X[:, [i]] > X[:, js]) & both).sum(axis=0)
+            lt = ((X[:, [i]] < X[:, js]) & both).sum(axis=0)
+        n = both.sum(axis=0)
+        hold = (n < MIN_SUPPORT) | (gt <= allow) | (lt <= allow)
+        keep += [(a, partners[t]) for t in np.flatnonzero(hold)]
+    return keep
+
+
+def _identities_that_may_hold(ctx: _Ctx, idents: _IdentityTasks,
+                              done: set[tuple[str, str, str, str]], seed: int
+                              ) -> list[tuple[str, str, str, str]]:
+    """The candidates ``(op, c, a, b)`` of ``wanted`` (``c == a op b``) that hold, within a
+    tolerance looser than any of :func:`_identity_tolerance`, on all but one of the
+    complete rows of a :data:`PRESCREEN_IDENTITY_ROWS` sample (at least half of them complete).
+    One pass over every pair ``(a, b)`` against every column ``c``: the per-candidate check
+    (:func:`_identity`) runs only on what passes. The candidates are those of ``idents`` that
+    are not in ``done`` (screened within the budget)."""
+    order = {c: i for i, c in enumerate(idents.names)}
+
+    def wanted(key: tuple[str, str, str, str]) -> bool:
+        _, c, a, b = key
+        return (len({a, b, c}) == 3 and order[a] < order[b] and key not in done)
+
+    names = sorted(idents.names)
+    idx = _prescreen_rows(ctx, seed, PRESCREEN_IDENTITY_ROWS)
+    X = np.column_stack([ctx.nums[c].values[idx] for c in names])
+    ok = np.isfinite(X)
+    def unit(c: str) -> float:
+        dec = ctx.nums[c].col.decimals
+        return 10.0 ** -int(dec) if dec is not None and 0 <= int(dec) <= 12 else 0.0
+
+    atol = np.array([unit(c) for c in names])
+    need = max(len(idx) // 2, 1)
+    found: list[tuple[str, str, str, str]] = []
+    p = len(names)
+    for i in range(p):
+        js = np.arange(i + 1, p)
+        if js.size == 0:
+            continue
+        for op in ("+", "*"):
+            with np.errstate(all="ignore"):
+                f = X[:, [i]] + X[:, js] if op == "+" else X[:, [i]] * X[:, js]
+                okf = ok[:, [i]] & ok[:, js]
+                # (rows, pairs, columns): does c equal a op b on this row?
+                diff = np.abs(f[:, :, None] - X[:, None, :])
+                tol = atol[None, None, :] + 1e-6 * np.abs(X[:, None, :]) + 1e-9
+                both = okf[:, :, None] & ok[:, None, :]
+                bad = ((diff > tol) & both).sum(axis=0)
+                n = both.sum(axis=0)
+            hits = np.argwhere((n >= need) & (bad <= 1))
+            for t, c in hits:
+                j = int(js[t])
+                if c == i or c == j:
+                    continue
+                a, b, cc = names[i], names[j], names[c]
+                for key in ((op, cc, a, b), (op, cc, b, a)):
+                    if wanted(key):
+                        found.append(key)
+                        break
+    return found
+
+
+def _beyond_budget(ctx: _Ctx, rest: list[tuple[int, Callable[[], list[_Raw]]]], seed: int,
+                   idents: _IdentityTasks | None = None,
+                   done: set[tuple[str, str, str, str]] | None = None
+                   ) -> tuple[list[_Raw], int, int]:
+    """The orderings and identities among ``rest``, the tasks the candidate budget did not
+    reach, that a vectorised look on a row sample does not rule out, checked in full (at
+    most :data:`MAX_PRESCREENED` of them). Returns their results, the number of candidates
+    the look considered (they count towards the Bonferroni multiplicity: each was tested),
+    and the number checked in full. Other families stay unscreened, as before."""
+    orders: list[tuple[str, str]] = []
+    considered = 0
+    for cost, thunk in rest:
+        fn = getattr(thunk, "func", None)
+        args: tuple[Any, ...] = tuple(getattr(thunk, "args", ()))
+        if fn is _ordering:
+            orders.append((args[1], args[2]))
+            considered += cost
+    done = done or set()
+    n_idents = (len(idents) - len(done)) if idents is not None else 0
+    considered += n_idents
+    if not orders and not n_idents:
+        return [], 0, 0
+    keep_o = _orderings_that_may_hold(ctx, orders, seed)
+    keep_i = (_identities_that_may_hold(ctx, idents, done, seed)
+              if idents is not None and n_idents else [])
+    # the identity's own screen rows, as :func:`_tasks` draws them
+    rng = stream(seed, "constraints", "identity_screen")
+    k = min(ctx.n, IDENTITY_SCREEN_ROWS)
+    screen_idx = np.sort(rng.choice(ctx.n, size=k, replace=False))
+    out: list[_Raw] = []
+    checked = 0
+    for a, b in keep_o:
+        if checked >= MAX_PRESCREENED:
+            break
+        out.extend(_ordering(ctx, a, b))
+        checked += 1
+    for op, c, a, b in keep_i:
+        if checked >= MAX_PRESCREENED:
+            break
+        out.extend(_identity(ctx, op, c, a, b, screen_idx))
+        checked += 1
+    return out, considered, checked
 
 
 def suggest_constraints(df: pl.DataFrame, columns: list[ColumnSchema],
                         policy: DisclosurePolicySpec | str | None = None, *,
                         max_candidates: int = 5000, seed: int = 0,
-                        min_confidence: float = MIN_CONFIDENCE) -> list[SuggestedConstraint]:
+                        min_confidence: float = MIN_CONFIDENCE,
+                        limit: int | None = MAX_SUGGESTIONS) -> list[SuggestedConstraint]:
     """Screen candidate constraints and return confirmable suggestions.
 
-    Returns at most :data:`MAX_SUGGESTIONS` suggestions sorted by confidence (descending), each
-    with support, violations, the number of candidates screened (the Bonferroni multiplicity)
-    and a confidence in [0, 1]. Every expression type-checks against ``columns``. Suggestions
-    are never binding; see ``Fingerprint.confirm_constraint``.
+    Returns at most ``limit`` suggestions (:data:`MAX_SUGGESTIONS`; ``None``: all) sorted by
+    confidence (descending), each with support, violations, the number of candidates screened
+    (the Bonferroni multiplicity) and a confidence in [0, 1]. Every expression type-checks
+    against ``columns``. Suggestions are never binding; see ``Fingerprint.confirm_constraint``.
+
+    The candidates are screened in a fixed order of families until ``max_candidates`` have
+    been. On a wide table that budget is spent before the later orderings and every identity
+    are reached; those are then looked at all at once on a row sample, and the ones the
+    sample does not rule out are screened in full (:func:`_beyond_budget`). On a table within
+    the budget nothing of that runs.
     """
     if isinstance(df, pl.LazyFrame):
         df = df.collect()
@@ -612,11 +809,28 @@ def suggest_constraints(df: pl.DataFrame, columns: list[ColumnSchema],
 
     screened = 0
     raws: list[_Raw] = []
-    for cost, thunk in _tasks(ctx, seed):
+    tasks, idents = _tasks(ctx, seed)
+    stopped = False
+    for i, (cost, thunk) in enumerate(tasks):
         if screened + cost > max_candidates:
+            extra, considered, _ = _beyond_budget(ctx, tasks[i:], seed, idents, set())
+            raws.extend(extra)
+            screened += considered
+            stopped = True
             break
         screened += cost
         raws.extend(thunk())
+    if not stopped and idents is not None:
+        done: set[tuple[str, str, str, str]] = set()
+        for key in idents.keys():
+            if screened + 1 > max_candidates:
+                extra, considered, _ = _beyond_budget(ctx, [], seed, idents, done)
+                raws.extend(extra)
+                screened += considered
+                break
+            screened += 1
+            done.add(key)
+            raws.extend(_identity(ctx, *key, idents.screen_idx))
     m = max(screened, 1)
     schema_map = {c.name: c for c in columns}
 
@@ -656,6 +870,6 @@ def suggest_constraints(df: pl.DataFrame, columns: list[ColumnSchema],
             continue
         seen.add(sc.id)
         result.append(sc)
-        if len(result) >= MAX_SUGGESTIONS:
+        if limit is not None and len(result) >= limit:
             break
     return result

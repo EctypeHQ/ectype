@@ -155,7 +155,13 @@ pass. The verdict corrects for that, while the per-target `passed` flags keep th
    sampling noise is the stored noise floor rescaled to the source and synthetic row counts,
    and the distance is compared with a calibrated normal approximation of that noise (the same
    rule as [drift comparison](07-drift.md#the-decision-rule)). One whole unit of a lumpy
-   statistic, such as the 1% quantile of an integer column, is discounted first. So is the
+   statistic, such as the 1% quantile of an integer column, is discounted first. For a
+   column of whole numbers (counts, whole amounts, dates), the 1% or 99% point is discounted
+   one unit only when the move is a step of the distribution: the share of the validated
+   rows at or below the lower of the two values is within three standard errors of 1% (or
+   99%), so that two samples of one population can give either value. A 99% point of 3
+   generated as 4 because the rows have more large values is tested in full, even though
+   one unit is a third of that column's range. So is the
    difference that the correlation ratio and Cramér's V are expected to show between the two
    row counts: on unrelated columns they read about `sqrt(levels / rows)` (levels: the number
    of categories minus one), not zero, so a 5,000-row source and a million generated rows
@@ -224,6 +230,7 @@ lenient False 3
 | `include_multivariate` | `True` | Run the energy-distance and classifier tests in the holdout section. Turn off to save time. |
 | `expected_rows` | `None` | Fail the structural check if the row count differs. |
 | `sensitivity` | `"standard"` | False-discovery rate of the sealed verdict (see above). |
+| `output` | `"auto"` | `"table"` validates rows of the table model, `"panel"` time-ordered panel output (see [Panel output](#panel-output)); `"auto"` decides from the columns. |
 
 ## The HTML report
 
@@ -291,6 +298,43 @@ the column's share of empty cells, and its notes say so. The summary lists the r
 The holdout section is informational and never changes `report.passed`. Compare its pass rate
 with the sealed pass rate: if sealed passes and holdout fails, the sample was too small or
 unrepresentative for the fingerprint to generalize.
+
+## Panel output
+
+Time-ordered output of a panel fingerprint (`generate_temporal`, `ectype timeseries`) has only
+the entity, the time and the value columns, so the table's targets do not apply to it.
+`validate` recognises it: when the frame has exactly the panel's columns (and, if those are
+also all of the table's columns, one row per entity and period), it validates the frame as
+panel output, as `output="panel"` does. The report then has:
+
+- **structural** checks, absolute like the table's: the panel's columns in order, dtypes,
+  `grid` (one row per entity and period), `whole_numbers` (whole-number columns hold whole
+  numbers), `sign` (no value below zero in a column whose source has none) and the row count;
+- **sealed**: the panel targets recorded at fit time, per value column. They are measured on
+  the rows the model was fitted on (outage periods and partial periods left out), and nothing
+  is tuned against them:
+
+| Target | What it measures | Distance |
+| --- | --- | --- |
+| `panel.spread` | Spread between entities: the standard deviation of the log entity means (for a column that changes sign, of the entity means over the within-entity standard deviation). | absolute |
+| `panel.within` | Variation within an entity: the mean coefficient of variation. | log ratio |
+| `panel.step` | Typical change from one period to the next: the median absolute change over the entity's mean absolute value. | log ratio |
+| `panel.lag1` | Lag-1 autocorrelation within entities. | absolute |
+| `panel.peak` | The largest values against the entity's typical level: the policy's upper clip bound of value over entity median. | log ratio |
+| `panel.range` | Share of rows outside the column's stored range. | absolute |
+| `panel.state` | For a discrete state column: the share of its usual value. | absolute |
+
+Each target stores its value and a sampling standard deviation from a bootstrap over
+entities (30 resamples; binomial for a state share). Its tolerance is
+`max(floor, 1.96 * sd * sqrt(1 + n_source / n_validated))`, with `n` the number of entities
+(rows for a state share) and floors of 0.02 to 0.10 per target (`validation.panel.FLOORS`).
+The verdict is the sealed verdict's: Benjamini-Hochberg over the panel targets at the chosen
+sensitivity. A panel fingerprint written before 0.2 has no panel targets; its output gets the
+structural checks only, and the section's notes say so.
+
+Row-level output of a table that has one row per entity and period gets an information line
+`grid` instead: how many rows repeat a pair that is unique in the source, and the options that
+keep the grid. It does not fail the report.
 
 ## Common failure patterns
 

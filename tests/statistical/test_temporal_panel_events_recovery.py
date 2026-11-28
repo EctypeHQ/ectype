@@ -65,7 +65,9 @@ def panel_truth(seed: int = 1) -> tuple[pl.DataFrame, dict[str, np.ndarray]]:
 @pytest.fixture(scope="module")
 def panel() -> tuple[pl.DataFrame, dict[str, np.ndarray], PanelModel]:
     df, truth = panel_truth()
-    return df, truth, PanelModel().fit(df, "date", "store", ["sales"], POL, seed=0)
+    # entity trends are an option since ADR-0026; this panel plants them
+    return df, truth, PanelModel().fit(df, "date", "store", ["sales"], POL, seed=0,
+                                       entity_trend=True)
 
 
 def _entity_slopes(df: pl.DataFrame, ent: str, val: str) -> np.ndarray:
@@ -81,11 +83,11 @@ def test_panel_entity_heterogeneity_recovered(panel) -> None:
     _, truth, m = panel
     sd = np.sqrt(np.diag(m.effect_cov))
     names = m.param_names
-    assert names == ["sales.intercept", "sales.slope", "sales.seasonal_scale"]
-    assert sd[1] == pytest.approx(truth["b"].std(), rel=0.2)
+    assert names[0] == "sales.level" and names[-1] == "sales.slope"
+    # (a seasonal scale per entity is no longer fitted, ADR-0026; the planted one makes
+    # some entities noisier around the shared season, which the noise scale may take up)
+    assert sd[-1] == pytest.approx(truth["b"].std(), rel=0.2)
     assert sd[0] == pytest.approx(truth["a"].std(), rel=0.2)
-    assert sd[2] == pytest.approx(truth["s"].std(), rel=0.25)
-    assert m.effect_mean[2] == pytest.approx(1.0, abs=0.1)
 
 
 def test_panel_regime_shift_detected(panel) -> None:

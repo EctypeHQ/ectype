@@ -80,6 +80,7 @@ from ectype.validation.metrics.univariate import (
     is_category,
     is_numeric_like,
     label_series,
+    value_cache,
 )
 
 SEALED_FAMILIES: tuple[str, ...] = (
@@ -277,19 +278,45 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
             design[c.name] = math.sqrt(max(mean, 1.0))
 
     # ---- measure ----------------------------------------------------------------------------
+    # Each column of a frame is converted once for all the metrics and pairs that read it
+    # (``value_cache``), and the further resamples a metric asks for (``n_boot_min``) are cut
+    # once each, for every metric that needs it, in the order the resamples are drawn. What is
+    # measured, and in which order, is the same as one target at a time.
+    refs: list[Any] = []
+    dists: list[list[float]] = []
+    scalars: list[list[float]] = []
+    wants: list[int] = []
+    with value_cache():
+        for k, cols in specs:
+            metric = inst[k]
+            schemas = [by_name[c] for c in cols]
+            ref = metric.measure(base, schemas, pol)
+            ds: list[float] = []
+            vals: list[float] = []
+            for bdf in boots:
+                v = metric.measure(bdf, schemas, pol)
+                ds.append(metric.distance(ref, v))
+                if _is_scalar(v):
+                    vals.append(float(v))
+            refs.append(ref)
+            dists.append(ds)
+            scalars.append(vals)
+            wants.append(min(max(int(getattr(metric, "n_boot_min", 0)) - len(boots), 0),
+                             len(extra_idx)))
+        for i in range(max(wants, default=0)):
+            need = [j for j, w in enumerate(wants) if w > i]
+            names_i = sorted({c for j in need for c in specs[j][1]}, key=names.index)
+            bdf = base_sub.select(names_i)[extra_idx[i]]
+            for j in need:
+                k, cols = specs[j]
+                metric = inst[k]
+                v = metric.measure(bdf, [by_name[c] for c in cols], pol)
+                dists[j].append(metric.distance(refs[j], v))
+                if _is_scalar(v):
+                    scalars[j].append(float(v))
     targets: list[Target] = []
-    for k, cols in specs:
+    for (k, cols), ref, ds, vals in zip(specs, refs, dists, scalars):
         metric = inst[k]
-        schemas = [by_name[c] for c in cols]
-        ref = metric.measure(base, schemas, pol)
-        ds, vals = [], []
-        extra = int(getattr(metric, "n_boot_min", 0)) - len(boots)
-        more = (base_sub.select(list(cols))[ix] for ix in extra_idx[:max(extra, 0)])
-        for bdf in [*boots, *more]:
-            v = metric.measure(bdf, schemas, pol)
-            ds.append(metric.distance(ref, v))
-            if _is_scalar(v):
-                vals.append(float(v))
         grouped = max([design.get(c, 1.0) for c in cols] + [1.0])
         nf = float(np.quantile(ds, 0.95)) * inflate * grouped if ds else 0.0
         tol = max(float(metric.default_tolerance), nf)

@@ -367,6 +367,8 @@ def test_resolution_step_discounts_one_unit_of_integer_tails():
     assert resolution_step("univariate.tail", ref, cand) == pytest.approx(1 / 8)
     frac = dict(cand, q_hi=9.5)
     assert resolution_step("univariate.tail", ref, frac) == 0.0
+    assert resolution_step("univariate.tail", ref, frac, integer=True) == pytest.approx(1 / 8)
+    assert resolution_step("univariate.tail", ref, cand, integer=False) == 0.0
     assert resolution_step("univariate.tail", ref, None) == 0.0
     assert resolution_step("univariate.mean_std", ref, cand) == 0.0
 

@@ -159,7 +159,10 @@ __all__ = [
 
 #: prefix of the hidden column that models the share of a part in its total
 SHARE_PREFIX = "__share__"
-MODES = ("split", "scale", "sum")
+#: prefix of the hidden column that models a column as a multiple of another (``ratio``,
+#: ADR-0023)
+RATIO_PREFIX = "__ratio__"
+MODES = ("split", "scale", "sum", "ratio")
 ROUNDINGS = ("exact", "independent")
 #: largest share of the supporting rows that may break a detected sum wherever they are (the
 #: shared rule of ``profiling.tolerance``, which also allows ``tolerance.DIRTY`` of isolated
@@ -216,7 +219,7 @@ def computed_columns(sums: Sequence[SumSpec]) -> list[str]:
     no marginal and no slot in the joint model."""
     out: list[str] = []
     for s in sums:
-        if s.mode == "split":
+        if s.mode in ("split", "ratio"):
             out += list(s.parts)
         elif s.mode == "sum" and s.total:
             out.append(s.total)
@@ -239,13 +242,13 @@ def sum_columns(sums: Sequence[SumSpec]) -> list[str]:
 
 
 def _inputs(s: SumSpec) -> list[str]:
-    if s.mode in ("split", "scale"):
+    if s.mode in ("split", "scale", "ratio"):
         return [s.total] if s.total else []
     return list(s.parts)
 
 
 def _outputs(s: SumSpec) -> list[str]:
-    if s.mode in ("split", "scale"):
+    if s.mode in ("split", "scale", "ratio"):
         return list(s.parts)
     return [s.total] if s.total else []
 
@@ -255,7 +258,10 @@ def _signs(s: SumSpec) -> list[int]:
 
 
 def sum_text(s: SumSpec) -> str:
-    """``total = a + b - c`` (or ``100 = a + b``), for messages and reports."""
+    """``total = a + b - c`` (or ``100 = a + b``), for messages and reports; a ``ratio`` is
+    ``part = total * ratio``."""
+    if s.mode == "ratio":
+        return f"{', '.join(s.parts)} = {s.total} * ratio"
     terms = ""
     for sign, part in zip(_signs(s), s.parts):
         terms += (" - " if sign < 0 else (" + " if terms else "")) + part
@@ -268,6 +274,13 @@ def share_schemas(sums: Sequence[SumSpec]) -> dict[str, ColumnSchema]:
     ``Float64`` feature on ``[0, 1]``."""
     out: dict[str, ColumnSchema] = {}
     for s in sums:
+        if s.mode == "ratio":
+            for latent, part in zip(s.latents, s.parts):
+                out[latent] = ColumnSchema(
+                    name=latent, logical_type=LogicalType.CONTINUOUS, role=Role.FEATURE,
+                    physical_dtype="Float64", min_value=0.0,
+                    notes=[f"hidden ratio of {part!r} to {s.total!r}"])
+            continue
         for latent, part in zip(s.latents, s.parts):
             out[latent] = ColumnSchema(
                 name=latent, logical_type=LogicalType.CONTINUOUS, role=Role.FEATURE,
@@ -369,6 +382,14 @@ def check_sums(sums: Sequence[SumSpec], schemas: Mapping[str, ColumnSchema],
             if s.fallback and (len(s.fallback) != len(s.parts)
                                or any(not (math.isfinite(x) and x >= 0) for x in s.fallback)):
                 problems.append(f"{what}: fallback must be one non-negative weight per part")
+        elif s.mode == "ratio":
+            if s.total is None or len(s.parts) != 1 or any(x < 0 for x in _signs(s)):
+                problems.append(f"{what}: a ratio has a total column and one part")
+            if len(s.latents) != 1 or not s.latents[0].startswith(RATIO_PREFIX) \
+                    or s.latents[0] in schemas or s.latents[0] in latents:
+                problems.append(f"{what}: a ratio has one hidden column whose name is unique, "
+                                f"starts with {RATIO_PREFIX!r} and names no source column")
+            latents.update(s.latents)
         elif s.latents:
             problems.append(f"{what}: only a split has share columns")
         for c in _outputs(s):
@@ -537,9 +558,12 @@ def apply_sums(df: pl.DataFrame, sums: Sequence[SumSpec],
     and is allocated with its sign)."""
     added_up = {s.total for s in sums if s.mode == "sum"}
     for s in sums:
-        if s.mode != "sum" and s.total not in added_up:
+        if s.mode not in ("sum", "ratio") and s.total not in added_up:
             df = _floor_total(df, s, schemas)
     for s in sums:
+        if s.mode == "ratio":
+            df = _apply_ratio(df, s, schemas)
+            continue
         if s.mode == "sum":
             if s.total is None or s.total in df.columns or \
                     any(p not in df.columns for p in s.parts):
@@ -573,6 +597,22 @@ def apply_sums(df: pl.DataFrame, sums: Sequence[SumSpec],
     return df
 
 
+def _apply_ratio(df: pl.DataFrame, s: SumSpec, schemas: Mapping[str, ColumnSchema]
+                 ) -> pl.DataFrame:
+    """``part = total * ratio`` (ADR-0023): the part is written on its own lattice
+    (``io.values``); a total of zero gives a part of zero, a missing ratio or total a missing
+    part."""
+    part, latent = s.parts[0], s.latents[0]
+    if part in df.columns or latent not in df.columns or s.total not in df.columns:
+        return df
+    t = _total_values(df, s, schemas)
+    r = np.asarray(df.get_column(latent).cast(pl.Float64).fill_null(np.nan).to_numpy(),
+                   dtype=np.float64)
+    with np.errstate(invalid="ignore"):
+        vals = np.where(t == 0, 0.0, t * np.clip(r, 0.0, None))
+    return df.with_columns(values_to_column(vals, schemas[part]).alias(part))
+
+
 def sums_forward(df: pl.DataFrame, sums: Sequence[SumSpec],
                  schemas: Mapping[str, ColumnSchema]
                  ) -> tuple[pl.DataFrame, dict[str, np.ndarray]]:
@@ -582,6 +622,17 @@ def sums_forward(df: pl.DataFrame, sums: Sequence[SumSpec],
     unknown: dict[str, np.ndarray] = {}
     new = []
     for s in sums:
+        if s.mode == "ratio" and s.latents and s.total is not None:
+            part, latent = s.parts[0], s.latents[0]
+            t = (_total_values(df, s, schemas) if s.total in df.columns
+                 else np.full(df.height, np.nan))
+            p = _numbers(df, part, schemas) if part in df.columns else np.full(df.height, np.nan)
+            known = np.isfinite(t) & (t > 0)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                r = np.where(known, np.clip(p / np.where(known, t, 1.0), 0.0, None), np.nan)
+            unknown[latent] = ~known
+            new.append(pl.Series(latent, r, dtype=pl.Float64).fill_nan(None))
+            continue
         if s.mode != "split" or not s.latents:
             continue
         have = s.total is None or s.total in df.columns
@@ -653,8 +704,8 @@ def sum_hold(df: pl.DataFrame, s: SumSpec, schemas: Mapping[str, ColumnSchema]
     of them satisfy ``abs(total - sum(parts)) <= tolerance``. ``(0, 0)`` when a column is not
     in ``df``."""
     names = ([s.total] if s.total is not None else []) + list(s.parts)
-    if any(c not in df.columns for c in names):
-        return 0, 0
+    if s.mode == "ratio" or any(c not in df.columns for c in names):
+        return 0, 0                      # a ratio adds nothing up: there is nothing to hold
     t = _total_values(df, s, schemas)
     parts = _part_values(df, s, schemas)
     with np.errstate(invalid="ignore"):
@@ -1022,6 +1073,8 @@ class _Search:
         self.budget[0] -= 1
         keep = self.kept if self.kept is not None and self.kept.size == y.size else slice(None)
         M = self.A[:, list(cand)][keep]
+        if M.shape[0] == 0:              # the last fit kept no row: nothing to show it
+            return False
         width = np.maximum(np.abs(M).max(axis=0), 1e-300)
         try:
             beta, _ = nnls(M / width, y[keep], maxiter=20 * len(cand) + 50)

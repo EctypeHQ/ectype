@@ -24,8 +24,10 @@ are fitted and sampled exactly as without it:
   replaced by a draw from the attribute's distribution among the rows without an entry
   (its *rest*), which is mostly the pooled level ``__other__``;
 * a group may have one **anchor**: the attribute with the most values among those with at
-  most :data:`ANCHOR_MAX_LEVELS`. A column of that few levels is what the encoder's
-  conditional tables model best, and other columns depend on it directly (the borrower's
+  most :data:`ANCHOR_MAX_LEVELS` (:data:`CHAIN_ANCHOR_LEVELS` when the joint model is the
+  chain copula, which draws a nominal column of that many values whole; ADR-0023). A column
+  of that few levels is what the joint model holds best, and other columns depend on it
+  directly (the borrower's
   state on the bank's state), so the anchor is *not* overwritten. Instead the key follows
   it: a row whose key belongs to another anchor value gets a key drawn among the entities of
   its own (:meth:`EntityTable.reconcile`), by their frequencies. The other attributes are
@@ -66,7 +68,12 @@ ADR-0015), with this module's meaning of "isolated":
   contractor does not determine the contractor).
 
 Keys are categorical columns; attributes are categorical, boolean or whole-number columns
-(a registration number or a ZIP stored as an integer is a label here, not a quantity).
+(a registration number or a ZIP stored as an integer is a label here, not a quantity), and,
+since ADR-0023, *measured* numbers (a census tract's population share, a site's elevation)
+when the key is not a personal (pseudonymised) column and the number is not half of a
+coordinate pair (ADR-0017 models a place as one). A measured attribute is held to the same
+rules: one value per key, and a stored value is held by ``min_category_support`` rows of
+that key.
 
 Planning
 --------
@@ -106,6 +113,7 @@ Exceptions are not reproduced: a generated row whose key has an entry carries th
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -123,13 +131,19 @@ from ectype.fingerprint.schema import (
     EntityAttribute,
     EntitySpec,
 )
-from ectype.io.values import category_labels
+from ectype.io.values import (
+    category_labels,
+    column_to_values,
+    is_date_number_column,
+    values_to_column,
+)
 from ectype.profiling import tolerance
 from ectype.rng import stream
 from ectype.types import LogicalType, Role
 
 __all__ = [
     "ANCHOR_MAX_LEVELS",
+    "CHAIN_ANCHOR_LEVELS",
     "MAX_DIRTY",
     "MAX_EVIDENCE_RATIO",
     "MAX_EXCEPTIONS",
@@ -167,6 +181,9 @@ MIN_EVIDENCE_ROWS = 100
 MAX_EVIDENCE_RATIO = 0.1
 #: most distinct values of an attribute that can be the anchor of its group
 ANCHOR_MAX_LEVELS = 64
+#: ... when the joint model is the chain copula, which models a nominal column of up to this
+#: many values as atoms, each drawn whole (ADR-0008's ``MAX_ATOMS``; ADR-0023)
+CHAIN_ANCHOR_LEVELS = 255
 #: most (key, attribute) pairs examined
 _MAX_PAIRS = 4000
 #: pairs are screened on a sample of this many rows first ...
@@ -187,6 +204,127 @@ def _labels(s: pl.Series) -> pl.Series:
     if s.dtype.is_float():
         s = s.fill_nan(None)
     return category_labels(s).cast(pl.String)
+
+
+# One label per value, whatever form the frame holds it in. The profiler's frame holds a
+# column as the source does after the profiler's own conversions (numbers parsed from text,
+# dates read from whole numbers); the frame being decoded holds it as the codec writes it (a
+# 0/1 number that is a boolean as ``True``/``False``, numbers kept as text as text). Both are
+# labelled here by their value, so a stored label is found on either side, and a label of a
+# fingerprint written before this rule is put in the same form when its table is loaded.
+_LABELLED_BY_VALUE = (LogicalType.CONTINUOUS, LogicalType.DISCRETE, LogicalType.DATETIME)
+
+
+def _number_labels(v: np.ndarray) -> pl.Series:
+    """Canonical labels of numbers: a whole number without a decimal point (``1``, not
+    ``1.0``), any other number as Polars writes a float; NaN is a null label."""
+    x = np.asarray(v, dtype=np.float64)
+    whole = np.isfinite(x) & (x == np.rint(x)) & (np.abs(x) < 2.0 ** 53)
+    text = pl.Series(np.where(np.isfinite(x), x, 0.0)).cast(pl.String).to_numpy().astype(object)
+    ints = np.where(whole, x, 0.0).astype(np.int64).astype(str).astype(object)
+    out = np.where(whole, ints, text)
+    out = np.where(np.isfinite(x), out, np.array(None, dtype=object))
+    return pl.Series(out.tolist(), dtype=pl.String)
+
+
+def _truth(s: pl.Series, col: ColumnSchema) -> np.ndarray:
+    """1.0 / 0.0 / NaN per row of a boolean column in any form (Boolean, 0/1 numbers, source
+    labels, ``True``/``False`` labels)."""
+    if s.dtype == pl.Boolean:
+        return s.cast(pl.Float64).fill_null(np.nan).to_numpy()
+    if s.dtype.is_numeric():
+        x = s.cast(pl.Float64).fill_null(np.nan).to_numpy()
+        return np.where(np.isfinite(x), (x != 0).astype(np.float64), np.nan)
+    out = np.full(s.len(), np.nan)
+    labels = s.cast(pl.String).to_list()
+    true = str(col.bool_labels[1]) if col.bool_labels else None
+    false = str(col.bool_labels[0]) if col.bool_labels else None
+    for i, lab in enumerate(labels):
+        if lab is None or lab == OTHER:
+            continue
+        if true is not None and lab == true:
+            out[i] = 1.0
+        elif false is not None and lab == false:
+            out[i] = 0.0
+        elif lab.strip().lower() in _TRUE_LABELS:
+            out[i] = 1.0
+        elif lab.strip().lower() in _FALSE_LABELS:
+            out[i] = 0.0
+    return out
+
+
+_TRUE_LABELS = frozenset({"1", "1.0", "true", "t", "yes", "y"})
+_FALSE_LABELS = frozenset({"0", "0.0", "false", "f", "no", "n"})
+
+
+def entity_labels(s: pl.Series, col: ColumnSchema | None) -> pl.Series:
+    """The canonical label of every value of ``s`` (column ``col``), the same for the
+    profiler's frame and a decoded one: ``True``/``False`` for a boolean, the number for a
+    numeric column (numbers kept as text included), the epoch value for a date or timestamp
+    (dates written as whole numbers included); other columns as ``category_labels``. Without
+    a schema, ``category_labels``."""
+    if col is None:
+        return _labels(s)
+    lt = col.logical_type
+    if lt == LogicalType.BOOLEAN:
+        t = _truth(s, col)
+        out = np.where(np.isnan(t), np.array(None, dtype=object),
+                       np.where(t > 0, "True", "False").astype(object))
+        return pl.Series(s.name, out.tolist(), dtype=pl.String)
+    if lt in _LABELLED_BY_VALUE:
+        if lt != LogicalType.DATETIME and s.dtype == pl.String:
+            v = column_to_values(s, col) if col.pattern else                 s.str.strip_chars().cast(pl.Float64, strict=False).fill_null(np.nan).to_numpy()
+        elif s.dtype.is_float():
+            v = s.fill_nan(None).cast(pl.Float64).fill_null(np.nan).to_numpy()
+        else:
+            v = column_to_values(s, col)
+        return _number_labels(np.asarray(v, dtype=np.float64)).alias(s.name)
+    return _labels(s)
+
+
+def stored_labels(labels: np.ndarray, col: ColumnSchema | None) -> np.ndarray:
+    """Stored labels (str, ``""`` where there is none) in the canonical form of
+    :func:`entity_labels`. A fingerprint written before this form labelled a 0/1 boolean
+    ``"0"``/``"1"``, a float series ``"1.0"`` and a timestamp as text; each is read here as
+    the value it names."""
+    lab = np.asarray(labels).astype(str)
+    if col is None or lab.size == 0:
+        return lab
+    lt = col.logical_type
+    s = pl.Series(lab.tolist(), dtype=pl.String)
+    if lt == LogicalType.BOOLEAN:
+        t = _truth(s, col)
+        out = np.where(np.isnan(t), lab, np.where(t > 0, "True", "False"))
+        return np.asarray(out).astype(str)
+    if lt in _LABELLED_BY_VALUE:
+        v = s.cast(pl.Float64, strict=False).fill_null(np.nan).to_numpy()
+        if lt == LogicalType.DATETIME:
+            text = np.isnan(v) & (lab != "")
+            if text.any():         # a date or timestamp stored as text by an earlier engine
+                plain = col.model_copy(update={"pattern": None})                     if is_date_number_column(col) else col
+                v[text] = column_to_values(pl.Series(lab[text].tolist(), dtype=pl.String), plain)
+        known = np.isfinite(v)
+        canon = _number_labels(v).fill_null("").to_numpy().astype(str)
+        return np.where(known, canon, lab).astype(str)
+    return lab
+
+
+def entity_values(labels: pl.Series, model: pl.Series, col: ColumnSchema | None) -> pl.Series:
+    """Canonical labels as the values of the decoded column ``model``: through the column's
+    own codec for a boolean, numeric or date column, so a stored value is written as the
+    model writes it; as :func:`_like` otherwise."""
+    if col is None or col.logical_type not in (LogicalType.BOOLEAN, *_LABELLED_BY_VALUE):
+        return _like(labels, model)
+    if col.logical_type == LogicalType.BOOLEAN:
+        v = _truth(labels.cast(pl.String), col)
+    else:
+        v = labels.cast(pl.Float64, strict=False).fill_null(np.nan).to_numpy()
+    out = values_to_column(np.asarray(v, dtype=np.float64), col).alias(model.name)
+    if out.dtype != model.dtype:
+        cast = out.cast(model.dtype, strict=False)
+        if cast.null_count() == out.null_count():
+            return cast
+    return out
 
 
 def _like(labels: pl.Series, model: pl.Series) -> pl.Series:
@@ -238,6 +376,47 @@ class EntityTable:
     attributes: list[_Attribute]
     anchor: _Anchor | None = None
     source: str | None = None
+    #: the schemas of the group's columns: labels are canonical (:func:`entity_labels`) when
+    #: a column's schema is known
+    schemas: dict[str, ColumnSchema] = field(default_factory=dict)
+
+    def _lab(self, s: pl.Series) -> pl.Series:
+        return entity_labels(s, self.schemas.get(str(s.name)))
+
+    def _val(self, labels: pl.Series, model: pl.Series) -> pl.Series:
+        return entity_values(labels, model, self.schemas.get(str(model.name)))
+
+    def canonical(self, schemas: Mapping[str, ColumnSchema]) -> EntityTable:
+        """This table with its stored labels in the canonical form (:func:`stored_labels`)
+        and the schemas kept for labelling decoded rows. Idempotent; a fingerprint written
+        before the canonical form gets its labels read as the values they name."""
+        mine = {c: schemas[c] for c in self.columns() if c in schemas}
+        keys = stored_labels(self.keys, mine.get(self.key))
+
+        def miss(v: str | None, col: ColumnSchema | None) -> str | None:
+            return None if v is None else str(stored_labels(np.array([v]), col)[0])
+
+        attrs = []
+        for a in self.attributes:
+            col = mine.get(a.column)
+            attrs.append(_Attribute(
+                a.column, stored_labels(a.values, col), a.state, a.missing_state,
+                miss(a.missing_value, col),
+                None if a.rest_levels is None else stored_labels(a.rest_levels, col),
+                a.rest_probs, a.rest_null))
+        anchor = None
+        if self.anchor is not None:
+            col = mine.get(self.anchor.column)
+            anchor = _Anchor(self.anchor.column, stored_labels(self.anchor.values, col),
+                             self.anchor.state, self.anchor.missing_state,
+                             miss(self.anchor.missing_value, col))
+        if np.unique(keys).size != keys.size:     # two old labels name one value
+            keys = self.keys
+        return EntityTable(self.key, keys, attrs, anchor, self.source, mine)
+
+    def columns(self) -> list[str]:
+        return [self.key, *(a.column for a in self.attributes),
+                *([self.anchor.column] if self.anchor is not None else [])]
 
     def index(self, key_labels: pl.Series) -> np.ndarray:
         """Row of the table for each key label (``-1``: not in the table, ``-2``: empty)."""
@@ -274,8 +453,8 @@ class EntityTable:
         anchor = self.anchor
         if anchor is None or anchor.column not in df.columns or self.key not in df.columns:
             return np.zeros(df.height, dtype=bool)
-        state, value = self.lookup(anchor, self.index(_labels(df.get_column(self.key))))
-        have = _labels(df.get_column(anchor.column))
+        state, value = self.lookup(anchor, self.index(self._lab(df.get_column(self.key))))
+        have = self._lab(df.get_column(anchor.column))
         empty = have.is_null().to_numpy()
         same = have.fill_null("").to_numpy().astype(str) == value
         agrees = np.where(state == _STATE_VALUE, ~empty & same,
@@ -301,16 +480,16 @@ class EntityTable:
         off = self.disagreeing(df)
         if anchor is None or not off.any():
             return df
-        key = _labels(df.get_column(self.key))
+        key = self._lab(df.get_column(self.key))
         idx = self.index(key)
         state, value = self.lookup(anchor, idx)
         seen = df.get_column(anchor.column)
-        labels = _labels(seen)
+        labels = self._lab(seen)
         # rows the anchor is filled in on: no key, or no anchor where every key has one
         fill = off & ((idx == -2) | (labels.is_null().to_numpy() & (state == _STATE_VALUE)
                                      & ~np.any(anchor.state == _STATE_NULL)))
         if fill.any():
-            entry = _like(pl.Series(anchor.column, value, dtype=pl.String), seen)
+            entry = self._val(pl.Series(anchor.column, value, dtype=pl.String), seen)
             if entry.dtype != seen.dtype:
                 seen, entry = seen.cast(pl.String), entry.cast(pl.String)
             df = df.with_columns(pl.select(
@@ -340,7 +519,7 @@ class EntityTable:
             pick = np.searchsorted(np.cumsum(mass) / total, u[rows], side="right")
             new[rows] = self.keys[cand][np.minimum(pick, cand.size - 1)]
         labels = pl.Series(self.key, new.tolist(), dtype=pl.String)
-        return df.with_columns(_like(labels, df.get_column(self.key)).alias(self.key))
+        return df.with_columns(self._val(labels, df.get_column(self.key)).alias(self.key))
 
     def rest_columns(self) -> list[str]:
         """The attributes that have a rest: one uniform number per row is needed for each."""
@@ -353,7 +532,7 @@ class EntityTable:
         levels, probs = attr.rest_levels, attr.rest_probs
         if levels is None or probs is None or not open_rows.any():
             return have
-        labels = _labels(have)
+        labels = self._lab(have)
         known = labels.is_in(pl.Series(levels, dtype=pl.String).implode()).fill_null(False)
         fine = known.to_numpy() | (labels.is_null().to_numpy() & (attr.rest_null > 0.0))
         redo = np.flatnonzero(open_rows & ~fine)
@@ -364,7 +543,7 @@ class EntityTable:
         pick = np.minimum(pick, mass.size - 1)
         new = labels.to_numpy().astype(object)
         new[redo] = np.r_[np.asarray(levels).astype(object), [None]][pick]
-        drawn = _like(pl.Series(have.name, new.tolist(), dtype=pl.String), have)
+        drawn = self._val(pl.Series(have.name, new.tolist(), dtype=pl.String), have)
         if drawn.dtype != have.dtype:
             have = have.cast(pl.String)
         mask = np.zeros(have.len(), dtype=bool)
@@ -380,7 +559,7 @@ class EntityTable:
         attribute's rest. Columns ``df`` lacks are skipped."""
         if self.key not in df.columns:
             return df
-        idx = self.index(_labels(df.get_column(self.key)))
+        idx = self.index(self._lab(df.get_column(self.key)))
         done: list[pl.Series] = []
         for attr in self.attributes:
             if attr.column not in df.columns:
@@ -389,7 +568,7 @@ class EntityTable:
             have = df.get_column(attr.column)
             if uniforms is not None and attr.column in uniforms:
                 have = self._rest(attr, have, state == _STATE_NONE, uniforms[attr.column])
-            entry = _like(pl.Series(attr.column, value, dtype=pl.String), have)
+            entry = self._val(pl.Series(attr.column, value, dtype=pl.String), have)
             if entry.dtype != have.dtype:                     # e.g. an Enum without the label
                 have, entry = have.cast(pl.String), entry.cast(pl.String)
             done.append(pl.select(
@@ -459,8 +638,69 @@ class EntityTable:
         return cls(spec.key, keys, attrs, anchor, spec.source)
 
 
-def load_tables(specs: Sequence[EntitySpec], store: ArrayStore) -> list[EntityTable]:
-    return [EntityTable.from_spec(s, store) for s in specs]
+#: the guard on a fitted group (``check_tables``) notes a group whose generated keys are found
+#: in its table less than this share of the times its source keys are ...
+CHECK_MIN_FOUND_RATIO = 0.5
+#: ... or whose generated rows disagree with their key's anchor this much more often than the
+#: source's rows do (a model that ties key and anchor loosely stays well below it; labels that
+#: do not match, the defect this guards against, put it near 1)
+CHECK_MAX_EXTRA_DISAGREEMENT = 0.5
+
+
+def check_tables(tables: Sequence[EntityTable], source: pl.DataFrame,
+                 sample: pl.DataFrame, policy: DisclosurePolicySpec | str | None
+                 ) -> list[dict[str, Any]]:
+    """For each group, whether rows drawn from the fitted model (``sample``, decoded before
+    the groups run) meet its table as the source rows do: the share of rows with a key whose
+    key has an entry (``found``), and the share of those that hold another anchor value than
+    their key's entry (``disagree``), each next to the source's. A group with ``ok`` false
+    would serve, or reassign, its rows at a rate the fit did not see: its key gets a note."""
+    pol = resolve_policy(policy)
+    out: list[dict[str, Any]] = []
+
+    def rates(df: pl.DataFrame, t: EntityTable) -> tuple[float, float]:
+        keys = t._lab(df.get_column(t.key))
+        idx = t.index(keys)
+        have = idx != -2
+        found = float(np.mean(idx[have] >= 0)) if have.any() else 0.0
+        if t.anchor is None or t.anchor.column not in df.columns:
+            return found, 0.0
+        off = t.disagreeing(df)
+        inside = idx >= 0
+        return found, float(np.mean(off[inside])) if inside.any() else 0.0
+
+    for t in tables:
+        if t.key not in source.columns or t.key not in sample.columns:
+            continue
+        f_src, d_src = rates(source, t)
+        f_gen, d_gen = rates(sample, t)
+        ok = (f_gen >= CHECK_MIN_FOUND_RATIO * f_src
+              and d_gen <= d_src + CHECK_MAX_EXTRA_DISAGREEMENT)
+        out.append({"key": t.key, "anchor": t.anchor.column if t.anchor else None,
+                    "found_source": coarsen(f_src, pol), "found_model": coarsen(f_gen, pol),
+                    "disagree_source": coarsen(d_src, pol),
+                    "disagree_model": coarsen(d_gen, pol), "ok": bool(ok)})
+    return out
+
+
+def check_note(record: Mapping[str, Any]) -> str:
+    """The note of a group whose check failed."""
+    what = (f"generated keys have an entry {record['found_model']:.0%} of the time "
+            f"(source {record['found_source']:.0%})")
+    if record.get("anchor"):
+        what += (f", and hold another {record['anchor']!r} than their entry "
+                 f"{record['disagree_model']:.0%} of the time (source "
+                 f"{record['disagree_source']:.0%})")
+    return (f"entity group check: {what}; generated rows will be served or reassigned at a "
+            f"rate the source does not show (ADR-0013)")
+
+
+def load_tables(specs: Sequence[EntitySpec], store: ArrayStore,
+                schemas: Mapping[str, ColumnSchema] | None = None) -> list[EntityTable]:
+    """The compiled tables; with ``schemas`` their labels are canonical
+    (:meth:`EntityTable.canonical`), as a fit now stores them."""
+    tables = [EntityTable.from_spec(s, store) for s in specs]
+    return [t.canonical(schemas) for t in tables] if schemas is not None else tables
 
 
 def array_refs(specs: Sequence[EntitySpec]) -> list[str]:
@@ -567,8 +807,12 @@ class EntityEncoder:
         probs = getattr(marginal, "probs", None)
         if labels is None or probs is None:
             return {}
-        return {str(lab): float(p) for lab, p in zip(np.asarray(labels).tolist(),
-                                                     np.asarray(probs).tolist())}
+        col = next((t.schemas[key] for t in self.tables if key in t.schemas), None)
+        canon = stored_labels(np.asarray(labels).astype(str), col)
+        out: dict[str, float] = {}
+        for lab, p in zip(canon.tolist(), np.asarray(probs).tolist()):
+            out[str(lab)] = out.get(str(lab), 0.0) + float(p)
+        return out
 
     def apply(self, df: pl.DataFrame, rng: np.random.Generator | None = None, *,
               reconcile: bool = True) -> pl.DataFrame:
@@ -611,7 +855,7 @@ class _Coded:
 
 
 def _code(df: pl.DataFrame, col: ColumnSchema, order: int) -> _Coded:
-    lab = _labels(df.get_column(col.name))
+    lab = entity_labels(df.get_column(col.name), col)
     uniq = lab.drop_nulls().unique().sort()
     if uniq.len() == 0:
         return _Coded(col, [], np.full(lab.len(), -1, dtype=np.int32), order)
@@ -706,8 +950,11 @@ class EntityPlan:
 
 class _Detector:
     def __init__(self, df: pl.DataFrame, columns: Sequence[ColumnSchema],
-                 policy: DisclosurePolicySpec, exclude: set[str], seed: int) -> None:
+                 policy: DisclosurePolicySpec, exclude: set[str], seed: int,
+                 no_measures: set[str] | None = None) -> None:
         self.df = df
+        #: columns that may not be a measured attribute (the halves of a coordinate pair)
+        self.no_measures = set(no_measures or ())
         self.n = df.height
         self.policy = policy
         self.seed = seed
@@ -765,8 +1012,37 @@ class _Detector:
         if (lt == LogicalType.DISCRETE and col.integer_valued
                 and col.physical_dtype.startswith(("Int", "UInt", "Float"))):
             return None
-        return f"an attribute must be a categorical, boolean or whole-number column (it is " \
+        if self.measured(name):
+            if name in self.no_measures:
+                return ("a coordinate of a place is modelled as one (ADR-0017), not read from "
+                        "a key")
+            return None
+        return f"an attribute must be a categorical, boolean or numeric column (it is " \
                f"{lt.value})"
+
+    def measured(self, name: str) -> bool:
+        """A measured attribute (ADR-0023): a number that is not a whole-number label, such as
+        a percentage or an amount that every row of an entity repeats."""
+        col = self.schemas.get(name)
+        if col is None:
+            return False
+        lt = col.logical_type
+        return lt == LogicalType.CONTINUOUS or (
+            lt == LogicalType.DISCRETE and not col.integer_valued
+            and col.physical_dtype.startswith(("Int", "UInt", "Float")))
+
+    def keys_per_value(self, key: str, attribute: str) -> float:
+        """How many distinct values of ``key`` share the value of ``attribute`` that a row
+        holds, on average over the rows with a key (an empty attribute cell is one value)."""
+        k, a = self.coded(key), self.coded(attribute)
+        has = k.codes >= 0
+        if not has.any():
+            return math.inf
+        kk = k.codes[has].astype(np.int64)
+        vv = a.codes[has].astype(np.int64) + 1                  # 0: empty
+        pairs = np.unique(vv * np.int64(k.n_values + 1) + kk)
+        per_value = np.bincount(pairs // np.int64(k.n_values + 1), minlength=a.n_values + 1)
+        return float(per_value[vv].mean())
 
     def kept(self, name: str) -> tuple[int, int, int]:
         """Kept values of a column (seen on the support minimum or more), the rows they
@@ -788,6 +1064,11 @@ class _Detector:
     # -- one pair -----------------------------------------------------------------------------
     def edge(self, key: str, attribute: str, *, declared: bool = False) -> _Edge | str:
         """The edge ``key -> attribute`` when it is accepted, else the reason it is not."""
+        if self.measured(attribute) and self.schemas[key].role == Role.PSEUDONYM:
+            # a personal key: one exact number per person would be a measurement of that
+            # person read back verbatim (ADR-0023); labels of a pseudonymised key are tokens
+            return ("a measured attribute needs a key that is not a personal (pseudonymised) "
+                    "column")
         k, a = self.coded(key), self.coded(attribute)
         has = k.codes >= 0
         kept_keys, coverage, rows = self.kept(key)
@@ -973,13 +1254,16 @@ class _Detector:
                                *without_key(self.coded(anchor.attribute)))
             info["anchor"] = {**anchor.record(self.policy),
                               "entries": int((state != _STATE_NONE).sum())}
-        return EntityTable(key, keys, attrs, anchored), info
+        table = EntityTable(key, keys, attrs, anchored)
+        return table.canonical(self.schemas), info
 
 
 def plan_entities(df: pl.DataFrame, columns: Sequence[ColumnSchema],
                   policy: DisclosurePolicySpec | str | None = None, *, mode: str = "auto",
                   declared: Mapping[str, Sequence[str]] | None = None,
-                  exclude: Sequence[str] = (), seed: int = 0) -> EntityPlan:
+                  exclude: Sequence[str] = (), seed: int = 0,
+                  no_measures: Sequence[str] = (),
+                  anchor_levels: int = ANCHOR_MAX_LEVELS) -> EntityPlan:
     """The entity groups of ``df`` (see the module docstring).
 
     ``mode`` is the profiler's ``structure`` setting: ``"auto"`` detects groups and adds the
@@ -997,11 +1281,11 @@ def plan_entities(df: pl.DataFrame, columns: Sequence[ColumnSchema],
                        "min_coverage": MIN_COVERAGE,
                        "min_evidence_rows": MIN_EVIDENCE_ROWS,
                        "max_evidence_ratio": MAX_EVIDENCE_RATIO,
-                       "anchor_max_levels": ANCHOR_MAX_LEVELS,
+                       "anchor_max_levels": int(anchor_levels),
                        "min_support": max(int(pol.min_category_support), 1)}}
     if mode == "off" or df.height < 2:
         return EntityPlan(diagnostics=diag)
-    det = _Detector(df, columns, pol, set(exclude), seed)
+    det = _Detector(df, columns, pol, set(exclude), seed, set(no_measures))
 
     edges: list[_Edge] = []
     taken: set[str] = set()
@@ -1094,11 +1378,26 @@ def plan_entities(df: pl.DataFrame, columns: Sequence[ColumnSchema],
     anchors: dict[str, _Edge] = {}
     for r in sorted({root(a) for a in parent}, key=lambda name: det.order[name]):
         cands = [accepted[r, a] for a in parent
-                 if root(a) == r and (r, a) in accepted
-                 and det.coded(a).n_values <= ANCHOR_MAX_LEVELS]
-        if cands:
-            anchors[r] = max(cands, key=lambda e: (det.coded(e.attribute).n_values,
-                                                   -det.order[e.attribute]))
+                 if root(a) == r and (r, a) in accepted]
+        coarse = [e for e in cands if det.coded(e.attribute).n_values <= ANCHOR_MAX_LEVELS]
+        if coarse:
+            # a column of few values: what the joint model holds best (the rule of ADR-0013)
+            anchors[r] = max(coarse, key=lambda e: (det.coded(e.attribute).n_values,
+                                                    -det.order[e.attribute]))
+            continue
+        # none: with the chain copula a column of up to ``anchor_levels`` values may anchor
+        # the group (ADR-0023), so that the key follows a ZIP code of 83 values instead of
+        # overwriting it under columns drawn for another ZIP. Of those, the most specific: a
+        # row's key is drawn among the keys of its anchor value (an empty cell counts as one)
+        # (only among detected attributes: a declared one keeps the role it was declared in,
+        # as before ADR-0023, where a declared attribute became the anchor only with at most
+        # ANCHOR_MAX_LEVELS values)
+        fine = [e for e in cands if not e.declared
+                and det.coded(e.attribute).n_values <= int(anchor_levels)]
+        if fine:
+            anchors[r] = min(fine, key=lambda e: (det.keys_per_value(r, e.attribute),
+                                                  -det.coded(e.attribute).n_values,
+                                                  det.order[e.attribute]))
     followed = {e.attribute for e in anchors.values()}
     by_key: dict[str, list[_Edge]] = {}
     for e in parent.values():

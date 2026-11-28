@@ -103,7 +103,12 @@ def test_the_view_describes_everything_and_reads_all_of_it(fp):
     assert len(st.orderings) == len(diffs) + len(model.orderings)
     assert sorted(o.how for o in st.orderings) == sorted(
         ["gap"] * len(diffs) + ["redraw"] * len(model.orderings))
-    assert len(st.computed) == len(model.derived) + len(idents)
+    # (near-copies, ADR-0021: the table's whole-number weight is the kilogram weight rounded on
+    # most rows, and the page lists it with the computed columns)
+    copies = [t for t in model.transforms if t.kind == "copy"]
+    assert len(st.computed) == len(model.derived) + len(idents) + len(copies)
+    near = sorted(c.column for c in st.computed if c.family == "near_copy")
+    assert near == sorted(t.target for t in copies)
     assert len(st.confirmed) == len(fp.manifest.constraints.confirmed)
     assert st.n_suggested == len(fp.manifest.constraints.suggested)
     assert len(view.columns) == len(fp.manifest.columns)

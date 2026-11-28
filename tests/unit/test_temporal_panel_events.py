@@ -99,8 +99,8 @@ def _roundtrip(model: TemporalModel) -> TemporalModel:
 def test_panel_section_format_and_roundtrip(panel_model: PanelModel) -> None:
     store = ArrayStore()
     sec = panel_model.to_section(store)
-    assert sec["kind"] == "panel" and sec["format"] == 1
-    assert sec["entity_effects"]["distribution"] == "multivariate_normal"
+    assert sec["kind"] == "panel" and sec["format"] == 2
+    assert sec["entity_effects"]["distribution"] == "truncated_normal"
     assert set(sec) >= {"global", "entity_effects", "lifetimes", "residual", "time_col",
                         "entity_col", "cadence", "assumptions"}
     m2 = _roundtrip(panel_model)
@@ -135,7 +135,7 @@ def test_panel_integer_ids_two_columns() -> None:
     m = PanelModel().fit(df, "date", "id", ["y", "z"], POL, seed=0)
     assert m.copula is not None
     assert "y|z" in m.lagged_xcorr and len(m.lagged_xcorr["y|z"]) == 4
-    assert len(m.param_names) == 6
+    assert m.param_names[:2] == ["y.level", "z.level"]
     out = m.generate(TemporalRequest(mode="resample", n_entities=60), seed=0)
     assert out["id"].dtype == pl.Int64
     # the entity-level correlation between y and z intercepts is carried over

@@ -777,6 +777,44 @@ def weekdays(shares: Sequence[float] | None, *, uid: str, title: str) -> str:
     return "".join(out)
 
 
+def hours(shares: Sequence[float] | None, *, uid: str, title: str) -> str:
+    """Twenty-four vertical bars, midnight first, a tick every six hours, the busiest hour
+    labelled with its share. Anything but 24 numbers with a positive total gives the empty
+    chart."""
+    vals = [_share(s) for s in (shares or [])]
+    if len(vals) != 24 or sum(vals) <= 0:
+        return _empty(uid, "hours", title, "No time-of-day shape to draw.")
+    hi_i = max(range(24), key=lambda i: vals[i])
+    lo_i = min(range(24), key=lambda i: vals[i])
+    desc = (f"Busiest hour {hi_i:02d}:00 ({fmt.share(vals[hi_i])}), quietest "
+            f"{lo_i:02d}:00 ({fmt.share(vals[lo_i])}).")
+    top_y, ph = 18.0, 56.0
+    base = top_y + ph
+    height = base + 20
+    slot = WIDTH / 24
+    bw = max(slot - 3.0, 2.0)
+    peak = max(vals)
+    out = [_open(uid, "hours", WIDTH, height, title, desc)]
+    out.append(f'<line class="axis" x1="0" x2="{WIDTH}" y1="{_n(base + 0.5)}" '
+               f'y2="{_n(base + 0.5)}"/>')
+    for i, s in enumerate(vals):
+        cx = slot * i + slot / 2
+        bh = max(ph * s / peak, 1.0) if s > 0 else 0.0
+        out.append(f"<g><title>{i:02d}:00 to {i:02d}:59: {_pct(s)}</title>")
+        if bh:
+            out.append(f'<rect class="bar" x="{_n(cx - bw / 2)}" y="{_n(base - bh)}" '
+                       f'width="{_n(bw)}" height="{_n(bh)}" rx="1"/>')
+        if i == hi_i:
+            out.append(f'<text class="val" x="{_n(cx)}" y="{_n(base - bh - 4)}" '
+                       f'text-anchor="middle">{_pct(s)}</text>')
+        if i % 6 == 0:
+            out.append(f'<text class="tick" x="{_n(slot * i)}" y="{_n(base + 16)}" '
+                       f'text-anchor="start">{i:02d}:00</text>')
+        out.append("</g>")
+    out.append("</svg>")
+    return "".join(out)
+
+
 # -- matrix -----------------------------------------------------------------------------------
 
 #: largest viewBox width of the matrix (narrower when it has few columns)
@@ -960,5 +998,6 @@ def parts(labels: Sequence[str] | None, shares: Sequence[float] | None, *, uid: 
 
 __all__ = [
     "NO_DATA", "StripCell", "describe_histogram", "describe_levels", "has_data", "histogram",
+    "hours",
     "levels", "matrix", "parts", "strip", "weekdays",
 ]

@@ -31,11 +31,12 @@ from ectype.types import LogicalType
 from ectype.validation.metrics.base import METRICS, Metric
 from ectype.validation.metrics.univariate import (
     aligned_tvd,
-    category_codes_from_data,
+    frame_categories,
+    frame_numeric,
+    frame_ranks,
     is_category,
     is_numeric,
     is_numeric_like,
-    numeric_values,
     safe_float,
 )
 
@@ -188,8 +189,8 @@ class _NumericPair(_Pair):
     def measure(self, df: pl.DataFrame, columns: list[ColumnSchema],
                 policy: DisclosurePolicySpec) -> Any:
         a, b = columns
-        x = numeric_values(df[a.name], a)
-        y = numeric_values(df[b.name], b)
+        x = frame_numeric(df, a)
+        y = frame_numeric(df, b)
         return safe_float(self._stat(x, y), policy)
 
 
@@ -198,6 +199,15 @@ class Spearman(_NumericPair):
     kind = "bivariate.spearman"
     family = "bivariate.spearman"
     _stat = staticmethod(spearman)
+
+    def measure(self, df: pl.DataFrame, columns: list[ColumnSchema],
+                policy: DisclosurePolicySpec) -> Any:
+        # two columns without a missing value: the ranks of each, computed once per frame
+        # (``frame_ranks``), are what ``spearman`` would compute
+        rx, ry = frame_ranks(df, columns[0]), frame_ranks(df, columns[1])
+        if rx is None or ry is None:
+            return super().measure(df, columns, policy)
+        return safe_float(0.0 if rx.size < 3 else pearson(rx, ry), policy)
 
 
 @METRICS.register()
@@ -223,8 +233,8 @@ class Kendall(_NumericPair):
 def _cat_pair_codes(df: pl.DataFrame, columns: list[ColumnSchema], policy: DisclosurePolicySpec
                     ) -> tuple[list[str], np.ndarray, list[str], np.ndarray]:
     a, b = columns
-    la, ca, _ = category_codes_from_data(df[a.name], policy)
-    lb, cb, _ = category_codes_from_data(df[b.name], policy)
+    la, ca, _ = frame_categories(df, a, policy)
+    lb, cb, _ = frame_categories(df, b, policy)
     m = np.isfinite(ca) & np.isfinite(cb)
     return la, _codes_int(ca[m]), lb, _codes_int(cb[m])
 
@@ -264,8 +274,8 @@ class CorrelationRatio(_Pair):
                 policy: DisclosurePolicySpec) -> Any:
         a, b = columns
         cat, num = (a, b) if a.logical_type == LogicalType.CATEGORICAL else (b, a)
-        labels, codes, _ = category_codes_from_data(df[cat.name], policy)
-        y = numeric_values(df[num.name], num)
+        labels, codes, _ = frame_categories(df, cat, policy)
+        y = frame_numeric(df, num)
         m = np.isfinite(codes) & np.isfinite(y)
         return safe_float(correlation_ratio(_codes_int(codes[m]), y[m], len(labels)), policy)
 
@@ -275,9 +285,9 @@ def _mi_codes(df: pl.DataFrame, col: ColumnSchema, policy: DisclosurePolicySpec
     """Raw codes (float, NaN null) and how to bin: 'cat' (already codes) or 'num'."""
     if col.logical_type == LogicalType.CATEGORICAL or (
             col.logical_type == LogicalType.BOOLEAN):
-        _, codes, _ = category_codes_from_data(df[col.name], policy)
+        _, codes, _ = frame_categories(df, col, policy)
         return codes, "cat"
-    return numeric_values(df[col.name], col), "num"
+    return frame_numeric(df, col), "num"
 
 
 @METRICS.register()

@@ -24,7 +24,12 @@ import numpy as np
 import polars as pl
 from scipy import stats
 
-from ectype.fingerprint.disclosure import pool_categories, quantile_levels, resolve_policy
+from ectype.fingerprint.disclosure import (
+    coarsen,
+    pool_categories,
+    quantile_levels,
+    resolve_policy,
+)
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec
 from ectype.io.values import category_labels
 from ectype.models.base import MARGINALS, MarginalModel
@@ -33,13 +38,14 @@ from ectype.models.marginals import (
     LATTICE_MAX_DECIMALS,
     PARAMETRIC_KINDS,
     CategoricalMarginal,
+    DiscreteEmpiricalMarginal,
     is_bounded,
     point_masses,
 )
 from ectype.types import LogicalType
 
 __all__ = ["fit_marginal", "fit_categorical", "default_candidates",
-           "treat_discrete_as_continuous", "discrete_merge_loss"]
+           "treat_discrete_as_continuous", "discrete_merge_loss", "few_valued_times"]
 
 #: Below this many held-out rows the KS p-value rule applies; above it the KS statistic rule.
 KS_LARGE_N = 5000
@@ -113,6 +119,84 @@ def treat_discrete_as_continuous(x: np.ndarray, min_support: int = 10,
     return bool(discrete_merge_loss(x, min_support, max_values) > MERGE_LOSS_MAX)
 
 
+#: A timestamp or date column is kept as a set of exact values (ADR-0022) when the values held
+#: by at least ``max(min_category_support, ATOM_MIN_COUNT)`` rows cover this share of its rows,
+#: and there are no more of them than the policy's quantile grid would store
+#: (``len(quantile_levels(n, policy))``: 101 values under ``standard``)
+FEW_TIMES_MIN_SHARE = 0.98
+
+
+def few_valued_times(x: np.ndarray, column: ColumnSchema,
+                     policy: DisclosurePolicySpec | str | None) -> bool:
+    """Whether a timestamp column takes a few values, each held by many rows (the time a batch
+    of records was exported or loaded): it is then modeled as that finite set of exact values
+    (``DiscreteEmpiricalMarginal.fit_exact``), not as a quantile grid whose interpolated values
+    lie between them. Each stored value is held by at least ``min_category_support`` rows (and
+    5), the rule of a category label; the rows of rarer values (at most
+    ``1 - FEW_TIMES_MIN_SHARE``) are merged into the nearest kept value."""
+    if column.logical_type != LogicalType.DATETIME:
+        return False
+    pol = resolve_policy(policy)
+    a = np.asarray(x, dtype=np.float64).ravel()
+    a = a[np.isfinite(a)]
+    if a.size < MIN_ROWS_FOR_SELECTION:
+        return False
+    counts = np.unique(a, return_counts=True)[1]
+    m = max(int(pol.min_category_support), ATOM_MIN_COUNT)
+    kept = counts[counts >= m]
+    if kept.size < 2 or kept.size > len(quantile_levels(a.size, pol)):
+        return False
+    return bool(kept.sum() >= FEW_TIMES_MIN_SHARE * a.size)
+
+
+#: microseconds in a day
+_US_PER_DAY = 86_400_000_000
+#: a date column keeps the spike-and-slab model only when its spikes (atoms) hold at least
+#: this share of its rows; with fainter spikes its quantile model is kept as before
+DATE_SPIKE_MIN_SHARE = 0.05
+
+
+def is_day_valued(x: np.ndarray, column: ColumnSchema) -> bool:
+    """Whether a datetime column holds whole days: a date column, or a timestamp whose every
+    value is at midnight (a date stored as a timestamp). Such a column may get the mixed
+    spike-and-slab model (ADR-0022): its spikes are whole days, which neither the time of day
+    (ADR-0018, a floor to midnight) nor the column's codec moves."""
+    if column.logical_type != LogicalType.DATETIME:
+        return False
+    if column.is_date or column.datetime_unit == "d":
+        return True
+    a = np.asarray(x, dtype=np.float64)
+    a = a[np.isfinite(a)]
+    return bool(a.size) and bool(np.all(np.mod(a, _US_PER_DAY) == 0))
+
+
+def marginal_note(diag: dict[str, Any], policy: DisclosurePolicySpec) -> str | None:
+    """The column note for a single-column decision of ADR-0022 recorded in a marginal's
+    diagnostics (few distinct times, dates with spikes, a family refused for a point mass of
+    its own), or ``None``."""
+    if "n_values" in diag:
+        return str(diag["reason"])
+    if "date_spikes" in diag:
+        m = max(int(policy.min_category_support), ATOM_MIN_COUNT)
+        return (f"dates with spikes: {diag['date_spikes']} dates held by at least {m} rows each "
+                f"are kept exactly, with {diag['date_spike_share']:.1%} of the rows; the other "
+                f"rows follow the quantile model (ADR-0022)")
+    if diag.get("spike_refused"):
+        names = ", ".join(r["family"] for r in diag["spike_refused"])
+        return (f"{names} not used: it would put {diag['spike_refused'][0]['mass']:.1%} of the "
+                f"rows on one value that {diag['spike_refused'][0]['rows']} source rows hold "
+                f"(ADR-0022)")
+    return None
+
+
+def few_times_reason(n_values: int, policy: DisclosurePolicySpec) -> str:
+    """The note of a timestamp kept as a set of exact values."""
+    m = max(int(policy.min_category_support), ATOM_MIN_COUNT)
+    return (f"few distinct times ({n_values} held by at least {m} rows each, at least "
+            f"{FEW_TIMES_MIN_SHARE:.0%} of the rows): generated as that set of exact times, "
+            f"as category labels are (ADR-0022)")
+
+
 def _has_point_mass(x: np.ndarray, min_support: int) -> bool:
     """Whether any value is held by enough rows to be an atom of the mixed model."""
     counts = np.unique(x, return_counts=True)[1]
@@ -133,6 +217,8 @@ def default_candidates(x: np.ndarray, column: ColumnSchema, min_support: int = 1
                        max_values: int | None = None) -> list[str]:
     lt = column.logical_type
     if lt == LogicalType.DATETIME:
+        if is_day_valued(x, column) and _has_point_mass(x, min_support):
+            return ["empirical", "mixed"]        # dates with spikes (ADR-0022)
         return ["empirical"]
     if lt in (LogicalType.CATEGORICAL, LogicalType.BOOLEAN):
         return ["categorical"]
@@ -284,6 +370,45 @@ def _atom_check(model: MarginalModel, holdout: np.ndarray, step: float | None,
     return float(err[worst]), float(allowed[worst])
 
 
+#: model point masses are looked for at this many evenly spaced quantile levels ...
+SPIKE_PROBE_LEVELS = 4_000
+#: ... and one is refused when the rows found at its value are this unlikely under it (one
+#: side of a binomial test on all rows: far fewer rows than the model puts there)
+SPIKE_MAX_PVALUE = 1e-3
+
+
+def _spike_check(model: MarginalModel, x: np.ndarray, step: float | None
+                 ) -> tuple[float, float, int, float]:
+    """``(value, model mass, rows at the value, p-value)`` of the point mass a continuous
+    model makes by itself that the rows ``x`` support least (ADR-0022): a parametric family
+    clipped at a bound (a normal fitted to a positive amount puts its mass below zero on
+    zero) piles generated rows on one value the data may never hold. Masses are those of the
+    model's quantiles at ``SPIKE_PROBE_LEVELS`` levels, rounded like the column's codec
+    (``step``); the p-value is ``P(Binomial(n, mass) <= rows)``. ``(nan, 0, 0, 1)`` when the
+    model has no point mass of at least ``ATOM_ABS_TOL``."""
+    none = (math.nan, 0.0, 0, 1.0)
+    if model.discrete:
+        return none
+    m = SPIKE_PROBE_LEVELS
+    q = np.asarray(model.ppf((np.arange(m) + 0.5) / m), dtype=np.float64)
+    q = q[np.isfinite(q)]
+    h = np.asarray(x, dtype=np.float64)
+    if step:
+        q, h = np.rint(q / step) * step, np.rint(h / step) * step
+    vals, counts = np.unique(q, return_counts=True)
+    mass = counts / m
+    big = mass >= ATOM_ABS_TOL
+    if not big.any():
+        return none
+    best = none
+    for v, p in zip(vals[big], mass[big]):
+        k = int(np.sum(np.abs(h - v) <= 1e-9 * max(1.0, abs(float(v)))))
+        pv = float(stats.binom.cdf(k, h.size, float(p)))
+        if pv < best[3]:
+            best = (float(v), float(p), k, pv)
+    return best
+
+
 def _evaluate(model: MarginalModel, kind: str, train_n: int, holdout: np.ndarray,
               column: ColumnSchema | None = None, min_support: int = 10) -> dict[str, Any]:
     n_h = holdout.size
@@ -324,6 +449,7 @@ def _evaluate(model: MarginalModel, kind: str, train_n: int, holdout: np.ndarray
                            f"the holdout (allowed difference {d_allowed:.4g})")
         if parametric and atom_err > atom_allowed:
             reasons.append(f"point-mass error {atom_err:.3g} > {atom_allowed:.3g}")
+
         outside = _outside_range(model, holdout)
         out.update(distinct_expected=d_exp, distinct_holdout=d_obs, distinct_allowed=d_allowed,
                    atom_error=atom_err, atom_allowed=atom_allowed, outside_range=outside,
@@ -403,6 +529,12 @@ def fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicySp
         raise ValueError(f"column {column.name!r}: no non-null values to fit")
     k_min = pol.min_category_support
     max_values = len(quantile_levels(a.size, pol))
+    if candidates is None and few_valued_times(a, column, pol):
+        exact = DiscreteEmpiricalMarginal.fit_exact(a, pol, max(k_min, ATOM_MIN_COUNT),
+                                                    max_values)
+        return exact, {"column": column.name, "n": int(a.size), "candidates": {},
+                       "chosen": exact.kind, "n_values": int(exact.values.size),
+                       "reason": few_times_reason(exact.values.size, pol)}
     discrete = column.logical_type == LogicalType.DISCRETE
     many_valued = discrete and treat_discrete_as_continuous(a, k_min, max_values)
     cands = (list(candidates) if candidates is not None
@@ -480,6 +612,16 @@ def fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicySp
             results[cand]["reject_reasons"].append(
                 f"refit tail error {tail:.3g} > {allowed:.3g} on all data")
             continue
+        at, mass, rows, pv = _spike_check(m, a, _output_step(column))
+        if pv < SPIKE_MAX_PVALUE:
+            diag.setdefault("spike_refused", []).append(
+                {"family": cand, "mass": float(coarsen(mass, pol)), "rows": int(rows)})
+            results[cand]["passed"] = False
+            results[cand]["reject_reasons"].append(
+                f"puts {mass:.3g} of its rows on the single value {at:.6g}, which {rows} of "
+                f"{a.size} rows hold (binomial p-value {pv:.2g} < {SPIKE_MAX_PVALUE}): a point "
+                f"mass the data do not have (ADR-0022)")
+            continue
         model, kind = m, cand
         nxt = passing[rank + 1] if rank + 1 < len(passing) else None
         reason = (f"best penalized held-out log-likelihood among parametric candidates passing "
@@ -490,6 +632,16 @@ def fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicySp
         kind, reason = _nonparametric_choice(cands, results, fallback,
                                              discrete and not many_valued)
         model = MARGINALS.get(kind).fit(a, column=column, policy=pol, rng=rng)
+        if column.logical_type == LogicalType.DATETIME and kind == "mixed":
+            spikes = 1.0 - float(getattr(model, "slab_weight", 1.0))
+            diag["date_spike_share"] = float(coarsen(spikes, pol))
+            diag["date_spikes"] = int(np.size(getattr(model, "atoms", ())))
+            if spikes < DATE_SPIKE_MIN_SHARE:
+                diag.pop("date_spikes")
+                kind = "empirical"
+                reason = (f"{reason}; the dates' spikes hold {spikes:.1%} of the rows, below "
+                          f"{DATE_SPIKE_MIN_SHARE:.0%}: the quantile model is kept (ADR-0022)")
+                model = MARGINALS.get(kind).fit(a, column=column, policy=pol, rng=rng)
     diag.update(chosen=kind, reason=reason)
     if model.kind == "mixed":
         diag.update(atoms=int(np.size(getattr(model, "atoms", ()))),

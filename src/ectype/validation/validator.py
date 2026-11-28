@@ -65,16 +65,17 @@ from __future__ import annotations
 import math
 from typing import Any
 
+import numpy as np
 import polars as pl
 
 from ectype._version import __version__
 from ectype.fingerprint.core import Fingerprint
 from ectype.fingerprint.disclosure import OTHER, resolve_policy
-from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec, Target
+from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec, SumSpec, Target
 from ectype.io import read_table
 from ectype.io.values import category_labels
 from ectype.rng import stream
-from ectype.types import Role, Severity
+from ectype.types import LogicalType, Role, Severity
 from ectype.validation.metrics import (  # noqa: F401  (registration side effects)
     bivariate,
     missingness,
@@ -129,6 +130,11 @@ def pseudonym_labels(fp: Fingerprint) -> dict[str, set[str]]:
         labels = fp.arrays.get(ref).tolist() if ref is not None and ref in fp.arrays else []
         if spec is None and c.name in derived:
             labels = _string_literals(derived[c.name])
+        pool = fp.manifest.model.stand_ins.get(c.name)
+        if pool is not None:
+            # the stand-ins of pooled rows (ADR-0019) are tokens of this fingerprint too
+            from ectype.generation.stand_ins import pool_tokens
+            labels = [*labels, *pool_tokens(pool, fp.arrays)]
         out[c.name] = {str(x) for x in labels}
     return out
 
@@ -370,7 +376,8 @@ def sum_checks(fp: Fingerprint, df: pl.DataFrame,
     missing from ``df`` fails it)."""
     from ectype.profiling.sums import sum_hold, sum_text
 
-    sums = list(fp.manifest.model.sums)
+    # a ``ratio`` (ADR-0023) is how a column is modeled, not a rule a row can break
+    sums = [s for s in fp.manifest.model.sums if s.mode != "ratio"]
     if not sums:
         return []
     schemas = {c.name: c for c in fp.manifest.columns}
@@ -409,6 +416,165 @@ def sum_checks(fp: Fingerprint, df: pl.DataFrame,
     if details.get("holdout_rate") is not None:
         msg += f" (holdout: {details['holdout_rate']:.2%} of the row-sum pairs)"
     return [Check("sums", True, msg, details)]
+
+
+def _hold_rate(rec: dict[str, Any], df: pl.DataFrame,
+               schemas: dict[str, ColumnSchema]) -> tuple[int, int]:
+    """``(rows, holding)`` of one relationship found and not modeled, on ``df``: the rows
+    where its columns are filled, and how many of them satisfy it."""
+    from ectype.fingerprint import expressions as ex
+    from ectype.io.values import column_to_values
+
+    cols = [c for c in rec.get("columns", []) if isinstance(c, str)]
+    if not cols or any(c not in df.columns for c in cols):
+        return 0, 0
+    kind = rec.get("kind")
+    if kind == "sum":
+        from ectype.profiling.sums import sum_form, sum_hold
+
+        form = sum_form(str(rec["expression"]))
+        if form is not None:
+            total, constant, terms = form
+            spec = SumSpec(total=total, constant=constant, parts=[c for _, c in terms],
+                           signs=[int(s) for s, _ in terms])
+            return sum_hold(df, spec, schemas)
+    if kind == "entity":
+        key = str(rec["key"])
+        sub = df.select([pl.col(c).cast(pl.String) for c in cols]).drop_nulls(key)
+        rows = holding = 0
+        for attr in rec.get("attributes", []):
+            if attr not in sub.columns:
+                continue
+            part = sub.select(key, attr).drop_nulls()
+            if part.height == 0:
+                continue
+            top = part.group_by(key, attr).len().sort("len", descending=True).unique(
+                key, keep="first")
+            rows += part.height
+            holding += int(top["len"].sum())
+        return rows, holding
+    if kind == "copy":
+        target, base = cols[0], cols[1]
+        sub = df.select(target, base).drop_nulls()
+        if sub.height == 0:
+            return 0, 0
+        if schemas[target].logical_type in (LogicalType.CATEGORICAL, LogicalType.BOOLEAN):
+            same = sub[target].cast(pl.String) == sub[base].cast(pl.String)
+            return sub.height, int(same.sum())
+        a = np.asarray(column_to_values(sub[base], schemas[base]), dtype=np.float64)
+        b = np.asarray(column_to_values(sub[target], schemas[target]), dtype=np.float64)
+        fa = a * float(rec.get("scale") or 1.0)
+        if rec.get("decimals") is not None:
+            fa = np.round(fa, int(rec["decimals"]))
+        return sub.height, int(np.sum(np.isclose(fa, b, rtol=1e-12, atol=1e-9)))
+    try:
+        res = ex.evaluate(str(rec["expression"]), df.select(cols))
+    except Exception:  # noqa: BLE001 - an expression this frame cannot evaluate is skipped
+        return 0, 0
+    if res.dtype != pl.Boolean:
+        res = res.cast(pl.Boolean, strict=False)
+    known = res.drop_nulls()
+    return known.len(), int(known.sum())
+
+
+#: how the tail of a whole-number column is discounted: ``"step"`` (``tail_step``) or
+#: ``"whole"`` (the rule of 0.1.0: one unit when all four quantiles are whole numbers)
+_TAIL_RULE = "step"
+#: standard errors within which a tail level counts as sitting at a step
+TAIL_STEP_Z = 3.0
+
+
+def tail_step(target: Target, reference: Any, candidate: Any, values: pl.Series,
+              col: ColumnSchema) -> float:
+    """The distance discounted for the ``univariate.tail`` target of a whole-number column
+    (ADR-0025, section 3): one unit (``1 / scale``) when every quantile that moved could have
+    moved by sampling alone, because the column's distribution has a step at the quantile's
+    level. For a level ``p`` (0.01 or 0.99) and a move between the reference ``q`` and the
+    candidate ``q'``, the step is at ``a = floor(min(q, q'))``: the move is a step when the
+    candidate rows' ``P(X <= a)`` is within ``TAIL_STEP_Z`` standard errors of ``p`` (the
+    errors of both samples' quantile levels, ``sqrt(p (1 - p) (1/n + 1/n'))``). The case
+    diagnosed: a mixture whose ``P(X <= 13)`` is 0.9899 gives 14 in one sample and 13.01 in
+    the next. A 99% point of 3 generated as 4 because the candidate really has more large
+    values is not a step (its ``P(X <= 3)`` is far below 0.99) and is tested in full, though
+    one unit is a third of the scale there. Otherwise 0."""
+    from ectype.io.values import column_to_values
+
+    try:
+        levels = [float(x) for x in reference["levels"]]
+        ref = [float(reference["q_lo"]), float(reference["q_hi"])]
+        cand = [float(candidate["q_lo"]), float(candidate["q_hi"])]
+        scale = float(reference.get("scale") or 0.0)
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return 0.0
+    if scale <= 0 or not all(math.isfinite(v) for v in [*ref, *cand]):
+        return 0.0
+    x = np.asarray(column_to_values(values, col), dtype=np.float64)
+    x = x[np.isfinite(x)]
+    n_ref = float((target.params or {}).get("n") or 0.0)
+    if x.size == 0 or n_ref <= 0:
+        return 0.0
+    moved = False
+    for p, q0, q1 in zip(levels, ref, cand):
+        if abs(q1 - q0) < 1e-9:
+            continue
+        moved = True
+        a = math.floor(min(q0, q1) + 1e-9)
+        f = float(np.mean(x <= a))
+        se = math.sqrt(p * (1.0 - p) * (1.0 / x.size + 1.0 / n_ref))
+        if abs(f - p) > TAIL_STEP_Z * se:
+            return 0.0
+    return 1.0 / scale if moved else 0.0
+
+
+def not_modelled_checks(fp: Fingerprint, df: pl.DataFrame) -> list[Check]:
+    """The ``not_modelled`` check (ADR-0025, section 8): for every relationship the profiler
+    found in the source but the fit did not model (``structure="confirmed"`` or ``"off"``,
+    ``manifest.diagnostics["not_modelled"]``), how often the validated rows satisfy it. It is
+    information: it always passes. Empty when nothing was recorded."""
+    found = fp.manifest.diagnostics.get("not_modelled")
+    if not isinstance(found, list) or not found:
+        return []
+    schemas = {c.name: c for c in fp.manifest.columns}
+    rows: list[dict[str, Any]] = []
+    for rec in found:
+        if not isinstance(rec, dict):
+            continue
+        n, ok = _hold_rate(rec, df, schemas)
+        rows.append({**{k: v for k, v in rec.items() if k in ("kind", "columns", "expression",
+                                                            "key", "attributes")},
+                     "rows": n, "holding": ok, "rate": (ok / n) if n else None})
+    rated = [r for r in rows if r["rate"] is not None]
+    lowest = min(rated, key=lambda r: r["rate"]) if rated else None
+    msg = (f"{len(rows)} relationship(s) found in the source were not modeled by this fit "
+           f"(information, not a failure)")
+    if lowest is not None:
+        what = lowest.get("expression") or f"{lowest['kind']} of {lowest['columns']}"
+        msg += f"; the least kept ({str(what)[:80]}) holds on {lowest['rate']:.1%} of the rows"
+    return [Check("not_modelled", True, msg, {"relationships": rows, "n": len(rows)})]
+
+
+def grid_checks(fp: Fingerprint, df: pl.DataFrame) -> list[Check]:
+    """The ``grid`` check of row-level output (ADR-0026, D): for a suggested panel whose
+    source has one row per (entity, period), how many validated rows repeat a pair and how
+    many pairs inside the entities' spans are missing, with the option that keeps the grid.
+    Information: it always passes. Empty when no such panel was found."""
+    out: list[Check] = []
+    for s in fp.temporal_suggestions:
+        note = s.grid_note()
+        if note is None or s.entity_col is None:
+            continue
+        e, t = s.entity_col, s.time_col
+        if e not in df.columns or t not in df.columns or df.height == 0:
+            continue
+        pairs = df.select(e, t).drop_nulls()
+        dups = pairs.height - pairs.unique().height
+        msg = (f"{dups} of {df.height} rows repeat a ({e}, {t}) pair that is unique in the "
+               f"source (information, not a failure)" if dups else
+               f"no ({e}, {t}) pair repeats (information)")
+        out.append(Check("grid", True, f"{msg}. {note}",
+                         {"entity_col": e, "time_col": t, "duplicate_rows": dups,
+                          "suggestion": s.id}))
+    return out
 
 
 def constraint_checks(fp: Fingerprint, df: pl.DataFrame) -> list[ConstraintResult]:
@@ -540,7 +706,8 @@ def _holdout_section(fp: Fingerprint, syn: pl.DataFrame, holdout: pl.DataFrame,
 def sealed_decision(targets: list[Target], results: list[TargetResult], *,
                     source_rows: int | None, synthetic_rows: int,
                     sensitivity: str | float = "standard",
-                    extra_steps: dict[str, float] | None = None) -> dict[str, Any]:
+                    extra_steps: dict[str, float] | None = None,
+                    integer: dict[str, bool | None] | None = None) -> dict[str, Any]:
     """Benjamini-Hochberg verdict over the sealed targets (see the module docstring).
 
     ``extra_steps`` holds, per target id, a distance discounted before testing (the level an
@@ -569,7 +736,8 @@ def sealed_decision(targets: list[Target], results: list[TargetResult], *,
                 floor = float(_metric(t.metric).default_tolerance)
             except Exception:
                 floor = 0.0
-            step = (resolution_step(t.metric, r.reference, r.candidate)
+            step = (resolution_step(t.metric, r.reference, r.candidate,
+                                    integer=(integer or {}).get(r.id))
                     + (extra_steps or {}).get(r.id, 0.0))
             p = p_value(max(0.0, r.distance - step), noise_threshold(t, t, n_src, n_syn), floor)
         p_values[r.id] = p
@@ -588,8 +756,12 @@ def sealed_decision(targets: list[Target], results: list[TargetResult], *,
 def validate(fp: Fingerprint, synthetic: Any, *, holdout: Any = None, seed: int = 0,
              include_multivariate: bool = True,
              expected_rows: int | None = None,
-             sensitivity: str | float = "standard") -> ValidationReport:
+             sensitivity: str | float = "standard",
+             output: str = "auto") -> ValidationReport:
     """Validate ``synthetic`` against ``fp``; see the module docstring for the semantics.
+
+    ``output``: ``"table"`` validates rows of the table model, ``"panel"`` time-ordered
+    panel output (``validate_panel``), ``"auto"`` (default) decides by ``is_panel_output``.
 
     ``synthetic`` and ``holdout`` accept anything ``io.read_table`` accepts. ``expected_rows``
     optionally asserts the synthetic row count. ``sensitivity`` sets the false-discovery rate
@@ -601,7 +773,11 @@ def validate(fp: Fingerprint, synthetic: Any, *, holdout: Any = None, seed: int 
     resolve_sensitivity(sensitivity)          # reject a bad setting before any work
     from ectype.profiling.reference import size_view
 
+    if output not in ("auto", "table", "panel"):
+        raise ValueError(f"output must be 'auto', 'table' or 'panel', not {output!r}")
     syn = read_table(synthetic)
+    if output == "panel" or (output == "auto" and is_panel_output(fp, syn)):
+        return validate_panel(fp, syn, sensitivity=sensitivity, expected_rows=expected_rows)
     hold = read_table(holdout) if holdout is not None else None
     policy = resolve_policy(fp.manifest.disclosure_policy)
     columns = {c.name: c for c in fp.manifest.columns}
@@ -644,15 +820,27 @@ def validate(fp: Fingerprint, synthetic: Any, *, holdout: Any = None, seed: int 
                 sec.notes.append(f"Pseudonymised column(s) {which}: targets and synthetic "
                                  "rows carry the fingerprint's stand-in tokens, not source "
                                  "labels.")
-    from ectype.fingerprint.comparison import NULL_LEVEL_METRICS, null_level_step
+    from ectype.fingerprint.comparison import NULL_LEVEL_METRICS, null_level_step, whole_numbers
 
     n_source = fp.manifest.dataset.source_records
     steps = {r.id: null_level_step(fp, t, r.reference, r.candidate, n_source, syn.height)
              for t, r in zip(sealed_targets, sealed.results)
              if t.metric in NULL_LEVEL_METRICS and r.error is None}
+    # tails of whole-number columns: one unit is discounted where it is a step (tail_step)
+    integer: dict[str, bool | None] = {}
+    if _TAIL_RULE == "step":
+        for t, r in zip(sealed_targets, sealed.results):
+            if t.metric != "univariate.tail" or not t.columns or r.error is not None:
+                continue
+            if not whole_numbers(fp, t.columns[0]) or t.columns[0] not in syn.columns:
+                continue
+            integer[t.id] = False
+            steps[t.id] = steps.get(t.id, 0.0) + tail_step(
+                t, r.reference, r.candidate, syn.get_column(t.columns[0]),
+                columns[t.columns[0]])
     decision = sealed_decision(sealed_targets, sealed.results, source_rows=n_source,
                                synthetic_rows=syn.height, sensitivity=sensitivity,
-                               extra_steps=steps)
+                               extra_steps=steps, integer=integer)
     sealed.notes.append(
         "Withheld from calibration (seal hash verified). Each target is checked against its own "
         "~95% tolerance; the verdict fails when a failure is beyond sampling noise after "
@@ -694,7 +882,8 @@ def validate(fp: Fingerprint, synthetic: Any, *, holdout: Any = None, seed: int 
     }
     return ValidationReport(
         header=header,
-        structural=structural_checks(fp, given, expected_rows) + sum_checks(fp, given, hold),
+        structural=(structural_checks(fp, given, expected_rows) + sum_checks(fp, given, hold)
+                    + not_modelled_checks(fp, given) + grid_checks(fp, given)),
         constraints=constraint_checks(fp, given),
         calibration=calib,
         sealed=sealed,
@@ -704,5 +893,177 @@ def validate(fp: Fingerprint, synthetic: Any, *, holdout: Any = None, seed: int 
     )
 
 
-__all__ = ["ValidationReport", "carries_tokens", "evaluate_one", "expected_columns",
+# ---------------------------------------------------------------------------------------------
+# Panel output (ADR-0026, section 6; ``validation.panel``)
+# ---------------------------------------------------------------------------------------------
+
+
+def _panel_section(fp: Fingerprint) -> dict[str, Any] | None:
+    sec = fp.manifest.temporal
+    if sec is None or not sec.enabled:
+        return None
+    data = sec.model_dump(mode="json")
+    return data if data.get("kind") == "panel" else None
+
+
+def is_panel_output(fp: Fingerprint, df: pl.DataFrame) -> bool:
+    """Whether ``df`` is time-ordered panel output of ``fp``: the fingerprint has a panel
+    section, ``df`` has exactly its entity, time and value columns, and either those are not
+    the table model's columns or ``df`` has one row per (entity, period) (row-level output
+    of a panel table repeats and misses pairs)."""
+    sec = _panel_section(fp)
+    if sec is None:
+        return False
+    cols = {sec["entity_col"], sec["time_col"], *sec["value_cols"]}
+    if set(df.columns) != cols:
+        return False
+    if set(df.columns) != set(expected_columns(fp)):
+        return True
+    e, t = sec["entity_col"], sec["time_col"]
+    return df.height > 0 and df.select(e, t).unique().height == df.height
+
+
+def _panel_structural(fp: Fingerprint, df: pl.DataFrame, sec: dict[str, Any],
+                      expected_rows: int | None) -> list[Check]:
+    e, t, values = sec["entity_col"], sec["time_col"], list(sec["value_cols"])
+    expected = [e, t, *values]
+    by_name = {c.name: c for c in fp.manifest.columns}
+    plans = sec.get("columns") or {}
+    checks: list[Check] = []
+    if list(df.columns) == expected:
+        checks.append(Check("column_names", True,
+                            f"the panel's {len(expected)} columns present, in order"))
+    else:
+        checks.append(Check("column_names", False, f"expected {expected}, got {df.columns}",
+                            {"expected": expected, "actual": list(df.columns)}))
+    mism = {}
+    for c in values:
+        want = (plans.get(c) or {}).get("dtype") or (by_name[c].physical_dtype
+                                                     if c in by_name else None)
+        if want is not None and c in df.columns and str(df.schema[c]) != want:
+            mism[c] = {"expected": want, "actual": str(df.schema[c])}
+    checks.append(Check("dtypes", not mism, "dtypes match the source" if not mism else
+                        "; ".join(f"{k}: expected {v['expected']}, got {v['actual']}"
+                                  for k, v in mism.items()), mism))
+    dups = df.height - df.select(e, t).unique().height
+    checks.append(Check("grid", dups == 0,
+                        "one row per entity and period" if dups == 0 else
+                        f"{dups} duplicate (entity, period) row(s)", {"duplicates": dups}))
+    nonwhole: dict[str, int] = {}
+    negative: dict[str, int] = {}
+    for c in values:
+        sch = by_name.get(c)
+        plan = plans.get(c) or {}
+        whole = bool(plan.get("whole")) or bool(sch is not None and (
+            sch.integer_valued or sch.logical_type == LogicalType.DISCRETE))
+        y = df[c].cast(pl.Float64).to_numpy()
+        y = y[np.isfinite(y)]
+        if whole:
+            k = int(np.sum(np.abs(y - np.round(y)) > 1e-9))
+            if k:
+                nonwhole[c] = k
+        lower = plan.get("lower")
+        if not plans and sch is not None and sch.min_value is not None and \
+                sch.min_value >= 0:
+            # a section before ADR-0026 records no column plans: the schema's bound
+            lower = 0.0
+        if lower is not None:
+            k = int(np.sum(y < float(lower) - 1e-12))
+            if k:
+                negative[c] = k
+    checks.append(Check("whole_numbers", not nonwhole,
+                        "whole-number columns hold whole numbers" if not nonwhole else
+                        "; ".join(f"{k}: {v} row(s) not whole" for k, v in nonwhole.items()),
+                        nonwhole))
+    checks.append(Check("sign", not negative,
+                        "no value below zero in a column whose source has none"
+                        if not negative else
+                        "; ".join(f"{k}: {v} row(s) below zero" for k, v in negative.items()),
+                        negative))
+    if df.height == 0:
+        checks.append(Check("row_count", False, "panel output is empty", {"n_rows": 0}))
+    elif expected_rows is not None and df.height != int(expected_rows):
+        checks.append(Check("row_count", False, f"{df.height} rows, expected {expected_rows}",
+                            {"n_rows": df.height, "expected": int(expected_rows)}))
+    else:
+        checks.append(Check("row_count", True,
+                            f"{df.height} rows, {df[e].n_unique()} entities", {}))
+    return checks
+
+
+def validate_panel(fp: Fingerprint, df: pl.DataFrame, *,
+                   sensitivity: str | float = "standard",
+                   expected_rows: int | None = None) -> ValidationReport:
+    """Validate time-ordered panel output against the panel targets recorded at fit time
+    (``validation.panel``). ``validate`` calls this when the validated frame has exactly the
+    panel's columns. The report's sealed section holds the panel targets (never tuned); the
+    calibration section is empty, as nothing is calibrated in a panel model."""
+    from ectype.fingerprint.comparison import bh_cutoff, resolve_sensitivity, sensitivity_label
+    from ectype.validation import panel as pv
+
+    q = resolve_sensitivity(sensitivity)
+    sec = _panel_section(fp)
+    if sec is None:
+        raise ValueError("this fingerprint has no panel section")
+    policy = resolve_policy(fp.manifest.disclosure_policy)
+    e, t = sec["entity_col"], sec["time_col"]
+    plans = sec.get("columns") or {}
+    pt = sec.get("panel_targets") or {}
+    results: list[TargetResult] = []
+    for tg in pt.get("targets", []):
+        dom = ((plans.get(tg["column"]) or {}).get("state") or {}).get("dominant")
+        try:
+            cand, n_c = pv.measure_target(tg, df, e, t, policy, dom)
+            dist = pv.distance(tg["metric"], float(tg["value"]), float(cand))
+            tol = pv.tolerance(tg, n_c)
+            results.append(TargetResult(tg["id"], tg["metric"], tg["metric"], [tg["column"]],
+                                        dist, tol, bool(dist <= tol + _EPS), tg["value"],
+                                        cand))
+        except Exception as exc:  # a metric failure is a failed target, not a crash
+            results.append(TargetResult(tg["id"], tg["metric"], tg["metric"], [tg["column"]],
+                                        math.inf, 0.0, False, tg.get("value"), None,
+                                        f"{type(exc).__name__}: {exc}"))
+    p_values = {r.id: (0.0 if r.error is not None else pv.p_value(r.distance, r.tolerance))
+                for r in results}
+    _, cut = bh_cutoff(list(p_values.values()), q)
+    failed = [r.id for r in results if p_values[r.id] <= cut and not r.passed]
+    decision = {"rule": "benjamini-hochberg", "sensitivity": sensitivity_label(sensitivity),
+                "q": q, "n_tests": len(results), "n_rejected": len(failed),
+                "p_cut": cut if results else None, "failed": failed, "p_values": p_values}
+    sealed = Section("sealed", "Panel targets", SEALED_EVIDENCE, results)
+    if results:
+        sealed.notes.append(
+            "Panel output: the panel targets recorded at fit time (between-entity spread, "
+            "within-entity variation, lag-1 correlation, change from one period to the next, "
+            "largest values against the entity's level, share outside the stored range, "
+            "state shares), measured on the rows the model was fitted on (outage and partial "
+            "periods left out). Nothing is tuned against them. Each tolerance is 1.96 "
+            "bootstrap (or binomial) standard deviations at the two sizes, or the metric's "
+            f"floor; Benjamini-Hochberg over {len(results)} targets "
+            f"(sensitivity {decision['sensitivity']}, q={q:g}).")
+    else:
+        sealed.notes.append("This panel fingerprint records no panel targets (written before "
+                            "ADR-0026): only the structural checks apply.")
+    calib = Section("calibration", "Calibration targets", CALIBRATION_EVIDENCE, [])
+    calib.notes.append("Panel output: a panel model has no calibration targets.")
+    constraints = [c for c in constraint_checks(fp, df) if c.error is None]
+    m = fp.manifest
+    header: dict[str, Any] = {
+        "fingerprint_hash": fp.content_hash(), "seal_hash": m.targets.seal_hash,
+        "dataset": m.dataset.name, "policy": m.disclosure_policy.profile,
+        "engine_version": __version__,
+        "fingerprint_engine_version": getattr(m.provenance, "engine_version", None),
+        "fingerprint_version": m.fingerprint_version, "n_rows": df.height,
+        "n_columns": df.width, "holdout_rows": None, "seed": 0,
+        "pseudonymised_columns": [], "reference_columns": [], "panel": True,
+        "panel_entities": int(df[e].n_unique()) if e in df.columns else None,
+    }
+    return ValidationReport(header=header,
+                            structural=_panel_structural(fp, df, sec, expected_rows),
+                            constraints=constraints, calibration=calib, sealed=sealed,
+                            holdout=None, sealed_decision=decision,
+                            constraint_aliases=fp.constraint_aliases())
+
+
+__all__ = ["ValidationReport", "carries_tokens", "is_panel_output", "validate_panel", "evaluate_one", "expected_columns",
            "pseudonym_labels", "sealed_decision", "sum_checks", "validate"]

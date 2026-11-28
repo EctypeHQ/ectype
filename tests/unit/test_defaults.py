@@ -468,9 +468,9 @@ def test_scenarios_and_calibration_on_the_default_model():
     moved = mutate(fp, shift={"a": 1.0}, n_sample=2000)
     assert moved.checks["shift[a]"]["within_tolerance"]
     assert moved.fingerprint.manifest.model.joint.kind == "chain_copula"
-    with pytest.raises(ScenarioError, match="fit with effort='fast' or joint='gaussian_copula' to change corr"):
+    with pytest.raises(ScenarioError, match="Profiler.effort='fast'.*--effort fast"):
         mutate(fp, correlation={("a", "b"): 0.2}, n_sample=2000)
-    with pytest.raises(ScenarioError, match="a Gaussian copula can: fit with effort='fast' or joint="):
+    with pytest.raises(ScenarioError, match="a Gaussian copula can: fit with it"):
         mutate(fp, missing_rate={"a": 0.1}, n_sample=2000)
     res = calibrate(fp, seed=0, n_samples=1000, budget_iterations=1)
     assert res.fingerprint.manifest.model.joint.kind == "chain_copula"

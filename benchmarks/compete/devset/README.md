@@ -74,16 +74,24 @@ python benchmarks/compete/run.py devset compare --base before.jsonl --new after.
   seeds (see below). Without `--out`, results made with other seeds go to a file of their
   own (`...-seeds-<split>-<generate>.jsonl`).
 
-`report` writes one Markdown page: a summary (median classifier AUC, tables at 0.95 or worse,
-tables at 0.75 or better, failures, worst membership AUC, median feature-column AUC) and one
-row per table with the classifier AUC, the two columns a classifier separates best with their
-single-column AUC, the feature-column AUC, validation counts, membership AUC and fit seconds.
+`report` writes one Markdown page: a summary (median feature-column AUC, tables at 0.95 or
+worse, tables at 0.75 or better, failures, worst membership AUC, median all-column AUC) and one
+row per table with both scores, the two feature columns a classifier separates best with their
+single-column AUC, validation counts, membership AUC and fit seconds. A table is judged on its
+feature-column AUC: identifier columns are regenerated, so the all-column classifier always
+tells them apart; the all-column score is shown beside it because it is what the public
+benchmark reports.
 
-`compare` prints the per-table differences, the tables whose classifier AUC moved by more
+`compare` prints the per-table differences, the tables whose feature-column AUC moved by more
 than `--noise` (default 0.02), and the summary lines side by side. Its exit code is 1 when a
 table that was `ok` in the base is not `ok` in the new file, or when membership AUC rises by
 more than `--mia-tol` (default 0.02) on a table; 2 when the new file lacks tables the base
 has; 0 otherwise. AUC values below 0.5 count as 0.5.
+
+A membership rise beyond the tolerance fails only when the base value lies below the new run's
+own 95% interval for membership AUC. Inside that interval (a holdout of a few dozen rows gives
+an interval about 0.2 wide) `compare` prints a `CHECK` line and still passes; confirm such a
+rise over several splits and seeds before dismissing it.
 
 ## Noise
 

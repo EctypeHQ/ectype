@@ -1,0 +1,4 @@
+{"chance_matches": 10, "runs": 2000, "flagged": 0, "suggestive": 0}
+{"chance_matches": 100, "runs": 2000, "flagged": 0, "suggestive": 5}
+{"chance_matches": 1000, "runs": 2000, "flagged": 4, "suggestive": 17}
+{"chance_matches": 10000, "runs": 2000, "flagged": 1, "suggestive": 8}

@@ -77,3 +77,39 @@ def test_bad_arguments(fp_path, tmp_path):
         generate_parallel(fp_path, 10, 0, chunk_size=5, workers=0, path=tmp_path / "x.parquet")
     with pytest.raises(ValueError, match="format"):
         generate_parallel(fp_path, 10, 0, chunk_size=5, path=tmp_path / "x.xlsx")
+
+
+def _places(n: int = 3000) -> pl.DataFrame:
+    """Two towns and the country around them: a latitude/longitude pair (ADR-0017), with a
+    shared location for a point mass and some rows where the pair is empty."""
+    rng = np.random.default_rng(3)
+    k = rng.choice(3, size=n, p=[0.5, 0.3, 0.2])
+    lat = np.where(k == 0, rng.normal(40.0, 0.05, n),
+                   np.where(k == 1, rng.normal(40.4, 0.1, n), rng.uniform(39.5, 41.0, n)))
+    lon = np.where(k == 0, rng.normal(-3.7, 0.06, n),
+                   np.where(k == 1, rng.normal(-3.2, 0.1, n), rng.uniform(-4.5, -2.5, n)))
+    lat[:40], lon[:40] = 40.123456, -3.654321
+    gone = rng.random(n) < 0.05
+    return pl.DataFrame({
+        "latitude": pl.Series(np.where(gone, np.nan, np.round(lat, 6))).fill_nan(None),
+        "longitude": pl.Series(np.where(gone, np.nan, np.round(lon, 6))).fill_nan(None),
+        "kind": np.array(["a", "b", "c"])[k],
+        "x": np.round(rng.normal(size=n) + k, 2),
+    })
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_parallel_equals_sequential_with_a_coordinate_pair(tmp_path, workers):
+    """The place of a pair is decoded with the chunk's own decoding stream, so chunks generated
+    by workers are byte-identical to the sequential run."""
+    fp = Profiler(seed=1).fit(_places())
+    assert len(fp.manifest.model.coordinates) == 1
+    path = tmp_path / "places.dfp"
+    fp.save(path)
+    seq = tmp_path / "seq.parquet"
+    Generator.from_fingerprint(path).generate_to(seq, 12_000, SEED, chunk_size=2_500)
+    out = tmp_path / f"par{workers}.parquet"
+    generate_parallel(path, 12_000, SEED, chunk_size=2_500, workers=workers, path=out)
+    assert out.read_bytes() == seq.read_bytes()
+    b = pl.read_parquet(out)
+    assert b.height == 12_000 and b["latitude"].null_count() == b["longitude"].null_count() > 0

@@ -200,6 +200,8 @@ Two consequences:
   stored only as `__other__`, so generated data contains the literal label `__other__`. For a
   categorical column whose dtype cannot hold that string (for example integer codes), pooled
   values come out as null, and the generation manifest counts them in `pooled_to_null`.
+  Pseudonymised columns are the exception: their pooled rows are written as fresh stand-in
+  tokens (see [Personal-looking columns](04-profiling.md#personal-looking-columns)).
 - **Missing values are modeled jointly.** A column with nulls gets a missingness indicator in the
   joint model, so missingness can depend on other columns.
 

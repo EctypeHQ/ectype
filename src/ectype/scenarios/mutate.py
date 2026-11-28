@@ -131,7 +131,7 @@ from ectype.scenarios.feasibility import (
     pinned_correlation,
     value_violation_share,
 )
-from ectype.types import LogicalType
+from ectype.types import LogicalType, Role
 
 MISSING_PREFIX = "__missing__"
 _NUMERIC = (LogicalType.CONTINUOUS, LogicalType.DISCRETE)
@@ -170,18 +170,34 @@ class AffineMarginal(MarginalModel):
     """``value = a + b * inner`` with ``b > 0`` (a monotone wrapper around any marginal).
 
     Spec: ``params = {"a", "b", "inner": {"kind", "params"}}`` and the inner model's arrays
-    under ``"inner.<name>"``. Nested affine wrappers are collapsed by :func:`compose_affine`.
+    under ``"inner.<name>"``. Nested affine wrappers are collapsed by :func:`affine_spec`.
+
+    A whole-number (discrete) inner model under a map that does not take whole numbers to
+    whole numbers (``b != 1``, or ``a`` not a whole number) has ``"spread": true``: the value
+    ``y = a + b * k`` of a draw ``k`` is written as ``floor(y)`` or ``floor(y) + 1``, the upper
+    one with probability ``y - floor(y)``, decided by the draw's position within its step of
+    the quantile function (the level ``u`` the decoder already has). The mean is then exactly
+    ``a + b * mean``; rounding ``y`` to the nearest whole number instead keeps small counts
+    where they were (``round(1.1 * k) == k`` for ``k <= 4``), and a requested change fell short.
     """
 
     kind = "affine"
 
-    def __init__(self, inner: MarginalModel, a: float = 0.0, b: float = 1.0) -> None:
+    def __init__(self, inner: MarginalModel, a: float = 0.0, b: float = 1.0, *,
+                 spread: bool = False, lower: float | None = None,
+                 upper: float | None = None) -> None:
         if not (math.isfinite(a) and math.isfinite(b)) or b <= 0:
             raise ValueError(f"affine marginal needs finite a and b > 0, got a={a}, b={b}")
         self.inner = inner
         self.a = float(a)
         self.b = float(b)
         self.discrete = bool(getattr(inner, "discrete", False))
+        self.spread = bool(spread) and self.discrete
+        #: whole numbers a spread value is never written below or above (the column's
+        #: single-column hard bounds: rounding never breaks them)
+        self.lower = None if lower is None else float(lower)
+        self.upper = None if upper is None else float(upper)
+        self._pmf: tuple[np.ndarray, np.ndarray] | None = None
 
     @classmethod
     def fit(cls, x, *, column=None, policy=None, rng=None) -> AffineMarginal:  # noqa: D102
@@ -190,16 +206,71 @@ class AffineMarginal(MarginalModel):
     def _y(self, x: np.ndarray) -> np.ndarray:
         return (np.asarray(x, dtype=np.float64) - self.a) / self.b
 
+    # -- stochastic rounding of a whole-number inner model ------------------------------------
+    def _spread_pmf(self) -> tuple[np.ndarray, np.ndarray]:
+        """Support and probabilities of the written whole numbers."""
+        if self._pmf is None:
+            k = discrete_support(self.inner)
+            cum = np.asarray(self.inner.cdf(k), dtype=np.float64)
+            p = np.clip(np.diff(np.concatenate([[0.0], cum])), 0.0, None)
+            y = self.a + self.b * k
+            lo = np.floor(y)
+            up = y - lo
+            vals = self._bounded(np.concatenate([lo, lo + 1.0]), np.concatenate([k, k]))
+            mass = np.concatenate([p * (1.0 - up), p * up])
+            support, inv = np.unique(vals, return_inverse=True)
+            self._pmf = support, np.bincount(inv, weights=mass, minlength=support.size)
+        return self._pmf
+
+    def _bounded(self, v: np.ndarray, k: np.ndarray) -> np.ndarray:
+        """Rounding of a row whose parent value ``k`` keeps the bounds never breaks them: a
+        value written below ``lower`` (above ``upper``) is written at it. A row whose parent
+        value was out of bounds already is left as it is (the rules reject it, as before)."""
+        if self.lower is not None:
+            v = np.where((k >= self.lower) & (v < self.lower), self.lower, v)
+        if self.upper is not None:
+            v = np.where((k <= self.upper) & (v > self.upper), self.upper, v)
+        return v
+
+    def _spread_cdf(self, x: Any) -> np.ndarray:
+        support, pmf = self._spread_pmf()
+        cum = np.cumsum(pmf)
+        j = np.searchsorted(support, np.floor(np.asarray(x, dtype=np.float64) + 1e-9),
+                            side="right")
+        return np.asarray(np.where(j > 0, cum[np.maximum(j - 1, 0)], 0.0), dtype=np.float64)
+
     def cdf(self, x):
+        if self.spread:
+            return self._spread_cdf(x)
         return self.inner.cdf(self._y(x))
 
     def cdf_left(self, x):
+        if self.spread:
+            return self._spread_cdf(np.ceil(np.asarray(x, dtype=np.float64) - 1e-9) - 1.0)
         return self.inner.cdf_left(self._y(x))
 
     def ppf(self, u):
-        return self.a + self.b * np.asarray(self.inner.ppf(u), dtype=np.float64)
+        if not self.spread:
+            return self.a + self.b * np.asarray(self.inner.ppf(u), dtype=np.float64)
+        u = np.asarray(u, dtype=np.float64)
+        k = np.asarray(self.inner.ppf(u), dtype=np.float64)
+        lo_u = np.asarray(self.inner.cdf_left(k), dtype=np.float64)
+        hi_u = np.asarray(self.inner.cdf(k), dtype=np.float64)
+        width = hi_u - lo_u
+        with np.errstate(invalid="ignore", divide="ignore"):
+            v = np.where(width > 0, (u - lo_u) / np.where(width > 0, width, 1.0), 0.5)
+        v = np.clip(v, 0.0, 1.0)
+        y = self.a + self.b * k
+        lo = np.floor(y)
+        return self._bounded(lo + (v >= 1.0 - (y - lo)), k)
 
     def logpdf(self, x):
+        if self.spread:
+            support, pmf = self._spread_pmf()
+            xs = np.asarray(x, dtype=np.float64)
+            j = np.clip(np.searchsorted(support, xs), 0, support.size - 1)
+            with np.errstate(divide="ignore"):
+                return np.where(support[j] == xs, np.log(pmf[j]), -np.inf)
         lp = self.inner.logpdf(self._y(x))
         if lp is None:
             return None
@@ -211,7 +282,8 @@ class AffineMarginal(MarginalModel):
 
     def to_spec(self, store: ArrayStore, prefix: str) -> ModelSpec:
         inner = self.inner.to_spec(store, f"{prefix}inner.")
-        return affine_spec(inner, self.a, self.b)
+        return affine_spec(inner, self.a, self.b, spread=self.spread, lower=self.lower,
+                           upper=self.upper)
 
     @classmethod
     def from_spec(cls, spec: ModelSpec, store: ArrayStore) -> AffineMarginal:
@@ -222,24 +294,100 @@ class AffineMarginal(MarginalModel):
         ispec = ModelSpec(kind=str(inner["kind"]), params=dict(inner.get("params", {})),
                           arrays={k[len("inner."):]: v for k, v in spec.arrays.items()
                                   if k.startswith("inner.")})
-        return cls(marginal_from_spec(ispec, store), float(p["a"]), float(p["b"]))
+        return cls(marginal_from_spec(ispec, store), float(p["a"]),  # type: ignore[arg-type]
+                   float(p["b"]), spread=bool(p.get("spread", False)),  # type: ignore[arg-type]
+                   lower=_opt(p.get("lower")), upper=_opt(p.get("upper")))
 
     def __repr__(self) -> str:
         return f"AffineMarginal({self.a:.6g} + {self.b:.6g} * {self.inner!r})"
 
 
-def affine_spec(inner: ModelSpec, a: float, b: float) -> ModelSpec:
+#: widest whole-number range a spread affine marginal enumerates
+MAX_SPREAD_GRID = 5_000_000
+
+
+def discrete_support(m: MarginalModel) -> np.ndarray:
+    """Sorted support points of a whole-number marginal (its values, a mixture's grid, or the
+    whole numbers between its 1e-12 quantiles)."""
+    grid = getattr(m, "_grid", None)
+    if grid is not None:
+        return np.asarray(grid, dtype=np.float64)
+    if isinstance(m, AffineMarginal):
+        if m.spread:
+            return m._spread_pmf()[0]
+        return m.a + m.b * discrete_support(m.inner)
+    vals = getattr(m, "values", None)
+    if vals is not None:
+        return np.unique(np.asarray(vals, dtype=np.float64))
+    lo = float(np.asarray(m.ppf(np.array([1e-12])))[0])
+    hi = float(np.asarray(m.ppf(np.array([1 - 1e-12])))[0])
+    if not (math.isfinite(lo) and math.isfinite(hi)) or hi - lo > MAX_SPREAD_GRID:
+        raise ScenarioError(f"the support of the whole-number marginal {m.kind!r} is too wide "
+                            f"to rescale")
+    return np.arange(math.floor(lo), math.ceil(hi) + 1, dtype=np.float64)
+
+
+def needs_spread(inner: MarginalModel, a: float, b: float) -> bool:
+    """Whether ``a + b * inner`` on a whole-number inner model is written by stochastic
+    rounding (the map does not take whole numbers to whole numbers)."""
+    if not getattr(inner, "discrete", False):
+        return False
+    return not (b == 1.0 and float(a).is_integer())
+
+
+def _opt(x: Any) -> float | None:
+    return None if x is None else float(x)
+
+
+def affine_spec(inner: ModelSpec, a: float, b: float, *, spread: bool = False,
+                lower: float | None = None, upper: float | None = None) -> ModelSpec:
     """Spec of ``a + b * inner`` built from an existing spec (no array copies). An ``affine``
-    inner spec is collapsed: ``a + b (a0 + b0 y) = (a + b a0) + (b b0) y``."""
+    inner spec is collapsed: ``a + b (a0 + b0 y) = (a + b a0) + (b b0) y``; the result is
+    spread when either is (see :class:`AffineMarginal`)."""
     if inner.kind == AffineMarginal.kind:
-        a0, b0 = float(inner.params["a"]), float(inner.params["b"])
-        return ModelSpec(kind=AffineMarginal.kind,
-                         params={"a": a + b * a0, "b": b * b0, "inner": inner.params["inner"]},
-                         arrays=dict(inner.arrays))
-    return ModelSpec(kind=AffineMarginal.kind,
-                     params={"a": float(a), "b": float(b),
-                             "inner": {"kind": inner.kind, "params": dict(inner.params)}},
+        a0, b0 = float(inner.params["a"]), float(inner.params["b"])  # type: ignore[arg-type]
+        params: dict[str, Any] = {"a": a + b * a0, "b": b * b0, "inner": inner.params["inner"]}
+        if spread or inner.params.get("spread"):
+            params["spread"] = True
+        _bounds(params, lower, upper)
+        return ModelSpec(kind=AffineMarginal.kind, params=params, arrays=dict(inner.arrays))
+    params = {"a": float(a), "b": float(b),
+              "inner": {"kind": inner.kind, "params": dict(inner.params)}}
+    if spread:
+        params["spread"] = True
+        _bounds(params, lower, upper)
+    return ModelSpec(kind=AffineMarginal.kind, params=params,
                      arrays={f"inner.{k}": v for k, v in inner.arrays.items()})
+
+
+def _bounds(params: dict[str, Any], lower: float | None, upper: float | None) -> None:
+    if lower is not None:
+        params["lower"] = float(lower)
+    if upper is not None:
+        params["upper"] = float(upper)
+
+
+def written_bounds(new: MarginalModel, col: ColumnSchema,
+                   constraints: Sequence[Any]) -> tuple[float | None, float | None]:
+    """The whole numbers a spread change may write, as ``(lower, upper)``: the smallest and
+    largest values of its support that every single-column hard constraint on ``col``
+    allows, where a constraint excludes some at an end (``None`` where it does not).
+    Rounding down (or up) then never writes a value the rules reject."""
+    from ectype.scenarios.feasibility import single_column_constraints, value_violation_share
+
+    if not isinstance(new, AffineMarginal) or not new.spread:
+        return None, None
+    if not single_column_constraints(constraints, col.name):
+        return None, None
+    support = new._spread_pmf()[0]
+    ok = np.array([not any(v > 0 for v in value_violation_share(
+        np.array([x]), col, constraints).values()) for x in support])
+    if ok.all() or not ok.any():
+        return None, None
+    allowed = support[ok]
+    lower = float(allowed.min()) if not ok[0] else None
+    upper = float(allowed.max()) if not ok[-1] else None
+    return lower, upper
 
 
 # ---------------------------------------------------------------------------------------------
@@ -263,6 +411,12 @@ class ScenarioResult:
       (and in ``collateral``, as expected, where they now fail).
     * ``infeasible``: empty, or explanations of requests that could only be met approximately
       (requests that cannot be met at all raise :class:`ScenarioError`).
+    * ``effects``: per column, its statistics before and after (mean, spread, category shares,
+      missing share) and how they moved, measured on the same two samples as ``achieved``.
+    * ``limits``: the hard constraints that tie a changed column to other columns and hold
+      the change back (ADR-0025, section 4): per request key and rule, the share of rows the
+      change makes break it, the expected and the achieved value, and the request that moves
+      the tied columns together.
     """
 
     fingerprint: Fingerprint
@@ -273,16 +427,24 @@ class ScenarioResult:
     expected_to_move: list[str] = field(default_factory=list)
     infeasible: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    limits: list[dict[str, Any]] = field(default_factory=list)
+    #: per column ``{"before", "after", "change", "source", "n"}``: what moved, measured on
+    #: the parent's and the new fingerprint's samples (ADR-0025, ``scenarios.effects``)
+    effects: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
         return not self.infeasible and all(c["within_tolerance"] for c in self.checks.values())
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, effects: bool = True) -> dict[str, Any]:
+        """The result as JSON. ``effects=False`` leaves out the per-column statistics (the
+        mutated fingerprint's ``scenario`` diagnostics are written that way)."""
         return json_safe({
+            **({"effects": self.effects} if effects and self.effects else {}),
             "requested": self.requested, "achieved": self.achieved, "checks": self.checks,
             "collateral": self.collateral, "expected_to_move": self.expected_to_move,
             "infeasible": self.infeasible, "notes": self.notes,
+            **({"limits": self.limits} if self.limits else {}),
         })
 
     def summary(self) -> str:
@@ -516,6 +678,11 @@ class _Rows:
         if t.kind == "difference":
             a, b = self.st.affine.get(Structure.latent(t), (0.0, 1.0))
             return self.new(t.inputs[0]) + Structure.sign(t) * (a + b * self.gap(t))
+        if t.kind == "copy":                    # the copies move with their base
+            scale = float(t.params.get("scale", 1))  # type: ignore[arg-type]
+            old = self.parent(col)
+            same = np.isclose(old, self.parent(t.inputs[0]) * scale, rtol=1e-12, atol=0.0)
+            return np.where(same, self.new(t.inputs[0]) * scale, old)
         x, y = (self.new(c) for c in t.inputs)
         op = t.params.get("op")
         with np.errstate(all="ignore"):
@@ -548,6 +715,8 @@ class _State:
         #: the change ``value -> a + b * value`` this request applies, per column of the joint
         #: model (plain columns and the hidden gaps of difference targets)
         self.affine: dict[str, tuple[float, float]] = {}
+        #: whole-number columns changed by stochastic rounding (``AffineMarginal.spread``)
+        self.rounded: set[str] = set()
         #: correlation requests translated to a hidden gap: ``"a,b" -> (slot a, slot b, sign)``
         self.translated: dict[str, tuple[str, str, float]] = {}
         self._reference = reference
@@ -567,25 +736,44 @@ class _State:
                     f"transform): it has no model of its own and cannot be mutated directly. "
                     f"Mutate its input(s) {', '.join(repr(c) for c in t.inputs)} instead; "
                     f"{col!r} is recomputed from them")
+            if t.kind == "copy":
+                raise ScenarioError(
+                    f"{what}: column {col!r} is a near-copy of {t.inputs[0]!r} (a copy "
+                    f"transform, ADR-0021): it is a copy of its base on most rows and cannot "
+                    f"be mutated on its own. Mutate {t.inputs[0]!r} instead; the copies move "
+                    f"with it")
             if t.kind != "difference" or Structure.latent(t) not in self.model.marginals:
                 raise ScenarioError(f"{what}: column {col!r} is computed by a {t.kind!r} "
                                     f"transform that this engine cannot mutate")
             return self.columns[col]
+        for pair in self.model.coordinates:
+            if col in (pair.latitude, pair.longitude):
+                raise ScenarioError(
+                    f"{what}: column {col!r} is one half of the coordinate pair "
+                    f"({pair.latitude!r}, {pair.longitude!r}), modelled as one place "
+                    f"(ADR-0017): it has no model of its own and cannot be mutated directly. "
+                    f"Fit with the pair as two columns to model the column itself (Python: "
+                    f"Profiler(coordinates='off'); command line: ectype profile "
+                    f"--no-coordinates)")
         for spec in self.model.sums:
             # a column a sum computes (ADR-0014) has no model of its own
-            made = (spec.parts if spec.mode == "split"
+            made = (spec.parts if spec.mode in ("split", "ratio")
                     else [spec.total] if spec.mode == "sum" else [])
             if col in made:
                 from ectype.profiling.sums import sum_text
 
-                hint = (f"Mutate its total {spec.total!r} instead: the parts keep their shares "
-                        f"of it" if spec.mode == "split" and spec.total is not None
+                hint = (f"Mutate its base {spec.total!r} instead: the column keeps its ratio "
+                        f"to it (a replicate weight, ADR-0023)" if spec.mode == "ratio"
+                        else f"Mutate its total {spec.total!r} instead: the parts keep their "
+                        f"shares of it" if spec.mode == "split" and spec.total is not None
                         else "Mutate its parts instead" if spec.mode == "sum"
                         else "Its share of the constant total is modeled, not the column")
                 raise ScenarioError(
                     f"{what}: column {col!r} is computed by a sum ({sum_text(spec)}, mode "
                     f"{spec.mode}): it has no model of its own and cannot be mutated directly. "
-                    f"{hint}, or fit with structure='off' to model the column itself")
+                    f"{hint}, or fit without the sums the profiler finds by itself to model "
+                    f"the column itself (Python: Profiler(structure='confirmed'); command "
+                    f"line: ectype profile --structure confirmed; a sum you declared stays)")
         if col not in self.model.marginals or col not in self.model.encodings:
             raise ScenarioError(f"{what}: column {col!r} is not a modeled feature (role "
                                 f"{self.columns[col].role!s}); only modeled columns can be "
@@ -672,6 +860,13 @@ class _State:
         return _GapMoments(mean_new, mean_gap, mean_old + sign * mean_gap)
 
 
+ROUNDING_NOTE = (
+    "{col}: a whole-number column changed by stochastic rounding: each value a + b * k is "
+    "written as one of the two whole numbers next to it, with the chance that keeps the mean, "
+    "so the mean moves exactly as requested and the spread grows by the rounding's own "
+    "variance (about x1.13 instead of x1.10 for +10% on a count of mean 1.5)")
+
+
 def _datetime_delta(delta: Any, col: ColumnSchema) -> float:
     if isinstance(delta, _dt.timedelta):
         if col.is_date or col.datetime_unit == "d":
@@ -688,10 +883,11 @@ def _check_single_column_constraints(st: _State, col: str, shares: dict[str, flo
         extra = share - before.get(cid, 0.0)
         if share >= VIOLATION_RAISE:
             raise ScenarioError(
-                f"infeasible: after the change {share:.0%} of {col!r}'s distribution "
-                f"violates hard constraint {cid!r}; rejection sampling would have to discard "
-                f"most of the population, so the requested change cannot be met. Relax or "
-                f"remove the constraint, or request a smaller change")
+                f"infeasible: after the change most of {col!r}'s distribution violates hard "
+                f"constraint {cid!r}; rejection sampling would have to discard most of the "
+                f"population, so the requested change cannot be met. Relax or remove the "
+                f"constraint, or request a smaller change",
+                details={"column": col, "rule": cid, "violating_share": share})
         if extra > VIOLATION_REPORT:
             st.infeasible.append(
                 f"{col}: {share:.1%} of the mutated distribution violates hard constraint "
@@ -783,11 +979,14 @@ def _apply_affine_target(st: _State, col: str, cs: ColumnSchema, t: TransformSpe
             if root <= 0:
                 floor = math.sqrt(max(mom.var_base - mom.cov ** 2 / mom.var_gap, 0.0))
                 raise ScenarioError(
-                    f"infeasible: {what} asks for a standard deviation of {wanted_std:.6g} "
-                    f"for {col!r}, but {col!r} is computed as {plain} and {given} its "
-                    f"standard deviation cannot go below {floor:.6g} (a factor of "
-                    f"{floor / ((k or 1.0) * mom.std_target):.4g}): that much comes from "
-                    f"{base!r} alone. Scale {base!r} as well")
+                    f"infeasible: {what} asks for a spread of {col!r} below what {base!r} "
+                    f"alone gives it: {col!r} is computed as {plain}, and {given} its "
+                    f"standard deviation cannot go that low. Scale {base!r} as well (Python: "
+                    f"scale={{{base!r}: ..., {col!r}: ...}}; command line: ectype mutate "
+                    f"--scale {base}=... --scale {col}=...)",
+                    details={"column": col, "base": base, "requested_std": wanted_std,
+                             "smallest_std": floor,
+                             "smallest_factor": floor / ((k or 1.0) * mom.std_target)})
             gap_scale = root
             gap_shift = sign * (wanted_mean - mom.mean_base) - gap_scale * mom.mean_gap
         elif k is not None:
@@ -799,42 +998,57 @@ def _apply_affine_target(st: _State, col: str, cs: ColumnSchema, t: TransformSpe
             if gap_scale <= 0:
                 side = "below" if sign > 0 else "above"
                 raise ScenarioError(
-                    f"infeasible: {what} asks for a mean of {k * mom.mean_target:.6g} for "
-                    f"{col!r}, but {col!r} is computed as {plain} with delta >= 0, so {given} "
-                    f"its mean cannot go {side} the mean of {base!r} ({mom.mean_base:.6g}): "
-                    f"the multiplier must stay {'above' if sign > 0 else 'below'} "
-                    f"{mom.mean_base / mom.mean_target:.4g}. Change {base!r} as well")
+                    f"infeasible: {what} asks for a mean of {col!r} {side} the mean of "
+                    f"{base!r}, but {col!r} is computed as {plain} with delta >= 0, so {given} "
+                    f"its mean cannot go {side} the mean of {base!r}. Change {base!r} as well "
+                    f"(Python: mean_multiplier={{{base!r}: {k:g}, {col!r}: {k:g}}}; command "
+                    f"line: ectype mutate --mean-multiplier {base}={k:g} --mean-multiplier "
+                    f"{col}={k:g})",
+                    details={"column": col, "base": base,
+                             "requested_mean": k * mom.mean_target,
+                             "base_mean": mom.mean_base,
+                             "limit_multiplier": mom.mean_base / mom.mean_target})
             gap_shift = sign * (d or 0.0)
         else:
             gap_shift = sign * (wanted_mean - mom.mean_base) - mom.mean_gap
 
     # delta >= 0 is what makes the ordering hold by construction: it has to survive the change
     # (a signed gap models out-of-order rows and guarantees no ordering: nothing to keep)
-    new_spec = affine_spec(spec0, gap_shift, gap_scale)
+    gap_spread = needs_spread(m0, gap_shift, gap_scale)
+    if gap_spread:
+        st.rounded.add(col)
+        st.notes.append(ROUNDING_NOTE.format(col=col))
+    new_spec = affine_spec(spec0, gap_shift, gap_scale, spread=gap_spread,
+                           lower=0.0 if gap_spread and not Structure.signed(t) else None)
     new = marginal_from_spec(new_spec, st.arrays)
     low0, low = _lower_end(m0), _lower_end(new)
     tolerance = 1e-9 * max(abs(low0), abs(gap_shift), 1e-300)
     if not Structure.signed(t) and low < min(0.0, low0) - tolerance:
         share = float(np.asarray(m0.cdf_left(np.array([-gap_shift / gap_scale])))[0])
         wrong = f"{col} < {base}" if sign > 0 else f"{col} > {base}"
+        details: dict[str, object] = {"column": col, "base": base, "broken_share": share}
         if exact:
             limit = float(base_shift or 0.0) - sign * low0
-            hint = (f"The smallest gap the model generates is {low0:g}{unit}, so the largest "
-                    f"shift in that direction is {limit:g}{unit}. Shift {base!r} by the same "
-                    f"amount (the gap is then unchanged), or use mean_multiplier, which "
-                    f"rescales the gap and keeps it non-negative")
+            details.update(smallest_gap=low0, largest_shift=limit)
+            per = f", in{unit}" if unit else ""
+            hint = (f"The largest shift in that direction is the smallest gap the model "
+                    f"generates (in the error's details{per}). Shift {base!r} by the same amount, "
+                    f"so the gap is unchanged (Python: shift={{{base!r}: ..., {col!r}: ...}}; "
+                    f"command line: ectype mutate --shift {base}=... --shift {col}=...), or use "
+                    f"mean_multiplier (--mean-multiplier), which rescales the gap and keeps it "
+                    f"non-negative")
         elif f is not None:
             hint = ("Widening the spread about the mean pushes the smallest gaps below zero. "
-                    f"Scale {base!r} instead, or use mean_multiplier, which rescales the gap "
-                    f"and keeps it non-negative")
+                    f"Scale {base!r} instead, or use mean_multiplier (--mean-multiplier), which "
+                    f"rescales the gap and keeps it non-negative")
         else:
             hint = (f"Request a change of {col!r} that leaves room for the gap, or change "
                     f"{base!r} to match")
-        rows_hit = f"{share:.1%} of the rows" if share >= 0.001 else "some rows"
         raise ScenarioError(
             f"infeasible: {what} {given} needs a negative gap between {col!r} and {base!r} "
-            f"for {rows_hit} ({wrong}). {col!r} is computed as {plain} with delta >= 0, and a "
-            f"request on {col!r} is met by changing delta. {hint}")
+            f"on some rows ({wrong}; their share is in the error's details). {col!r} is "
+            f"computed as {plain} with delta >= 0, and a request on {col!r} is met by "
+            f"changing delta. {hint}", details=details)
     st.model.marginals[latent] = new_spec
     st.affine[latent] = (gap_shift, gap_scale)
     rows = st.rows()
@@ -855,7 +1069,8 @@ def _apply_affine_target(st: _State, col: str, cs: ColumnSchema, t: TransformSpe
               f"mapped to {gap_shift:.6g} + {gap_scale:.6g} * delta")
     st.notes.append(f"{col}: computed as {plain}; {what} {given} is met by changing its gap "
                     f"(the hidden column {latent}, {change})")
-    if latent_schema(t).integer_valued and (gap_scale != 1.0 or gap_shift != round(gap_shift)):
+    if latent_schema(t).integer_valued and col not in st.rounded \
+            and (gap_scale != 1.0 or gap_shift != round(gap_shift)):
         st.notes.append(f"{col}: its gap is integer-valued; mutated values are rounded to "
                         f"integers at generation")
 
@@ -926,8 +1141,17 @@ def _apply_affine(st: _State, shift: dict[str, Any], scale: dict[str, float],
                  else _number(shift[col], f"shift[{col!r}]"))
             a += d
             st.requested[f"shift[{col}]"] = d
-        spec = affine_spec(st.model.marginals[col], a, b)
+        spread = needs_spread(m0, a, b)
+        spec = affine_spec(st.model.marginals[col], a, b, spread=spread)
         new = marginal_from_spec(spec, st.arrays)
+        if spread:
+            lower, upper = written_bounds(new, cs, st.manifest.constraints.confirmed)
+            if lower is not None or upper is not None:
+                spec = affine_spec(st.model.marginals[col], a, b, spread=True, lower=lower,
+                                   upper=upper)
+                new = marginal_from_spec(spec, st.arrays)
+            st.rounded.add(col)
+            st.notes.append(ROUNDING_NOTE.format(col=col))
         # feasibility against the single-column hard constraints
         _check_single_column_constraints(
             st, col, constraint_violation_share(new, cs, st.manifest.constraints.confirmed),
@@ -942,7 +1166,7 @@ def _apply_affine(st: _State, shift: dict[str, Any], scale: dict[str, float],
             upd["max_value"] = a + b * cs.max_value
         if upd:
             st.columns[col] = cs.model_copy(update=upd)
-        if cs.integer_valued and (b != 1.0 or a != round(a)):
+        if cs.integer_valued and (b != 1.0 or a != round(a)) and col not in st.rounded:
             st.notes.append(f"{col}: integer-valued column; mutated values are rounded to "
                             f"integers at generation")
         st.mark(col, "affine")
@@ -1005,9 +1229,16 @@ def _apply_category_probs(st: _State, req: dict[str, Any], preserve: bool) -> No
         want: dict[int, float] = {}
         for lab, p in probs.items():
             key = _label_key(lab)
+            if cs.logical_type == LogicalType.BOOLEAN and key.lower() in ("true", "false"):
+                key = key.capitalize()          # a true/false column's labels: True, False
             if key not in labels:
-                raise ScenarioError(f"category_probs[{col!r}]: label {key!r} does not exist; "
-                                    f"labels are {labels}")
+                raise ScenarioError(
+                    # the label quoted is the one the caller asked for, which the fingerprint
+                    # does not hold; labels the fingerprint does hold are never quoted
+                    f"category_probs[{col!r}]: label {key!r} does not exist in {col!r} "
+                    f"(labels are case-sensitive; the column's labels are listed by Python: "
+                    f"fp.manifest.model.marginals, and on the command line by ectype "
+                    f"inspect)", details={"column": col, "label": key})
             v = _number(p, f"category_probs[{col!r}][{key!r}]")
             if not 0.0 <= v <= 1.0:
                 raise ScenarioError(f"category_probs[{col!r}][{key!r}] must be in [0, 1], "
@@ -1126,9 +1357,10 @@ def _apply_missing(st: _State, req: dict[str, Any]) -> None:
             if rate < base_rate - 1e-9:
                 raise ScenarioError(
                     f"infeasible: missing_rate[{col!r}] = {rate:g} is below the null rate of "
-                    f"{base!r} ({base_rate:g}). {col!r} is computed as "
-                    f"{Structure.formula(t, hidden=False)}, so it is missing whenever "
-                    f"{base!r} is; lower missing_rate[{base!r}] as well")
+                    f"{base!r}. {col!r} is computed as {Structure.formula(t, hidden=False)}, "
+                    f"so it is missing whenever {base!r} is; lower missing_rate[{base!r}] as "
+                    f"well (command line: ectype mutate --missing-rate {base}=...)",
+                    details={"column": col, "base": base, "base_rate": base_rate})
             # missing = base missing, or the gap's own indicator (independent of it)
             model_rate = min(max((rate - base_rate) / (1.0 - base_rate), 0.0), 1.0 - 1e-12)
         spec = st.model.missingness.get(name)
@@ -1154,8 +1386,8 @@ def _apply_missing(st: _State, req: dict[str, Any]) -> None:
             else:
                 raise ScenarioError(f"missing_rate[{col!r}]: the column has no missingness "
                                     f"indicator and the joint model {joint.kind!r} cannot be "
-                                    f"extended with one (a Gaussian copula can: fit with "
-                                    f"effort='fast' or joint='gaussian_copula')")
+                                    f"extended with one (a Gaussian copula can: fit with it, "
+                                    f"(Python: Profiler(effort='fast') or Profiler(joint='gaussian_copula'); command line: ectype profile --effort fast, or --joint gaussian_copula))")
             st.model.missingness[name] = ModelSpec(
                 kind="bernoulli_indicator",
                 params={"column": name, "rate": model_rate, "latent_column": latent})
@@ -1194,8 +1426,8 @@ def _apply_correlation(st: _State, req: Any, preserve: bool) -> dict[str, float]
     if joint is None or joint.kind != GaussianCopula.kind:
         raise ScenarioError(f"correlation changes need a gaussian_copula joint model; this "
                             f"fingerprint has {None if joint is None else joint.kind!r} "
-                            f"(fit with effort='fast' or joint='gaussian_copula' to change "
-                            f"correlations)")
+                            f"(fit with a Gaussian copula to change correlations, "
+                            f"(Python: Profiler(effort='fast') or Profiler(joint='gaussian_copula'); command line: ectype profile --effort fast, or --joint gaussian_copula))")
     cop = GaussianCopula.from_spec(joint, st.arrays)
     pos = {c: i for i, c in enumerate(cop.columns)}
     structure = st.structure
@@ -1251,8 +1483,9 @@ def _apply_correlation(st: _State, req: Any, preserve: bool) -> dict[str, float]
             raise ScenarioError(
                 f"infeasible: correlation ({a}, {b}) = {rho:+.3f} cannot be reached together "
                 f"with the {'requested' if len(spec_pairs) > 1 else 'existing'} dependence "
-                f"(nearest valid value {got:+.3f}). "
-                + explain_not_pd(naive, cop.columns, slot_pairs))
+                f"(the nearest valid value is in the error's details). "
+                + explain_not_pd(naive, cop.columns, slot_pairs, values=False),
+                details={"pair": [a, b], "requested": rho, "nearest": got})
         if abs(got - rho) > PIN_REPORT:
             st.infeasible.append(f"correlation ({a}, {b}): requested {rho:+.4f}, achieved "
                                  f"{got:+.4f} after projection to a valid correlation matrix")
@@ -1331,6 +1564,115 @@ def _apply_seasonality(st: _State, req: dict[str, Any]) -> dict[str, float]:
         st.requested[f"seasonality_strength[{col}]"] = factor
     st.manifest.temporal = ReservedSection.model_validate(data)
     return applied
+
+
+#: a rule tying a changed column to another is reported when the change makes at least this
+#: share more of the candidate rows break it
+RULE_REPORT = 0.02
+#: candidate rows the rule check draws from the parent per round, at most
+RULE_ROWS = 20_000
+#: ... until the rules keep this many of them after the change, or this many were drawn
+RULE_KEPT = 2_000
+RULE_MAX_ROWS = 400_000
+
+
+def _moved_columns(st: _State) -> list[str]:
+    """Source columns whose values the request changes (requested, or moving with an input)."""
+    kinds = {"affine", "shifted", "dependent", "gap"}
+    return [c for c in st.columns if st.changed.get(c, set()) & kinds]
+
+
+def _request_form(name: str, cols: Sequence[str], value: float) -> tuple[str, str]:
+    """``(python, command line)`` of one request applied to several columns."""
+    py = {"shift": "shift", "mean_multiplier": "mean_multiplier", "scale": "scale"}[name]
+    flag = {"shift": "--shift", "mean_multiplier": "--mean-multiplier", "scale": "--scale"}[name]
+    args = ", ".join(f"{c!r}: {value:g}" for c in cols)
+    return f"{py}={{{args}}}", " ".join(f"{flag} {c}={value:g}" for c in cols)
+
+
+def rule_limits(st: _State, *, n: int, seed: int) -> list[dict[str, Any]]:
+    """How the hard constraints that tie a changed column to other columns hold the change
+    back (ADR-0025, section 4).
+
+    The change is applied to candidate rows drawn from the parent model before rejection
+    (what the generator draws, constraints not yet applied). A rule is reported when it
+    rejects at least ``RULE_REPORT`` more of them after the change than before: those rows are
+    redrawn at generation, so the population that remains has moved less than requested. For
+    each requested change, the expected result is measured on the candidates the rules keep,
+    before and after. Returns one entry per (request key, rule)."""
+    from ectype.generation.enforce import violation_masks
+    from ectype.generation.generator import Generator, _RunStats
+    from ectype.io.values import values_to_column
+
+    moved = _moved_columns(st)
+    if not moved:
+        return []
+    gen = Generator(st.parent)
+    hard = list(gen.plan.constraints)
+    ties = [c for c in hard if len(c.columns) >= 2 and c.columns & set(moved)]
+    if not ties:
+        return []
+    joint_rng = stream(seed, "scenario", "rules", "joint")
+    decode_rng = stream(seed, "scenario", "rules", "decode")
+    schemas = {c.name: c for c in st.parent.manifest.columns}
+    parts: list[pl.DataFrame] = []
+    drawn = kept_after = 0
+    # draw until the rules keep enough rows after the change to measure what remains
+    while True:
+        part = gen._candidates(int(n), joint_rng, decode_rng, _RunStats())
+        parts.append(part.drop([c for c in part.columns if c.startswith("__")]))
+        drawn += part.height
+        frame = pl.concat(parts, how="vertical_relaxed")
+        rows = _Rows(st, frame)
+        changed = frame.with_columns([
+            values_to_column(rows.new(c), schemas[c]).alias(c).cast(frame.schema[c],
+                                                                     strict=False)
+            for c in moved if c in frame.columns])
+        before, after = violation_masks(frame, hard), violation_masks(changed, hard)
+        kept0 = ~np.any(np.stack(list(before.values())), axis=0)
+        kept1 = ~np.any(np.stack(list(after.values())), axis=0)
+        kept_after = int(kept1.sum())
+        if kept_after >= RULE_KEPT or drawn >= RULE_MAX_ROWS or part.height == 0:
+            break
+    out: list[dict[str, Any]] = []
+    params = st.requested.get("__affine_params__", {})
+    for c in ties:
+        extra = float(after[c.id].mean() - before[c.id].mean())
+        if extra < RULE_REPORT:
+            continue
+        for col in sorted(set(params) & c.columns):
+            others = sorted(c.columns - {col} - set(params))
+            x0 = rows.parent(col)[kept0]
+            x1 = rows.new(col)[kept1]
+            x0, x1 = x0[np.isfinite(x0)], x1[np.isfinite(x1)]
+            if x0.size == 0 or x1.size == 0:
+                continue
+            for name in ("mean_multiplier", "scale", "shift"):
+                key = f"{name}[{col}]"
+                if key not in st.requested:
+                    continue
+                want = float(st.requested[key])
+                if name == "shift":
+                    got = float(x1.mean() - x0.mean())
+                elif name == "mean_multiplier":
+                    got = float(x1.mean() / x0.mean()) if x0.mean() else float("nan")
+                else:
+                    got = float(x1.std() / x0.std()) if x0.std() else float("nan")
+                py, cli = _request_form(name, [col, *others], want)
+                out.append({"key": key, "rule": c.id, "expression": c.spec.expression,
+                            "column": col, "tied_to": others, "requested": want,
+                            "expected": got, "broken_share": extra,
+                            "suggest_python": py, "suggest_cli": f"ectype mutate {cli}"})
+    return out
+
+
+def _limit_text(lim: dict[str, Any]) -> str:
+    tied = ", ".join(repr(c) for c in lim["tied_to"]) or "the other columns of the rule"
+    return (f"{lim['key']}: hard constraint {lim['rule']!r} ({lim['expression']}) ties "
+            f"{lim['column']!r} to {tied}; after the change {lim['broken_share']:.0%} more of "
+            f"the rows break it and are redrawn at generation, so about {lim['expected']:.4g} of "
+            f"the requested {lim['requested']:.4g} is expected. To move them together, change "
+            f"{tied} as well ({lim['suggest_python']}; command line: {lim['suggest_cli']})")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1571,9 +1913,19 @@ def mutate(fp: Fingerprint, *, column: str | None = None, shift: Any = None, sca
     requested_public = json_safe({k: v for k, v in st.requested.items()})
     st.requested["__affine_params__"] = affine_params
     parent_hash = fp.content_hash()
+    from ectype.scenarios.provenance import origin
+
+    # what the parent was; provenance.config stays the first fingerprint's (ADR-0025)
+    parent_origin = {**origin(fp), "config": "parent"}
     st.manifest.provenance.lineage = [*fp.manifest.provenance.lineage, {
         "op": "mutate", "parent": parent_hash, "changes": requested_public,
-        "preserve_dependencies": bool(preserve_dependencies), "seed": int(seed)}]
+        "preserve_dependencies": bool(preserve_dependencies), "seed": int(seed),
+        "origin": json_safe(parent_origin)}]
+
+    # two-column rules that hold the change back, measured before generating (ADR-0025)
+    limits = rule_limits(st, n=min(int(n_sample), RULE_ROWS), seed=gen_seed)
+    for lim in limits:
+        st.infeasible.append(_limit_text(lim))
 
     draft = untargeted(st.manifest, st.arrays, fp.diagnostics)
     try:
@@ -1586,6 +1938,8 @@ def mutate(fp: Fingerprint, *, column: str | None = None, shift: Any = None, sca
     assert rows is not None
     base_sample = rows.frame
     achieved, checks = _measure(st, base_sample, new_sample, corr_achieved, seasonal)
+    for lim in limits:
+        lim["achieved"] = checks.get(lim["key"], {}).get("achieved")
     expected = _expected_to_move(st) if preserve_dependencies else []
     collateral = _collateral(st, base_sample, new_sample, expected)
     for key, c in checks.items():
@@ -1599,15 +1953,46 @@ def mutate(fp: Fingerprint, *, column: str | None = None, shift: Any = None, sca
                     "describe this population")
     result = ScenarioResult(fingerprint=draft, requested=requested_public, achieved=achieved,
                             checks=checks, collateral=collateral, expected_to_move=expected,
-                            infeasible=list(st.infeasible), notes=list(st.notes))
+                            infeasible=list(st.infeasible), notes=list(st.notes),
+                            limits=json_safe(limits))
+    from ectype.scenarios.effects import change, sample_stats
+
+    for cs in st.manifest.columns:
+        if cs.name in base_sample.columns and cs.name in new_sample.columns and                 cs.role in (Role.FEATURE, Role.PSEUDONYM, Role.DERIVED):
+            b = sample_stats(base_sample.get_column(cs.name), fp.manifest.column(cs.name))
+            a = sample_stats(new_sample.get_column(cs.name), cs)
+            result.effects[cs.name] = {"before": b, "after": a, "change": change(b, a),
+                                       "source": "sample", "n": int(new_sample.height)}
+            if cs.name in st.rounded:
+                result.effects[cs.name]["rounding"] = "stochastic"
     diags = dict(fp.diagnostics)
-    diags["scenario"] = result.to_dict()
+    diags["scenario"] = result.to_dict(effects=False)
     draft = untargeted(st.manifest, st.arrays, diags)
     out, _ = retarget(draft, n=n_sample, seed=gen_seed, op="mutate", sample=new_sample)
     result.fingerprint = out
     return result
 
 
-__all__ = ["AFFINE_INVARIANT", "AffineMarginal", "ScenarioResult", "affine_spec",
+def check_rules(fp: Fingerprint, *, column: str | None = None, shift: Any = None,
+                scale: Any = None, mean_multiplier: Any = None, seed: int = 0,
+                n_sample: int = 5000) -> list[dict[str, Any]]:
+    """Dry run of the rule check of ``mutate`` (ADR-0025, section 4): which hard constraints
+    that tie a column to others would hold ``shift`` / ``scale`` / ``mean_multiplier`` back,
+    by how much, and what to request instead. Nothing is built; ``n_sample`` rows are drawn
+    from ``fp`` (candidates before rejection, and a sample for changes of a computed column).
+    Raises :class:`ScenarioError` for a request ``mutate`` would refuse."""
+    from ectype.generation.generator import Generator
+    from ectype.profiling.reference import model_view
+
+    gen_seed = sample_seed(seed)
+    st = _State(fp, reference=lambda: model_view(
+        Generator(fp).generate(int(n_sample), seed=gen_seed), fp.manifest))
+    _apply_affine(st, _per_column("shift", shift, column), _per_column("scale", scale, column),
+                  _per_column("mean_multiplier", mean_multiplier, column))
+    return json_safe(rule_limits(st, n=min(int(n_sample), RULE_ROWS), seed=gen_seed))
+
+
+__all__ = ["AFFINE_INVARIANT", "check_rules", "AffineMarginal", "ScenarioResult", "affine_spec",
+           "discrete_support", "needs_spread",
            "current_missing_rates", "json_safe", "linked_groups", "mutate", "retarget",
            "sample_seed", "untargeted"]

@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import shlex
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -30,7 +31,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from ectype._version import FORMAT_VERSION, __version__
-from ectype.errors import EctypeError
+from ectype.errors import EctypeError, ProfilingError
 
 if TYPE_CHECKING:
     from ectype.generation.manifest import GenerationManifest
@@ -96,6 +97,67 @@ def _joint_line(fp: Any) -> str:
     if note:
         line += f"; {note}"
     return line
+
+
+def _budget_notes(fp: Any) -> list[str]:
+    """The fit budget's notes (ADR-0024): one sentence per limit applied, none without one."""
+    rec = (fp.manifest.diagnostics or {}).get("budget") or {}
+    return [str(n) for n in rec.get("notes") or []]
+
+
+#: a fit announces itself on standard error when the engine expects it to take longer than
+#: this (seconds), and standard error is a terminal or ``--progress`` is given
+PROGRESS_AFTER = 10.0
+#: an input file at least this large is announced while it is read (bytes)
+PROGRESS_READ_BYTES = 200 * 2**20
+
+
+def _clock(seconds: float) -> str:
+    s = int(round(seconds))
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def _duration(seconds: float) -> str:
+    s = int(round(seconds))
+    if s < 60:
+        return f"{max(s, 1)} s"
+    if s < 3600:
+        return f"{s // 60} min {s % 60:02d} s"
+    return f"{s // 3600} h {s % 3600 // 60:02d} min"
+
+
+class _ProgressPrinter:
+    """``Profiler(progress=...)`` for ``ectype profile``: the estimate once, then one line per
+    step, on standard error. Silent unless ``enabled`` (a terminal, or ``--progress``) and the
+    engine's estimate is above ``PROGRESS_AFTER`` seconds; standard output is never used."""
+
+    def __init__(self, enabled: bool, stream: Any = None) -> None:
+        self.enabled = enabled
+        self.stream = stream if stream is not None else sys.stderr
+        self.active = False
+        self.decided = False
+
+    def say(self, text: str) -> None:
+        print(f"{PROG}: {text}", file=self.stream, flush=True)
+
+    def __call__(self, ev: Any) -> None:
+        if not self.enabled:
+            return
+        if not self.decided and ev.estimate > 0:
+            self.decided = True
+            self.active = ev.estimate > PROGRESS_AFTER
+            if self.active:
+                rows = (f", statistics from {ev.fit_rows:,} rows"
+                        if ev.fit_rows < ev.rows else "")
+                self.say(f"fitting {ev.rows:,} rows x {ev.columns} columns{rows}; expected to "
+                         f"take about {_duration(ev.estimate)} (estimate for the reference "
+                         f"machine, ADR-0024)")
+        if not self.active:
+            return
+        if ev.stage == "done":
+            self.say(f"fitted in {_duration(ev.elapsed)}")
+        else:
+            self.say(f"[{_clock(ev.elapsed)}] {ev.stage}")
 
 
 def cmd_calibrate(args: argparse.Namespace) -> int:
@@ -254,7 +316,9 @@ def cmd_timeseries(args: argparse.Namespace) -> int:
     from ectype.temporal.pipeline import generate_temporal
 
     fp = _load_fp(args.fingerprint)
-    req: dict[str, Any] = {"count_policy": args.count_policy}
+    req: dict[str, Any] = {}
+    if args.count_policy is not None:
+        req["count_policy"] = args.count_policy
     if args.entities is not None:
         req["n_entities"] = args.entities
     for key in ("start", "end", "periods", "freq", "rows"):
@@ -269,6 +333,13 @@ def cmd_timeseries(args: argparse.Namespace) -> int:
 
 # Small helpers
 # ---------------------------------------------------------------------------------------------
+
+
+def _is_terminal(stream: Any) -> bool:
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError):
+        return False
 
 
 def _out(text: str = "") -> None:
@@ -288,11 +359,22 @@ def _existing(path: str | Path, what: str = "file") -> Path:
 
 def _read_table(path: str | Path, what: str) -> Any:
     """Read an input table; a file that is not a readable table is an input error (exit 3)."""
+    import warnings
+
     from ectype.io import read_table
+    from ectype.io.adapters import TextColumnWarning
 
     p = _existing(path, what)
     try:
-        return read_table(p)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", TextColumnWarning)
+            table = read_table(p)
+        for w in caught:
+            if issubclass(w.category, TextColumnWarning):
+                print(f"{PROG}: warning: {w.message}", file=sys.stderr)
+            else:
+                warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
+        return table
     except (EctypeError, MemoryError):
         raise
     except Exception as exc:  # noqa: BLE001 - the reader's own error, named on one line
@@ -466,6 +548,10 @@ def _transform_model(t: Any, m: Any) -> str:
         return f"{t.inputs[0]} {op} delta ({spec.kind if spec is not None else '?'})"
     if t.kind == "identity" and len(t.inputs) == 2:
         return f"{t.inputs[0]} {t.params.get('op', '?')} {t.inputs[1]}"
+    if t.kind == "copy" and len(t.inputs) == 1:
+        spec = m.model.marginals.get(str(t.params.get("latent")))
+        return (f"copy of {t.inputs[0]} where it agrees, else "
+                f"{spec.kind if spec is not None else '?'}")
     return f"{t.kind}({', '.join(t.inputs)})"
 
 
@@ -483,6 +569,21 @@ def _transform_rule(t: Any, m: Any) -> str:
         dec = t.params.get("decimals")
         rounding = "" if dec is None else f", rounded to {dec} decimals"
         return f"{t.target} = {t.inputs[0]} {t.params.get('op', '?')} {t.inputs[1]}{rounding}"
+    if t.kind == "copy" and len(t.inputs) == 1:
+        latent = str(t.params.get("latent"))
+        spec = m.model.marginals.get(latent)
+        f = t.inputs[0]
+        if t.params.get("scale", 1) != 1:
+            f = f"{f} * {t.params['scale']}"
+        if t.params.get("decimals") is not None:
+            f = f"round({f}, {t.params['decimals']})"
+        share = next((r.get("agreement") for r in
+                      m.diagnostics.get("copies", {}).get("applied", [])
+                      if r.get("column") == t.target), None)
+        on = f"on {float(share):.1%} of rows" if share is not None else "on most rows"
+        return (f"{t.target} equals {f} {on} (a near-copy): {f} where the hidden column "
+                f"{latent} is empty, else that column, modeled as "
+                f"{spec.kind if spec is not None else '?'}")
     return f"{t.target} = {t.kind}({', '.join(t.inputs)}) (not understood by this engine)"
 
 
@@ -503,26 +604,48 @@ def _summary(fp: Any) -> str:
     limits = ((getattr(fp, "diagnostics", None) or {}).get("joint") or {}).get("limits") or {}
     if limits.get("note"):
         lines.insert(-1, f"  joint limits   : {limits['note']}")
+    for note in _budget_notes(fp):
+        lines.insert(-1, f"  budget         : {note}")
     if t.sealed_families:
         lines.append(f"  sealed families: {', '.join(t.sealed_families)}")
+    needs = fp.manifest.model_dump(mode="json").get("requires") or []
+    if needs:
+        lines.append(f"  requires       : {', '.join(needs)} (ADR-0028)")
     lines.append(f"  constraints    : {len(m.constraints.confirmed)} confirmed, "
                  f"{len(m.constraints.suggested)} suggested")
+    if m.temporal is not None and m.temporal.enabled:
+        shape = m.temporal.model_dump(mode="json").get("shape") or {}
+        lines.append(f"  temporal model : {m.temporal.model_dump(mode='json').get('kind')}, "
+                     f"time {shape.get('time_col')!r}"
+                     + (f", entity {shape.get('entity_col')!r}" if shape.get("entity_col")
+                        else ""))
+    for s in fp.temporal_suggestions:
+        lines.append(f"  suggested      : {s.id} {s.summary()} (not applied). {s.what_for()}")
+        note = s.grid_note()
+        if note:
+            lines.append(f"                   {note}")
     transforms = {t.target: t for t in m.model.transforms}
     if transforms:
         kinds = [t.kind for t in transforms.values()]
         lines.append("  transforms     : " + ", ".join(
             f"{kinds.count(k)} {k}" for k in dict.fromkeys(kinds)))
     summed = {c: x for x in m.model.sums
-              for c in (x.parts if x.mode == "split" else [x.total] if x.mode == "sum" else [])}
+              for c in (x.parts if x.mode in ("split", "ratio")
+                        else [x.total] if x.mode == "sum" else [])}
     if m.model.sums:
         modes = [x.mode for x in m.model.sums]
         lines.append("  sums           : " + ", ".join(
             f"{modes.count(k)} {k}" for k in dict.fromkeys(modes)))
+    if m.model.coordinates:
+        lines.append("  coordinates    : " + ", ".join(
+            f"({x.latitude}, {x.longitude})" for x in m.model.coordinates))
     lines.append("")
     lines.append("Columns:")
     width = max([len(c.name) for c in m.columns] + [4])
     lines.append(f"  {'name':<{width}}  {'type':<11}  {'role':<10}  {'nulls':>6}  model")
     looked_up = {a.column: g.key for g in m.model.entities for a in g.attributes}
+    paired = {**{x.latitude: x.longitude for x in m.model.coordinates},
+              **{x.longitude: x.latitude for x in m.model.coordinates}}
     followed = {g.anchor.column: g.key for g in m.model.entities if g.anchor is not None}
     for c in m.columns:
         spec = m.model.marginals.get(c.name) or m.model.identifiers.get(c.name)
@@ -540,7 +663,10 @@ def _summary(fp: Any) -> str:
             model = _transform_model(transforms[c.name], m)
         if c.name in summed:
             model = ("share of its total" if summed[c.name].mode == "split"
-                     else "sum of its parts")
+                     else f"{summed[c.name].total} times a ratio"
+                     if summed[c.name].mode == "ratio" else "sum of its parts")
+        if c.name in paired:
+            model = f"one place with {paired[c.name]}"
         lines.append(f"  {c.name:<{width}}  {c.logical_type.value:<11}  {c.role.value:<10}  "
                      f"{c.null_fraction:>6.1%}  {model}")
     if transforms:
@@ -570,6 +696,19 @@ def _summary(fp: Any) -> str:
                 shares = "  shares by day number mod 7: " + " ".join(
                     f"{x:.3f}" for x in cal.profile)
             lines.append(f"  {cal.column}:{shares}{tied}")
+    if m.model.intraday:
+        lines.append("")
+        lines.append("Time of day (restored after decoding; the day is kept):")
+        for d in m.model.intraday:
+            parts = [f"step {d.step} {'min' if d.unit == 'hhmm' else 'us'}"]
+            if d.levels:
+                parts.append("heaping " + ", ".join(f"{w:.1%} at {lv:g}" for lv, w in d.levels))
+            if d.profile:
+                parts.append(f"day shape in {d.bins} parts"
+                             + (" by weekday" if d.slots > 1 else ""))
+            if d.anchors:
+                parts.append(f"tied to {', '.join(d.anchors)}")
+            lines.append(f"  {d.column}: " + "; ".join(parts))
     if m.model.entities:
         lines.append("")
         lines.append("Entity groups (attributes are read from their key; the key follows "
@@ -626,22 +765,56 @@ def cmd_profile(args: argparse.Namespace) -> int:
         entities.setdefault(key, []).extend(names)
     if entities and args.structure == "off":
         raise UsageError("--entity declares an entity group, which --structure off disables")
+    coordinates: str | list[tuple[str, str]] = "off" if args.no_coordinates else "auto"
+    if args.coordinates:
+        if args.no_coordinates:
+            raise UsageError("--coordinates and --no-coordinates cannot be used together")
+        if args.structure == "off":
+            raise UsageError("--coordinates declares a coordinate pair, which --structure off "
+                             "disables")
+        coordinates = []
+        for item in args.coordinates:
+            halves = [c.strip() for c in item.split(",")]
+            if len(halves) != 2 or not all(halves):
+                raise UsageError(f"--coordinates {item!r}: give two columns, LATITUDE,LONGITUDE")
+            coordinates.append((halves[0], halves[1]))
+    temporal: Any = None
+    if args.temporal is not None:
+        from ectype.temporal.suggest import parse_cli_option
+        try:
+            temporal = parse_cli_option(args.temporal) or "auto"
+        except ProfilingError as e:
+            raise UsageError(str(e)) from None
     profiler = Profiler(
         policy=args.policy, sealed_fraction=args.sealed_fraction, seed=args.seed,
         overrides=overrides or None, constraints=args.constraint or None,
         derived=derived or None, joint=args.joint,
-        name=args.name or src.stem, structure=args.structure, entities=entities or None,
+        name=args.name or "dataset", structure=args.structure, entities=entities or None,
         joint_options=dict(_joint_option(o) for o in args.joint_option) or None,
-        effort=args.effort,
+        effort=args.effort, coordinates=coordinates,
+        rare_stand_ins=args.rare_stand_ins, email_domains=args.email_domains,
+        copies="off" if args.no_copies else "auto", temporal=temporal,
+        suggest_temporal=not args.no_temporal_suggestions,
     )
+    show = args.progress if args.progress is not None else _is_terminal(sys.stderr)
+    printer = _ProgressPrinter(show)
+    if show and src.stat().st_size >= PROGRESS_READ_BYTES:
+        printer.say(f"reading {src.name} ({src.stat().st_size / 2**20:,.0f} MB)")
+    profiler.progress = printer
     fp = profiler.fit(_read_table(src, "input"))
     out = fp.save(args.output)
     m = fp.manifest
     _out(f"wrote {out}")
+    if not args.name:
+        # the file's name is shown here only, never stored: it can name a client or a project
+        _out(f"  name: {m.dataset.name} (give the fingerprint a name with --name "
+             f"{shlex.quote(src.stem)})")
     _out(f"  {m.dataset.source_records} rows x {m.dataset.source_columns} columns, "
          f"policy={m.disclosure_policy.profile}, "
          f"targets={m.targets.n_calibration} calibration + {m.targets.n_sealed} sealed")
     _out(f"  {_joint_line(fp)}")
+    for note in _budget_notes(fp):
+        _out(f"  budget: {note}")
     if m.constraints.suggested:
         _out(f"  {len(m.constraints.suggested)} suggested constraints "
              f"(review with: {PROG} constraints {out} --list)")
@@ -655,13 +828,51 @@ def cmd_profile(args: argparse.Namespace) -> int:
              f"COLUMN=:feature)")
     for g in m.model.entities:
         _out(f"  entity group: {_entity_line(g)}")
+    for x in m.model.coordinates:
+        _out(f"  coordinates: ({x.latitude}, {x.longitude}) modelled as one place (turn off "
+             f"with --no-coordinates)")
+    if m.temporal is not None and m.temporal.enabled:
+        sec = m.temporal.model_dump(mode="json")
+        shape = sec.get("shape") or {}
+        _out(f"  temporal model: {sec.get('kind')} (time {shape.get('time_col')!r}"
+             + (f", entity {shape.get('entity_col')!r}" if shape.get("entity_col") else "")
+             + f"; generate with: {PROG} timeseries {out} -o OUT --periods N)")
+        if sec.get("kind") == "panel":
+            for line in sec.get("description") or []:
+                _out(f"    {line}")
+    for s in fp.temporal_suggestions:
+        _out(f"  suggested ({s.id}): {s.summary()} (not applied)")
+        note = s.grid_note(src.name)
+        if note:
+            _out(f"    {note}")
+        _out(f"    {s.what_for(f'{PROG} profile {src.name} -o OUT.dfp --temporal')}")
     for w in m.disclosure_diagnostics.warnings:
         _out(f"  warning: {w}")
     return EXIT_OK
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
-    fp = _load_fp(args.fingerprint)
+    from ectype.errors import UnsupportedFeatureError
+
+    try:
+        fp = _load_fp(args.fingerprint)
+    except UnsupportedFeatureError as e:
+        # describe what can be read without the model (ADR-0028), then fail as load does
+        from ectype.fingerprint.container import read_header
+
+        raw = read_header(args.fingerprint)
+        given = raw.get("provenance")
+        prov: dict[str, Any] = given if isinstance(given, dict) else {}
+        _out("\n".join([
+            f"Fingerprint: {e.name or '?'}",
+            f"  format version : {e.format_version or '?'}",
+            f"  engine version : {e.written_by or '?'}",
+            f"  created        : {prov.get('created_at', '?')}",
+            f"  requires       : {', '.join(str(x) for x in raw.get('requires') or [])}",
+            f"  not known here : {', '.join(e.features)} (read it with ectype "
+            f"{e.written_by or 'a newer version'} or later)",
+        ]))
+        raise
     if args.format == "json":
         _out(json.dumps(_public_manifest(fp), indent=2, ensure_ascii=False))
     elif args.format == "yaml":
@@ -875,10 +1086,6 @@ def cmd_report(args: argparse.Namespace) -> int:
     out = Path(args.output) if args.output else Path(default)
     if out.suffix.lower() not in (".html", ".htm"):
         raise UsageError(f"the output must end in .html or .htm: {out}")
-    targets = [out] + ([Path(args.json)] if args.json else [])
-    for t in targets:
-        if t.exists() and not args.force:
-            raise UsageError(f"output exists: {t} (pass --force to overwrite)")
     if args.max_bytes is not None and args.max_bytes < MIN_MAX_BYTES:
         raise UsageError(f"--max-bytes must be at least {MIN_MAX_BYTES}, not {args.max_bytes}")
 
@@ -928,8 +1135,12 @@ def cmd_report(args: argparse.Namespace) -> int:
         from ectype.profiler import Profiler
 
         policy = {"policy": args.policy} if args.policy is not None else {}
-        source = Profiler(**policy, name=src.stem).fit(_read_table(src, "input"))
+        source = Profiler(**policy).fit(_read_table(src, "input"))
     kwargs: dict[str, Any] = {"detail": args.detail, "columns": columns, "title": args.title}
+    if not is_fp:
+        # the heading of a page about this table (display only: the fitted fingerprint keeps
+        # the default name, and a .dfp path gets its stem from report() itself)
+        kwargs["display_name"] = src.stem
     if args.max_bytes is not None:
         kwargs["max_bytes"] = args.max_bytes
     try:
@@ -1061,7 +1272,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--policy", choices=["strict", "standard", "research"], default="standard")
     p.add_argument("--seed", type=_seed, default=0)
     p.add_argument("--sealed-fraction", type=float, default=0.3)
-    p.add_argument("--name", default=None, help="dataset name (default: input file stem)")
+    p.add_argument("--name", default=None,
+                   help="dataset name stored in the fingerprint (default: dataset; the input "
+                        "file's name is not stored unless you pass it here)")
     p.add_argument("--override", action="append", default=[], metavar="COL=TYPE[:ROLE]",
                    help="override a column's logical type and/or role (repeatable)")
     p.add_argument("--constraint", action="append", default=[], metavar="EXPR",
@@ -1072,6 +1285,23 @@ def build_parser() -> argparse.ArgumentParser:
                    help="declare an entity group: every value of the key column has one "
                         "value of each attribute column, which is then looked up from the "
                         "key (repeatable)")
+    p.add_argument("--coordinates", action="append", default=[], metavar="LAT,LON",
+                   help="declare a coordinate pair, modelled as one place (repeatable; any "
+                        "two numeric columns, also projected coordinates). Without it, pairs "
+                        "are found by name with --structure auto")
+    p.add_argument("--no-coordinates", action="store_true",
+                   help="model latitude and longitude as separate columns (no pair is "
+                        "detected)")
+    p.add_argument("--no-copies", action="store_true",
+                   help="do not look for copies and near-copies (a column that equals another "
+                        "on most rows, ADR-0021): such a pair is modeled as two columns")
+    p.add_argument("--temporal", default=None, metavar="time=COL[,entity=COL]",
+                   help="fit a temporal model as well: a panel or per-entity events with an "
+                        "entity column, a series without one (what the profiler suggests is "
+                        "printed after a fit and by inspect; 'auto' detects the shape); "
+                        "generate time-ordered output with the timeseries command")
+    p.add_argument("--no-temporal-suggestions", action="store_true",
+                   help="do not look for a panel or series to suggest")
     p.add_argument("--effort", choices=["fast", "balanced", "best"], default="balanced",
                    help="how much fitting time to spend, when you would rather not choose a "
                         "model: fast (the Gaussian copula: the shortest fit, the least "
@@ -1098,6 +1328,20 @@ def build_parser() -> argparse.ArgumentParser:
                         "suggestions that are all but certain), confirmed (confirmed "
                         "constraints only) or off (every column modeled separately, "
                         "constraints enforced by rejection)")
+    p.add_argument("--rare-stand-ins", choices=["expand", "pool"], default="expand",
+                   help="rows of a pseudonymised column whose value is below the support "
+                        "minimum: expand (default: fresh stand-ins whose sizes are not "
+                        "learned from the rare values) or pool (generated as __other__)")
+    p.add_argument("--email-domains", choices=["replace", "providers"], default="replace",
+                   help="domains of an identifier column of e-mail addresses: replace "
+                        "(default: every domain replaced by one reserved example domain; "
+                        "nothing about the domains is stored) or providers (public mail "
+                        "providers held by enough addresses are kept, with their shares; "
+                        "every other domain is replaced by a stand-in)")
+    p.add_argument("--progress", action=argparse.BooleanOptionalAction, default=None,
+                   help="show the expected fit time and the step the fit is in, on standard "
+                        "error, when the fit is expected to take more than 10 seconds "
+                        "(default: only when standard error is a terminal)")
     p.set_defaults(func=cmd_profile)
 
     p = sub.add_parser("inspect", parents=[common], help="show a fingerprint's manifest")
@@ -1178,7 +1422,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--entities", type=int, default=None,
                    help="number of entities (panels / entity event streams); default: as many "
                         "as in the source")
-    p.add_argument("--count-policy", choices=["fixed", "natural"], default="fixed")
+    p.add_argument("--count-policy", choices=["fixed", "natural"], default=None,
+                   help="default: fixed; for a panel with no window or size given, natural "
+                        "(the source's shape)")
     p.add_argument("--seed", type=_seed, default=None)
     p.set_defaults(func=cmd_timeseries)
 
@@ -1255,7 +1501,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the page to write (.html); default: INPUT's name with -report.html "
                         "(for a comparison, the two names joined by -vs-), in the current "
                         "folder")
-    p.add_argument("--force", action="store_true", help="overwrite an existing output")
+    p.add_argument("--force", action="store_true",
+                   help="accepted for compatibility; an existing output is overwritten, as by "
+                        "every command")
     p.add_argument("--detail", choices=["auto", "full", "compact", "list"], default="auto",
                    help="how each column is drawn: auto (default: full up to 200 columns, "
                         "compact up to 1,000, a list beyond, and one level lower while the page "

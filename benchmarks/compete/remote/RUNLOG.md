@@ -178,3 +178,58 @@ part of fitting or generation: `cli.py` (help text of `generate` and `author`),
   and checked before the instance was destroyed.
 - Instance 62787063 destroyed on 2026-11-27 05:35 UTC. No instances remain on the account.
 - The box cost $0.228 per hour.
+
+## Fifth pass: the 0.2.0 engine (release gate for 0.2)
+
+Run 2026-11-28 02:30 to 03:50 UTC into origin `remote5`: Ectype's six methods, nine datasets,
+five seeds, CPU only, the same lanes and thread settings as the final pass of 0.1.0. The
+published report now takes every Ectype row from this pass
+(`run.py report --origins remote remote2 remote5`).
+
+- Engine: commit `7252fc9`, whose `src/ectype` is git tree `bb206beda13b` (source hash
+  `bfa9f98abf362ea9`), version 0.2.0, fingerprint format 0.5.0.
+- **A different machine from the earlier passes.** A rented AMD EPYC 7B13 (256 logical CPUs,
+  504 GB RAM), 10 threads per job as before; the earlier passes ran on an AMD Ryzen 9 5950X.
+  Scores do not depend on the CPU. Fit times do, so the fit times of this pass and of
+  `remote4` are not like for like, and the gate's verdicts on fit time are not a claim.
+- Result: 270 of 270 rows ok, none failed or timed out, no evaluation errors, one engine
+  source hash, five seeds in every cell.
+
+Gate against the 0.1.0 release pass (`run.py compare --base remote4 --new remote5
+--base-method ectype --new-method ectype`): **PASS** (no fidelity metric worse beyond seed
+noise; worst-case membership AUC does not rise).
+
+| metric | 0.1.0 (`remote4`) | 0.2.0 (`remote5`) | verdict |
+| --- | --- | --- | --- |
+| classifier AUC | 0.6999 | 0.6712 | better beyond seed noise (16 of 45 runs better, 3 worse; p = 0.004) |
+| quality score | 0.9748 | 0.9753 | within seed noise |
+| utility (TSTR) | 0.6994 | 0.7065 | within seed noise |
+| membership AUC | 0.5039 | 0.5026 | lower beyond seed noise (17 of 45 runs lower, 2 higher) |
+| worst-case membership AUC | 0.5075 | 0.5053 | does not rise (covertype in both) |
+| fingerprint size, KB | 248 | 249 | within seed noise overall |
+
+Where the change is. Five of the nine datasets (adult, credit_default, bank_marketing,
+shoppers, magic_gamma) score the same as under 0.1.0 on every seed. The improvement comes from
+three:
+
+| dataset | classifier AUC, 0.1.0 | 0.2.0 | note |
+| --- | --- | --- | --- |
+| california_housing | 0.7119 | 0.5709 | better on all five seeds; utility 0.7446 to 0.7858, also on all five. Latitude and longitude are modelled as a pair |
+| covertype | 0.8664 | 0.7686 | better on four seeds, none worse: within seed noise by the gate's rule |
+| beijing_pm25 | 0.7004 | 0.6815 | better on all five seeds; quality 0.9864 to 0.9894 |
+
+online_news is unchanged (0.9999): a classifier still tells its generated rows from real ones.
+California Housing was used during development of 0.2, so its improvement is not an
+out-of-sample result.
+
+One thing got larger: the fingerprint of california_housing grows from 111 KB to 134 KB on
+every seed (the model of the coordinate pair). On four other datasets the file is larger by
+less than 1 KB on every seed, which the gate marks as "worse beyond seed noise" because the
+sign is the same on all five; file size is not a fidelity metric and does not decide the gate.
+
+## Fifth pass complete; instance destroyed
+
+- All 270 rows and the logs were copied to the local machine and checked (`run.py progress
+  --origin remote5`: complete) before the instance was destroyed.
+- Instance 62950018 destroyed on 2026-11-28 03:55 UTC. No instances remain on the account.
+- The box cost $0.136 per hour; the pass cost about $0.43.

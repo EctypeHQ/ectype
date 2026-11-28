@@ -60,6 +60,7 @@ import polars as pl
 
 from ectype.errors import ExpressionError
 from ectype.fingerprint.schema import ColumnSchema
+from ectype.io.values import DATE_NUMBER_PATTERN, is_date_number_column
 from ectype.types import LogicalType
 
 __all__ = [
@@ -777,6 +778,8 @@ class _Meta:
     #: Float32 columns: numeric literals compared with them are rounded to float32 first, so
     #: ``x <= 1.1`` holds for the stored value ``float32(1.1)`` (a float64 comparison does not)
     float32: frozenset[str] = frozenset()
+    #: dates written as whole numbers ``YYYYMMDD`` (ADR-0022): read as dates
+    date_numbers: frozenset[str] = frozenset()
 
 
 def _meta_from_columns(columns: dict[str, ColumnSchema]) -> _Meta:
@@ -787,7 +790,8 @@ def _meta_from_columns(columns: dict[str, ColumnSchema]) -> _Meta:
         tz={n: c.timezone for n, c in columns.items()
             if c.timezone and _kind_from_schema(c) == "datetime"},
         float32=frozenset(n for n, c in columns.items()
-                          if c.physical_dtype == "Float32" and _kind_from_schema(c) == "num"))
+                          if c.physical_dtype == "Float32" and _kind_from_schema(c) == "num"),
+        date_numbers=frozenset(n for n, c in columns.items() if is_date_number_column(c)))
 
 
 def _meta_from_frame(schema: dict[str, pl.DataType]) -> _Meta:
@@ -1039,6 +1043,14 @@ def check(text: str, columns: dict[str, ColumnSchema]) -> Node:
 _US_PER_DAY = 86_400_000_000
 
 
+def _date_number_expr(name: str) -> pl.Expr:
+    """A date column written as whole numbers ``YYYYMMDD`` (ADR-0022), read as a date. The
+    frame holds the numbers on output and the dates while profiling; both are read."""
+    text = pl.col(name).cast(pl.String)
+    return pl.coalesce(text.str.to_date(DATE_NUMBER_PATTERN, strict=False),
+                       text.str.to_date("%Y-%m-%d", strict=False))
+
+
 class _Compiler:
     def __init__(self, checker: _Checker) -> None:
         self.checker = checker
@@ -1050,6 +1062,8 @@ class _Compiler:
         if isinstance(node, Literal):
             return self.literal(node)
         if isinstance(node, Column):
+            if node.name in self.checker.meta.date_numbers:
+                return _date_number_expr(node.name)
             return pl.col(node.name)
         if isinstance(node, Unary):
             inner = self.compile(node.operand)

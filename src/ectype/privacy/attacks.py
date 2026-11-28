@@ -32,9 +32,12 @@ from typing import Any
 
 import numpy as np
 import polars as pl
+from scipy.special import gammaln
 from scipy.stats import rankdata
 
 from ectype.privacy.report import (
+    EXACT_MATCH_POWER_Z,
+    EXACT_MATCH_Z,
     NULL_QUANTILE,
     AttributeInferenceResult,
     AttributeResult,
@@ -54,6 +57,7 @@ _ONEHOT_SCALE = 1.0 / np.sqrt(2.0)
 __all__ = [
     "RowEncoder",
     "attribute_inference",
+    "exact_match_test",
     "membership_inference",
     "nn_distance_ratio",
     "run_privacy_suite",
@@ -224,7 +228,19 @@ def _min_dist(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def _row_hashes(df: pl.DataFrame, cols: list[str]) -> np.ndarray:
-    exprs = [pl.col(c).cast(pl.Utf8, strict=False).fill_null("\x00<null>") for c in cols]
+    """One 64-bit hash per row of the raw values of ``cols``.
+
+    Numbers (not booleans) are cast to Float64 first, so a value stored as an integer on one
+    side and as a float on the other (``3`` and ``3.0``) still counts as equal; no rounding is
+    applied. Everything is then cast to text, with a sentinel for nulls.
+    """
+    exprs = []
+    for c in cols:
+        e = pl.col(c)
+        dt = df.schema[c]
+        if dt.is_numeric() and dt != pl.Boolean:
+            e = e.cast(pl.Float64, strict=False)
+        exprs.append(e.cast(pl.Utf8, strict=False).fill_null("\x00<null>"))
     return df.select(exprs).hash_rows(seed=0).to_numpy()
 
 
@@ -246,7 +262,10 @@ def nn_distance_ratio(train: pl.DataFrame, holdout: pl.DataFrame, synthetic: pl.
     holdout references of ``min(len(train), len(holdout))`` rows each (no ``max_rows`` cap; the
     larger side is averaged over repeated subsamples); the holdout rate is the natural
     baseline, and ``exact_match_noise`` is the one-sided 95% spread of their difference under
-    no memorization.
+    no memorization. Because the size-matched train reference is a subsample when train is the
+    larger side, a copied training row is found there only with probability
+    ``len(holdout) / len(train)``; :func:`exact_match_test` therefore also compares the full
+    frames against a permutation null (``train_match_count`` and the fields after it).
 
     The closer-to-train share and the median ratio also get a permutation null
     (``n_permutations`` random re-splits of the pooled train + holdout reference rows into
@@ -271,14 +290,15 @@ def nn_distance_ratio(train: pl.DataFrame, holdout: pl.DataFrame, synthetic: pl.
     # exact matches: train and holdout reference sets of the SAME size, so the holdout rate
     # is a fair baseline (a larger reference set covers more of a discrete domain by chance)
     m_exact = min(train.height, holdout.height)
-    h_syn = _row_hashes(synthetic, cols)
-    exact, sd_tr = _exact_match_rate(h_syn, _row_hashes(train, cols), m_exact,
+    h_syn, h_tr, h_ho = (_row_hashes(f, cols) for f in (synthetic, train, holdout))
+    exact, sd_tr = _exact_match_rate(h_syn, h_tr, m_exact,
                                      stream(seed, "privacy", "exact", "train"))
-    exact_ho, sd_ho = _exact_match_rate(h_syn, _row_hashes(holdout, cols), m_exact,
+    exact_ho, sd_ho = _exact_match_rate(h_syn, h_ho, m_exact,
                                         stream(seed, "privacy", "exact", "holdout"))
     # one size-m reference draw varies by about sd; the averaged side by sd / sqrt(R)
     sd = max(sd_tr, sd_ho)
     noise = 1.645 * sd * float(np.sqrt(1.0 + 1.0 / _EXACT_REPEATS)) if sd > 0 else 0.0
+    full = exact_match_test(h_syn, h_tr, h_ho)
     return DCRResult(
         median_ratio=med_ratio,
         closer_to_train_share=closer_share,
@@ -291,6 +311,7 @@ def nn_distance_ratio(train: pl.DataFrame, holdout: pl.DataFrame, synthetic: pl.
         n_synthetic=sy.height,
         closer_share_null=null_share,
         median_ratio_null=null_ratio,
+        **full,
     )
 
 
@@ -348,6 +369,60 @@ def _exact_match_rate(h_syn: np.ndarray, h_ref: np.ndarray, m: int,
     rates = np.array([np.isin(h_syn, h_ref[rng.choice(len(h_ref), size=m, replace=False)]).mean()
                       for _ in range(_EXACT_REPEATS)])
     return float(rates.mean()), float(rates.std(ddof=1))
+
+
+def exact_match_test(h_syn: np.ndarray, h_tr: np.ndarray, h_ho: np.ndarray
+                     ) -> dict[str, Any]:
+    """Exact copies of training rows on the full frames, against what chance explains.
+
+    ``h_*`` are row hashes (see ``_row_hashes``). Every synthetic row is compared with every
+    train row and every holdout row (no subsampling, so rare copies are not diluted). The
+    reference for chance is a permutation null: if the generator does not copy, the synthetic
+    rows do not depend on which of the pooled real rows (train plus holdout) went to train, so a
+    synthetic row whose value occurs ``k`` times among the ``N`` pooled rows matches a train row
+    with probability ``1 - C(n_holdout, k) / C(N, k)``. Summing over synthetic rows gives the
+    expected number of train matches; its variance is bounded by the sum of the per-value
+    Bernoulli variances (the indicators of disjoint label sets are negatively associated under a
+    fixed-size split), so the z score is conservative.
+
+    Also returns the smallest copy rate detected with about 90% probability at this sample
+    size (one-sided test at ``EXACT_MATCH_P``), for copies of rows that occur once among the
+    real rows.
+    """
+    n_tr, n_ho = len(h_tr), len(h_ho)
+    n_pool = n_tr + n_ho
+    n_syn = len(h_syn)
+    out: dict[str, Any] = {"n_synthetic_exact": n_syn, "n_train_exact": n_tr,
+                           "n_holdout_exact": n_ho, "train_match_count": 0,
+                           "holdout_match_count": 0, "train_match_expected": 0.0,
+                           "train_match_sd": 0.0, "exact_match_detectable_rate": None}
+    if n_syn == 0 or n_tr == 0 or n_ho == 0:
+        return out
+    pool_vals, pool_counts = np.unique(np.concatenate([h_tr, h_ho]), return_counts=True)
+    syn_vals, syn_counts = np.unique(h_syn, return_counts=True)
+    pos = np.clip(np.searchsorted(pool_vals, syn_vals), 0, len(pool_vals) - 1)
+    k = np.where(pool_vals[pos] == syn_vals, pool_counts[pos], 0).astype(np.float64)
+    # P(none of the k pooled copies is in train) = C(n_ho, k) / C(N, k)
+    with np.errstate(invalid="ignore"):
+        log_none = (gammaln(n_ho + 1) - gammaln(np.maximum(n_ho - k, 0) + 1)
+                    - gammaln(n_pool + 1) + gammaln(n_pool - k + 1))
+    p_none = np.where(k > n_ho, 0.0, np.exp(log_none))
+    p = np.where(k > 0, 1.0 - p_none, 0.0)
+    w = syn_counts.astype(np.float64)
+    in_tr = np.isin(syn_vals, h_tr)
+    in_ho = np.isin(syn_vals, h_ho)
+    out["train_match_count"] = int(w[in_tr].sum())
+    out["holdout_match_count"] = int(w[in_ho].sum())
+    out["train_match_expected"] = float((w * p).sum())
+    var0 = float((w * w * p * (1.0 - p)).sum())
+    out["train_match_sd"] = float(np.sqrt(var0))
+    # copies of rows unique among the pooled rows: each adds q = n_ho / N to the expected
+    # excess and q (1 - q) to its variance; solve c q = (z_test + z_power) sqrt(var0 + c q (1-q))
+    q = n_ho / n_pool
+    b = (EXACT_MATCH_Z + EXACT_MATCH_POWER_Z) ** 2
+    c = (b * q * (1 - q) + np.sqrt((b * q * (1 - q)) ** 2 + 4 * q * q * b * var0)) / (2 * q * q)
+    out["exact_match_detectable_rate"] = float(min(1.0, c / n_syn))
+    return out
 
 
 def _auc(pos: np.ndarray, neg: np.ndarray) -> float:

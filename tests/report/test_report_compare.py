@@ -200,13 +200,13 @@ def test_drift_is_not_a_failure_of_the_command(paths, tmp_path, capsys):
     assert rc == 0 and "No drift found" in text
 
 
-def test_default_name_and_no_overwrite(paths, tmp_path, capsys, monkeypatch):
+def test_default_name_and_overwrite(paths, tmp_path, capsys, monkeypatch):
     a, same, _ = paths
     monkeypatch.chdir(tmp_path)
     rc, text, _ = _run(["report", a, same], capsys)
     assert rc == 0 and (tmp_path / "jan-vs-feb-report.html").exists()
     rc, _, err = _run(["report", a, same], capsys)
-    assert rc == 2 and "output exists: jan-vs-feb-report.html (pass --force" in err
+    assert rc == 0, err
     assert _run(["report", a, same, "--force"], capsys)[0] == 0
 
 

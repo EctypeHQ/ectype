@@ -1026,6 +1026,32 @@ class DiscreteEmpiricalMarginal(_FiniteSupport):
         probs = coarsen_array(pc / pc.sum(), pol)
         return cls(uv, probs)
 
+    @classmethod
+    def fit_exact(cls, x: np.ndarray, policy: DisclosurePolicySpec | str | None,
+                  min_count: int, max_values: int) -> DiscreteEmpiricalMarginal:
+        """A finite support of values kept exactly as recorded: the values held by at least
+        ``min_count`` rows (at most ``max_values`` of them, the most frequent), every other row
+        merged into the nearest kept value. Unlike :meth:`fit` the values are not coarsened to
+        the policy's significant digits: it serves values that are labels of a kind (the few
+        times a batch export was stamped with, ADR-0022), stored under the rule of a category
+        label, so ``min_count`` is never below the policy's ``min_category_support``. The
+        probabilities are coarsened as usual."""
+        pol = resolve_policy(policy)
+        a = _clean(x)
+        vals, counts = np.unique(a, return_counts=True)
+        m = max(int(min_count), int(pol.min_category_support), 1)
+        order = sorted((i for i in range(vals.size) if counts[i] >= m),
+                       key=lambda i: (-counts[i], vals[i]))[:max(int(max_values), 1)]
+        if not order:
+            raise ValueError("fit_exact: no value is held by enough rows")
+        kv = np.sort(vals[order])
+        j = np.clip(np.searchsorted(kv, vals), 0, kv.size - 1)
+        jl = np.maximum(j - 1, 0)
+        target = np.where(np.abs(vals - kv[jl]) <= np.abs(kv[j] - vals), jl, j)
+        kc = np.bincount(target, weights=counts, minlength=kv.size)
+        probs = coarsen_array(kc / kc.sum(), pol)
+        return cls(kv, probs)
+
     def logpdf(self, x):
         # held-out values outside the stored support are scored at the value they merge into
         x = _as_x(x)
@@ -1122,6 +1148,8 @@ class CategoricalMarginal(_FiniteSupport):
 # ---------------------------------------------------------------------------------------------
 
 
+#: microseconds in a day: the lattice of a date stored as a timestamp
+US_PER_DAY = 86_400_000_000
 #: finest decimal resolution treated as a lattice; values with more decimals are continuous
 LATTICE_MAX_DECIMALS = 6
 #: largest ``|x| / step`` for which the lattice arithmetic is exact in float64
@@ -1716,6 +1744,11 @@ class MixedMarginal(MarginalModel):
         n = a.size
         k_min = max(int(pol.min_category_support), ATOM_MIN_COUNT)
         step, decimals = detect_granularity(a, min_support=pol.min_category_support)
+        if (step == 0 and column is not None and column.logical_type == LogicalType.DATETIME
+                and a.size and bool(np.all(np.mod(a, US_PER_DAY) == 0))):
+            # a date stored as a timestamp (ADR-0022): its lattice is the day, so a spike is
+            # a day clearly above its neighbours, not every day many rows share
+            step, decimals = float(US_PER_DAY), 0
         lat = _Lattice(step, decimals) if step > 0 else None
         if lat is not None:
             idx, counts = np.unique(lat.nearest(a), return_counts=True)

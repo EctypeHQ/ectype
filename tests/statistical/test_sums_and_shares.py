@@ -144,11 +144,20 @@ def separate(joint_kind, table) -> tuple[str, pl.DataFrame]:
 def before(joint_kind, table) -> tuple[str, Fingerprint, pl.DataFrame]:
     """What ``structure="auto"`` did before sums were detected: everything else it does (the
     orderings between the count columns become difference transforms), and no sum."""
+    import ectype.profiling.constraints as constraints
     import ectype.profiling.sums as sums
 
     patch = pytest.MonkeyPatch()
     original = sums.plan_sums
     patch.setattr(sums, "plan_sums", lambda *a, **k: original(*a, **{**k, "mode": "off"}))
+    # ... and the suggestions as they were then: the identities beyond the candidate budget,
+    # which ADR-0023 looks at, were not reached (they would stand in for the sums here)
+    patch.setattr(constraints, "_beyond_budget", lambda *a, **k: ([], 0, 0))
+    import ectype.profiling.structure as structure
+    patch.setattr(structure, "MAX_GAP_SHARE", float("inf"))     # ADR-0023's planner guard
+    suggest = constraints.suggest_constraints
+    patch.setattr(constraints, "suggest_constraints",
+                  lambda *a, **k: suggest(*a, **{**k, "limit": constraints.MAX_SUGGESTIONS}))
     try:
         fp = Profiler(seed=0, joint=joint_kind).fit(table[0])
     finally:

@@ -169,7 +169,7 @@ def test_every_feature_is_applied_to_its_columns(fp):
     for name in PSEUDONYMS:
         assert model.marginals[name].kind == "categorical" and name in model.encodings
     assert "issue" not in model.marginals and "status" in model.marginals
-    assert fp.manifest.fingerprint_version == "0.4.0"
+    assert fp.manifest.fingerprint_version == "0.5.0"
 
 
 def test_generated_rows_hold_all_three_properties(fp, source, synthetic):
@@ -181,7 +181,11 @@ def test_generated_rows_hold_all_three_properties(fp, source, synthetic):
         assert values and not values & real
         assert abs(synthetic[name].null_count() / N - source[name].null_count() / N) < 0.02
     kept = int((source["contractor_name"].drop_nulls().value_counts()["count"] >= 10).sum())
-    tokens = synthetic["contractor_name"].drop_nulls().n_unique() - 1         # __other__
+    stored = set(fp.arrays.get(fp.manifest.model.marginals["contractor_name"].arrays["labels"])
+                 .tolist())
+    # kept levels only: pooled rows carry fresh stand-ins (ADR-0019), not stored labels
+    tokens = len(set(synthetic["contractor_name"].drop_nulls().to_list())
+                 & (stored - {"__other__"}))
     assert 0.8 * kept <= tokens <= kept
     # the enforced ordering holds in every row; the signed difference keeps a few out of order
     assert float(np.nanmin(_days(synthetic, "status") - _days(synthetic, "issue"))) >= 0

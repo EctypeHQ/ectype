@@ -1,0 +1,380 @@
+# Source of labels.jsonl. Expanded by build_labels.py against each table's column names.
+#
+# Column lines: alias <TAB> column regex (full match, first matching line wins) <TAB> kind
+#   <TAB> personal <TAB> key <TAB> confidence of kind, personal, key (s = sure, l = likely,
+#   u = unsure) <TAB> evidence.
+# Table lines: @table <TAB> alias <TAB> table id
+# Subject lines: @subject <TAB> alias <TAB> column(s) joined by "+", or "-" for none
+#   <TAB> what a row is <TAB> confidence <TAB> evidence.
+# Every column must match a line and every line must match a column.
+
+@table	ghcn	time-and-linked/ghcn-daily-nyc-central-park/USW00094728.csv
+@subject	ghcn	STATION	station-day observation	l	one station, one row per day; the station is the observed entity
+ghcn	STATION	reference	no	reference	sls	station code (SOURCE.md); constant here; names the station
+ghcn	DATE	datetime	no	neither	sss	date type, distinct per row (one row per day)
+ghcn	LATITUDE|LONGITUDE	coordinate	no	neither	sss	station coordinates, constant
+ghcn	ELEVATION	measure	no	neither	sss	station elevation, constant
+ghcn	NAME	other_name	no	neither	sss	station name, constant
+ghcn	.*_ATTRIBUTES	category	no	neither	sss	packed measurement/quality/source flags (SOURCE.md), few levels
+ghcn	WT\d+	category	no	neither	sss	weather-type presence flag (GHCN-Daily readme), one level
+ghcn	FMTM|PGTM	datetime	no	neither	lss	time of fastest mile / peak gust, hhmm (GHCN-Daily readme)
+ghcn	.*	measure	no	neither	sss	element value in tenths of units, stored as padded text (SOURCE.md)
+
+@table	hmda	health-finance/hmda-de-2022/hmda_2022_de.csv
+@subject	hmda	-	loan application record	l	public LAR has no application identifier; each row is one application
+hmda	activity_year	datetime	no	neither	sss	year of the record, constant
+hmda	lei	reference	no	reference	sss	Legal Entity Identifier of the reporting lender (HMDA dictionary); 20 chars, 610 levels in the file
+hmda	derived_msa-md|state_code|county_code|census_tract	region	no	neither	sss	geography codes (HMDA dictionary)
+hmda	loan_amount|property_value|income|total_loan_costs|total_points_and_fees|origination_charges|discount_points|lender_credits|ffiec_msa_md_median_family_income	money	no	neither	sss	dollar amounts (HMDA dictionary); income in thousands
+hmda	loan_to_value_ratio|interest_rate|rate_spread|loan_term|prepayment_penalty_term|intro_rate_period|multifamily_affordable_units	measure	no	neither	sss	ratios, rates and terms in months (HMDA dictionary), numeric text with NA tokens
+hmda	tract_population|tract_minority_population_percent|tract_to_msa_income_percentage|tract_owner_occupied_units|tract_one_to_four_family_homes|tract_median_age_of_housing_units	measure	no	neither	sss	census tract statistics (HMDA dictionary)
+hmda	debt_to_income_ratio|total_units|applicant_age|co-applicant_age	category	no	neither	sss	published as bins such as 20%-<30% (HMDA dictionary), few levels
+hmda	.*	category	no	neither	sss	coded value (HMDA dictionary), few levels
+
+@table	acsp	small-survey-text/acs2022-pums-vermont/psam_p50.csv
+@subject	acsp	SERIALNO+SPORDER	person (survey record)	s	person = household serial number and person number (PUMS dictionary)
+acsp	RT	category	no	neither	sss	record type, constant
+acsp	SERIALNO	reference	no	reference	sss	housing unit serial number, repeats per person (PUMS dictionary)
+acsp	SPORDER	measure	no	neither	lss	person number within the household (PUMS dictionary); part of the composite row key
+acsp	DIVISION|PUMA|REGION|ST|POBP|MIGPUMA|MIGSP|POWPUMA|POWSP	region	no	neither	sss	geography codes (PUMS dictionary)
+acsp	ADJINC	measure	no	neither	sss	income adjustment factor, constant (PUMS dictionary)
+acsp	PWGTP\d*	measure	no	neither	sss	person weight and replicate weights (PUMS dictionary)
+acsp	AGEP|JWMNP|WKHP|WKWN|POVPIP	measure	no	neither	sss	age, minutes, hours, weeks, poverty ratio (PUMS dictionary)
+acsp	INTP|OIP|PAP|RETP|SEMP|SSIP|SSP|WAGP|PERNP|PINCP	money	no	neither	sss	income amounts in dollars (PUMS dictionary)
+acsp	YOEP|CITWP|MARHYP	datetime	no	neither	lss	a year: entry, naturalisation, last married (PUMS dictionary)
+acsp	FOD1P|FOD2P	category	no	neither	sss	field of degree code (PUMS dictionary)
+acsp	F[A-Z0-9]+[PC]	category	no	neither	sss	allocation flag (PUMS dictionary), two levels
+acsp	.*	category	no	neither	sss	coded answer (PUMS dictionary)
+
+@table	hpsw	small-survey-text/hps-dec2024-puf/repwgt_puf_DECEMBER2024.csv
+@subject	hpsw	SCRAMID	respondent (weights record)	s	one row per respondent
+hpsw	SCRAMID	record_id	no	row_id	sss	scrambled respondent id (SOURCE.md), unique; matches the PUF row
+hpsw	.*	measure	no	neither	sss	household and person replicate weights (SOURCE.md)
+
+@table	hps	small-survey-text/hps-dec2024-puf/HPS_DECEMBER2024_PUF.csv
+@subject	hps	SCRAMID	respondent	s	one row per respondent
+hps	SCRAMID	record_id	no	row_id	sss	scrambled respondent id (SOURCE.md), unique
+hps	PWEIGHT|HWEIGHT	measure	no	neither	sss	person and household weights (SOURCE.md)
+hps	TAGE1|THHLD_NUMKID|THHLD_NUMADULT|TENROLLPUB|TENROLLPRV|TENROLLHMSCH	measure	no	neither	sss	age and counts of people (HPS dictionary)
+hps	TBIRTH_YEAR1	datetime	no	neither	sls	birth year only (HPS dictionary); a year alone is not a direct identifier
+hps	.*	category	no	neither	sss	coded answer, negative codes for non-response (SOURCE.md)
+
+@table	acsh	small-survey-text/acs2022-pums-vermont/psam_h50.csv
+@subject	acsh	SERIALNO	housing unit (survey record)	s	one row per housing unit
+acsh	RT	category	no	neither	sss	record type, constant
+acsh	SERIALNO	record_id	no	row_id	sss	housing unit serial number, unique (PUMS dictionary)
+acsh	DIVISION|PUMA|REGION|ST	region	no	neither	sss	geography codes (PUMS dictionary)
+acsh	ADJHSG|ADJINC	measure	no	neither	sss	adjustment factors, constant (PUMS dictionary)
+acsh	WGTP\d*	measure	no	neither	sss	housing weight and replicate weights (PUMS dictionary)
+acsh	NP|BDSP|RMSP|NOC|NPF|NRC|HHLDRAGEP|GRPIP|OCPIP	measure	no	neither	sss	counts of persons, rooms, bedrooms; age; cost shares (PUMS dictionary)
+acsh	CONP|ELEP|FULP|GASP|INSP|MHP|MRGP|RNTP|SMP|VALP|WATP|FINCP|GRNTP|HINCP|SMOCP|TAXAMT	money	no	neither	sss	dollar amounts (PUMS dictionary)
+acsh	.*	category	no	neither	sss	coded answer or allocation flag (PUMS dictionary)
+
+@table	cmscost	health-finance/cms-hospital-cost-report-2024/CostReport_2024_Final.csv
+@subject	cmscost	Provider CCN	hospital cost report	l	one report per provider and fiscal year; the hospital is the entity
+cmscost	rpt_rec_num	record_id	no	row_id	sss	report record number, unique
+cmscost	Provider CCN	reference	no	reference	sls	CMS certification number of the hospital; a provider can file more than one report (SOURCE.md); 6,026 numbers over 6,109 reports, 81 with two or three
+cmscost	Hospital Name	organisation_name	no	neither	sss	hospital name
+cmscost	Street Address	street_address	no	neither	sss	hospital address (an institution)
+cmscost	City	city	no	neither	sss	hospital city
+cmscost	State Code|County|Medicare CBSA Number	region	no	neither	sss	state, county, CBSA
+cmscost	Zip Code	postal_code	no	neither	sss	ZIP or ZIP+4
+cmscost	Rural Versus Urban|CCN Facility Type|Provider Type|Type of Control	category	no	neither	sss	coded hospital type
+cmscost	Fiscal Year Begin Date|Fiscal Year End Date	datetime	no	neither	sss	dates as mm/dd/yyyy text
+cmscost	FTE.*|Number of .*|.*Total Days.*|.*Discharges.*|.*Beds.*|.*Bed Days.*	measure	no	neither	sss	staff FTE, beds, days and discharges
+cmscost	Allowable DSH Percentage|Cost To Charge Ratio	measure	no	neither	sss	ratio
+cmscost	.*	money	no	neither	sss	cost-report dollar amount
+
+@table	bts	time-and-linked/bts-ontime-2023-01/On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2023_1.csv
+@subject	bts	Reporting_Airline+Flight_Number_Reporting_Airline+FlightDate+Origin	flight	s	a flight is named by carrier, flight number, date and origin together (S4): the four are unique on all 538,837 rows, the first three on 66.5%
+bts	Year|Quarter|Month|DayofMonth|DayOfWeek|FlightDate	datetime	no	neither	lss	date and date parts
+bts	Reporting_Airline|DOT_ID_Reporting_Airline|IATA_CODE_Reporting_Airline	reference	no	reference	lss	airline codes: an organisation with its own lookup table (L_UNIQUE_CARRIERS); 15 levels in the file (12 in the first 400,000 rows the protocol reads), one to one with each other
+bts	Tail_Number|Div1TailNum	reference	no	reference	sss	aircraft registration, repeats per aircraft; each aircraft flies for one carrier
+bts	Div[2-5]TailNum	reference	no	reference	ssl	aircraft registration at a later diversion (BTS field list); 8 rows in Div2, Div3 to Div5 empty in the file (R-EMPTY)
+bts	Flight_Number_Reporting_Airline	category	no	neither	lsl	flight number (BTS field list); 5,874 numbers, shared by up to 10 carriers; names a flight only with carrier, date and origin (R-PART-KEY)
+bts	OriginAirportID|OriginAirportSeqID|Origin|DestAirportID|DestAirportSeqID|Dest|Div1Airport	reference	no	reference	lss	airport codes, link to the L_AIRPORT_ID lookup table; 339 airports, code, id and sequence id one to one
+bts	Div1AirportID|Div1AirportSeqID	reference	no	reference	lsl	airport codes, link to the L_AIRPORT_ID lookup table
+bts	Div[2-5]Airport|Div[2-5]AirportID|Div[2-5]AirportSeqID	reference	no	reference	lsl	airport of a later diversion (BTS field list); 22 rows in Div2, Div3 to Div5 empty in the file (R-EMPTY)
+bts	OriginCityMarketID|DestCityMarketID	region	no	neither	lsl	city market: a grouping of airports by area (BTS dictionary)
+bts	OriginCityName|DestCityName	city	no	neither	sss	city, state text
+bts	OriginState|OriginStateFips|OriginStateName|OriginWac|DestState|DestStateFips|DestStateName|DestWac	region	no	neither	sss	state and world-area codes
+bts	CRSDepTime|DepTime|WheelsOff|WheelsOn|CRSArrTime|ArrTime|FirstDepTime|Div\dWheelsOn|Div\dWheelsOff	datetime	no	neither	sss	clock time hhmm (BTS dictionary)
+bts	DepTimeBlk|ArrTimeBlk	category	no	neither	sss	hour block such as 0600-0659
+bts	DepDel15|ArrDel15|Cancelled|Diverted|CancellationCode|DepartureDelayGroups|ArrivalDelayGroups|DistanceGroup|DivReachedDest	category	no	neither	sss	flag or group code (BTS dictionary)
+bts		other	no	neither	sss	unnamed trailing column from a trailing comma, always empty
+bts	.*	measure	no	neither	sss	minutes, distances and counts (BTS dictionary)
+
+@table	brpo	operational-records/batonrouge-purchase-orders/batonrouge-purchase-orders.csv
+@subject	brpo	source_document	purchase order header or line	l	header and line rows share the purchase order number (SOURCE.md)
+brpo	record_type	category	no	neither	sss	header or line flag (SOURCE.md)
+brpo	source_document	reference	no	reference	sls	purchase order number (portal: Numeric ID of the PO/Contract); one header row and its line rows share it
+brpo	source_doc_desc	free_text	no	neither	lls	purchase order description, 52,803 distinct in the file (25k in the sample), fixed per order: an attribute of the order
+brpo	requisition_no	category	no	neither	lsl	requisition number; the repeats are mostly yearly restarts (numbering restarts every year from 2018, a number spans a median of 5 years and 4 departments), so it names a requisition only with department and year (R-PART-KEY); 0 = none
+brpo	input_date|estimated_start_date|initial_expiration_date|extended_through_date	datetime	no	neither	sss	datetime type
+brpo	total_amount|vouched_amount|item_unit_cost|item_total_cost	money	no	neither	sss	dollar amounts
+brpo	annual_contract	reference	no	reference	lls	annual contract the PO was bought under (portal); 648 contracts, 87% missing; the contract determines the vendor
+brpo	dept_num|cost_center	reference	no	reference	lsl	department (cost centre equal to it on every row): an organisational unit the number tells apart better than its name does: 47 department names are shared by up to 13 numbers (key rule 1 before kind rule 3)
+brpo	source_doc_type_code|source_doc_status_code|commodity_code|object	category	no	neither	sss	code of a code/description pair (SOURCE.md)
+brpo	dept_name|cost_center_name|source_doc_type_description|source_doc_status_description|commodity_desc|object_desc	code_description	no	neither	sss	description of a code (SOURCE.md)
+brpo	source_doc_type	category	no	neither	sss	two levels
+brpo	vendor_name_1|vendor_name_2	organisation_name	depends	neither	sls	vendor names; can be individuals or sole proprietors (SOURCE.md)
+brpo	vendor_city	city	no	neither	sss	vendor city
+brpo	vendor_state	region	no	neither	sss	two-letter state
+brpo	vendor_zip	postal_code	no	neither	sss	ZIP or ZIP+4
+brpo	vendor_gender|vendor_ethnicity	category	no	neither	sss	vendor demographics, few levels (SOURCE.md); an attribute, not an identifier
+brpo	vendor_.*|isminority|dbe|dvbe|dvse|smb_.*|sb_non_mn|vet_sm_bus	category	no	neither	sss	vendor type and diversity flags (SOURCE.md)
+brpo	total_items|item_number|item_quantity_ordered	measure	no	neither	sls	item count, line number within the order, quantity
+brpo	item_description	free_text	no	neither	sls	hand-typed item descriptions up to 34k chars (SOURCE.md)
+brpo	item_unit_of_mea	category	no	neither	sss	unit of measure
+
+@table	ccage	small-survey-text/census-county-agesex-2023/cc-est2023-agesex-all.csv
+@subject	ccage	STATE+COUNTY	county-year population estimate	s	county = state code and county code; 5 rows per county (SOURCE.md)
+ccage	SUMLEV	category	no	neither	sss	summary level, constant
+ccage	STATE|COUNTY|STNAME|CTYNAME	region	no	neither	sss	state and county codes and names
+ccage	YEAR	category	no	neither	lss	estimate date code 1 to 5 (SOURCE.md)
+ccage	.*	measure	no	neither	sss	population counts and median ages (SOURCE.md)
+
+@table	cfpb	health-finance/cfpb-complaints-2023q1/complaints_2023q1.csv
+@subject	cfpb	Complaint ID	complaint	s	one row per complaint
+cfpb	Date received|Date sent to company	datetime	no	neither	sss	date type
+cfpb	Company	organisation_name	no	neither	sss	financial company named in the complaint
+cfpb	State	region	no	neither	sss	consumer state
+cfpb	ZIP code	postal_code	no	neither	sls	consumer ZIP, some masked to three digits (CFPB field reference)
+cfpb	Complaint ID	record_id	no	row_id	sss	unique complaint number
+cfpb	.*	category	no	neither	sss	product, issue and response categories (CFPB field reference)
+
+@table	cmsdrg	health-finance/cms-inpatient-drg-2024/MUP_INP_RY26_P03_V10_DY24_PrvSvc.csv
+@subject	cmsdrg	Rndrng_Prvdr_CCN	provider x DRG aggregate	l	rows are provider by DRG; the provider carries name and address
+cmsdrg	Rndrng_Prvdr_CCN	reference	no	reference	sss	provider CMS certification number, repeats per DRG (CMS dictionary)
+cmsdrg	Rndrng_Prvdr_Org_Name	organisation_name	no	neither	sss	hospital name
+cmsdrg	Rndrng_Prvdr_City	city	no	neither	sss	provider city
+cmsdrg	Rndrng_Prvdr_St	street_address	no	neither	sss	provider street address, an institution (CMS dictionary)
+cmsdrg	Rndrng_Prvdr_State_FIPS|Rndrng_Prvdr_State_Abrvtn	region	no	neither	sss	state
+cmsdrg	Rndrng_Prvdr_Zip5	postal_code	no	neither	sss	five-digit ZIP
+cmsdrg	Rndrng_Prvdr_RUCA|DRG_Cd	category	no	neither	sss	rural-urban code and DRG code (CMS dictionary)
+cmsdrg	Rndrng_Prvdr_RUCA_Desc|DRG_Desc	code_description	no	neither	sss	description of the code beside it
+cmsdrg	Tot_Dschrgs	measure	no	neither	sss	discharge count
+cmsdrg	Avg_.*	money	no	neither	sss	average charges and payments (CMS dictionary)
+
+@table	cmsgeo	health-finance/cms-physician-hcpcs-geo-2024/MUP_PHY_R26_P05_V10_D24_Geo.csv
+@subject	cmsgeo	-	geography x service aggregate	l	cells of an aggregate: geography, HCPCS code and place of service together
+cmsgeo	Rndrng_Prvdr_Geo_Lvl	category	no	neither	sss	national or state
+cmsgeo	Rndrng_Prvdr_Geo_Cd|Rndrng_Prvdr_Geo_Desc	region	no	neither	sss	state FIPS code and state name
+cmsgeo	HCPCS_Cd|HCPCS_Drug_Ind|Place_Of_Srvc	category	no	neither	sss	service code and flags (CMS dictionary)
+cmsgeo	HCPCS_Desc	code_description	no	neither	sss	description of the HCPCS code
+cmsgeo	Tot_.*	measure	no	neither	sss	counts of providers, beneficiaries, services
+cmsgeo	Avg_.*	money	no	neither	sss	average charges and payments
+
+@table	fdic	health-finance/fdic-failed-banks/failures.csv
+@subject	fdic	CERT	bank failure	l	one failure per bank; the bank is named by its certificate number
+fdic	ID	record_id	no	row_id	sss	unique row number of the API
+fdic	CERT	reference	no	reference	sss	FDIC certificate number of the institution (FDIC dictionary); 12% missing (failures before 1970); 44 numbers occur twice (an assistance and a failure), so not unique by design
+fdic	FIN	reference	no	reference	lsl	number of the receivership or assistance agreement (FDIC dictionary); 77% distinct only because 745 rows hold the placeholder 0; otherwise 98% unique, one agreement covering up to 59 institutions
+fdic	NAME	organisation_name	no	neither	sss	bank name
+fdic	CITY|CITYST	city	no	neither	sls	city, and city with state
+fdic	PSTALP	region	no	neither	sss	two-letter state
+fdic	COST|QBFASSET|QBFDEP	money	no	neither	sss	estimated loss, total assets and deposits (FDIC dictionary)
+fdic	FAILDATE	datetime	no	neither	sss	date as m/d/yyyy text
+fdic	.*	category	no	neither	sss	charter class, resolution type, insurance fund (FDIC dictionary)
+
+@table	sba	health-finance/sba-7a-loans/FOIA_7a_FY2020_Present_asof_260930.csv
+@subject	sba	-	loan	l	no loan number or name in the FOIA file; the borrower is a related party, not the loan, and one name can be several borrowers (R-NO-KEY-SUBJECT)
+sba	AsOfDate	bookkeeping	no	neither	sss	as-of date of the extract, constant (file name)
+sba	Program	category	no	neither	sss	program, constant
+sba	LocationID	reference	no	reference	sss	"SBA's unique lender ID code" (SBA data dictionary), 2,341 levels in the file; determines BankName
+sba	BorrName	organisation_name	depends	neither	sss	borrower name; 4.8% of loans have BusinessType INDIVIDUAL and 90.9% of names hold a company-form word (R-MIXED-NAME)
+sba	BorrStreet	street_address	depends	neither	sls	borrower street address; a sole proprietor's may be a home
+sba	BorrCity|BankCity	city	no	neither	sss	city
+sba	BorrState|BankState|ProjectCounty|ProjectState|CongressionalDistrict	region	no	neither	sss	state, county, district
+sba	BorrZip|BankZip	postal_code	no	neither	sss	ZIP code as a number
+sba	BankName	organisation_name	no	neither	sss	lender name
+sba	BankFDICNumber|BankNCUANumber	reference	no	reference	sss	lender's FDIC certificate or NCUA charter number
+sba	BankStreet	street_address	no	neither	sss	lender street address
+sba	GrossApproval|SBAGuaranteedApproval|GrossChargeOffAmount	money	no	neither	sss	dollar amounts
+sba	ApprovalDate|FirstDisbursementDate|PaidInFullDate|ChargeOffDate|ApprovalFY	datetime	no	neither	sss	dates and fiscal year
+sba	InitialInterestRate|TermInMonths|JobsSupported	measure	no	neither	sss	rate, months, jobs
+sba	NaicsCode	category	no	neither	sls	industry code (SBA data dictionary)
+sba	FranchiseCode	reference	no	reference	lll	franchise code: a franchise brand (a franchisor organisation), 3,792 codes one to one with FranchiseName (key rule 1 before kind rule 3)
+sba	NaicsDescription	code_description	no	neither	lss	description of the code beside it
+sba	FranchiseName	code_description	no	neither	sss	name of the franchise code beside it, one to one
+sba	.*	category	no	neither	sss	processing method, status and flags (SBA data dictionary)
+
+@table	laparking	operational-records/la-parking-citations-2025q1/la-parking-citations-2025q1.csv
+@subject	laparking	ticket_number	parking citation	s	one row per citation
+laparking	ticket_number	record_id	no	row_id	sss	citation number, unique
+laparking	issue_date|issue_time|marked_time|plate_expiry_date	datetime	no	neither	lss	date, hhmm times as integers, plate expiry yyyymm (SOURCE.md)
+laparking	meter_id	reference	no	reference	lsl	parking meter id, repeats
+laparking	rp_state_plate	region	no	neither	sss	state of the licence plate
+laparking	vin	reference	depends	reference	lll	vehicle identification number, by its name (the portal gives no description); empty in this slice (SOURCE.md; R-EMPTY)
+laparking	make|body_style|color|route|violation_code	category	no	neither	sss	codes, few levels
+laparking	agency	reference	no	reference	lsl	issuing agency, an organisational unit (agency_desc names it); a route belongs to one agency for 95.7% of routes (key rule 1 before kind rule 3)
+laparking	location	street_address	depends	neither	sss	house number and street of the citation (event location); 94.5% start with a house number
+laparking	violation_description|agency_desc|color_desc|body_style_desc	code_description	no	neither	sss	description of the code beside it
+laparking	fine_amount	money	no	neither	sss	fine in dollars
+laparking	loc_lat|loc_long|geocodelocation	coordinate	depends	neither	sss	point of the citation (event location), 7 or 8 decimal places
+
+@table	mcfood	operational-records/montgomery-food-inspections/montgomery-food-inspections.csv
+@subject	mcfood	inspection_number	inspection line	l	many rows per inspection (SOURCE.md); the establishment is registration_number
+mcfood	registration_number	reference	no	reference	sls	establishment registration number, repeats over inspections; determines name, owner and address
+mcfood	inspection_number	reference	no	reference	sss	inspection number yy-nnnn, repeats over rows (SOURCE.md); names one visit on its own (one date for 99.9% of numbers, one address for 99.5%) that can cover several registered establishments at one site (median 2): not a part key (R-PART-KEY checked)
+mcfood	business_name	organisation_name	depends	neither	sll	establishment name; 8% of establishments carry exactly the owner's name, a person-shaped name for some (R-TRADE-NAME)
+mcfood	owner	organisation_name	depends	neither	lss	owner names: often companies, sometimes individuals (SOURCE.md)
+mcfood	address	street_address	depends	neither	sls	establishment street address
+mcfood	city	city	no	neither	sss	city
+mcfood	state	region	no	neither	sss	state
+mcfood	zip	postal_code	no	neither	sss	five-digit ZIP
+mcfood	inspection_start_date	datetime	no	neither	sss	datetime type
+mcfood	location	coordinate	depends	neither	sss	point of the establishment (WKT text)
+mcfood	.*	category	no	neither	sss	business type and inspection checklist results, few levels
+
+@table	seacode	operational-records/seattle-code-complaints/seattle-code-complaints.csv
+@subject	seacode	recordnum	code complaint	s	one row per complaint record
+seacode	recordnum	record_id	no	row_id	sss	record number, unique
+seacode	description	free_text	depends	neither	sss	complaint narrative; can describe private residences and people (SOURCE.md)
+seacode	opendate|lastinspdate	datetime	no	neither	sss	datetime type
+seacode	originaladdress1	street_address	depends	neither	sss	address complained about; often a private residence (SOURCE.md)
+seacode	originalcity	city	no	neither	sss	city
+seacode	originalstate	region	no	neither	sss	state
+seacode	originalzip	postal_code	no	neither	sss	ZIP as a number
+seacode	link	other	no	row_id	ssl	web link to the record, built from its number; unique
+seacode	latitude|longitude|location1	coordinate	depends	neither	sss	point of the address complained about
+seacode	.*	category	no	neither	sss	record type, status and result, few levels
+
+@table	sf311	operational-records/sf-311-cases-2023q1/sf-311-cases-2023q1.csv
+@subject	sf311	service_request_id	service request	s	one row per request
+sf311	service_request_id	record_id	no	row_id	sss	request number, unique
+sf311	requested_datetime|closed_date|updated_datetime	datetime	no	neither	sls	datetime type
+sf311	status_notes	free_text	depends	neither	lss	staff notes; can include member-of-public details (SOURCE.md)
+sf311	agency_responsible	category	no	neither	lss	city agency or team handling the request
+sf311	service_details	category	depends	neither	lls	request details: 21,779 values in the file (7,300 in the sample); 88% of rows hold a label used 10+ times (R-MOSTLY-LABELS); 6.9% end in a licence-plate-shaped token (parking and abandoned-vehicle requests)
+sf311	address	street_address	depends	neither	sls	address of the request, house number level
+sf311	street	street_address	no	neither	lsl	street name only, no house number
+sf311	supervisor_district|neighborhoods_sffind_boundaries|analysis_neighborhood|police_district|bos_2012	region	no	neither	sss	districts and neighbourhoods
+sf311	lat|long|point|point_geom	coordinate	depends	neither	sss	point of the request, house level for most; 17% are the (0, 0) placeholder
+sf311	media_url	other	no	neither	sls	link to an attached photo, unique; not built from the request number (R-LINK)
+sf311	data_as_of|data_loaded_at	bookkeeping	no	neither	sss	portal load timestamps
+sf311	.*	category	no	neither	sss	status, service and source, few levels
+
+@table	sffire	operational-records/sf-fire-ems-calls-2023h1/sf-fire-ems-calls-2023h1.csv
+@subject	sffire	call_number	unit response to a call	l	rows are per unit; call_number repeats; rowid is the unit-level key (SOURCE.md)
+sffire	call_number|incident_number	reference	no	reference	sss	call and incident numbers, repeat over units (SOURCE.md)
+sffire	unit_id	reference	no	reference	lss	fire or EMS unit (apparatus), 267 levels in the file
+sffire	rowid	record_id	no	row_id	sss	unit-level key (SOURCE.md), unique
+sffire	.*_date|.*_dttm	datetime	no	neither	sss	datetime type
+sffire	address	street_address	no	neither	ssl	intersection or call box, not house numbers (SOURCE.md; portal: obfuscated to protect caller privacy); 99.4% intersections
+sffire	city	city	no	neither	sss	city
+sffire	zipcode_of_incident	postal_code	no	neither	sss	ZIP as a number
+sffire	battalion|station_area|box|fire_prevention_district|supervisor_district|neighborhoods_analysis_boundaries	region	no	neither	lss	response areas and districts
+sffire	number_of_alarms|unit_sequence_in_call_dispatch	measure	no	neither	sss	count and order of dispatch
+sffire	case_location	coordinate	no	neither	sll	block or intersection point (SOURCE.md)
+sffire	data_as_of|data_loaded_at	bookkeeping	no	neither	sss	portal load timestamps
+sffire	.*	category	no	neither	sss	call type, priority, unit type, few levels
+
+@table	sfbiz	operational-records/sf-registered-businesses/sf-registered-businesses.csv
+@subject	sfbiz	certificate_number	business location	l	rows are locations of a business account (certificate_number)
+sfbiz	uniqueid|ttxid	record_id	no	row_id	sls	location ids, unique
+sfbiz	certificate_number	reference	no	reference	sls	business account number, repeats over locations
+sfbiz	ownership_name	organisation_name	depends	neither	lll	business owner(s) name (portal); often a natural person (SOURCE.md) but no majority shown: 42-46% of names hold a company-form word, at most 46-50% look like a person's name (R-MIXED-NAME)
+sfbiz	dba_name	organisation_name	depends	neither	sls	trade name; can be personal for sole proprietors (SOURCE.md)
+sfbiz	full_business_address|mailing_address_1	street_address	depends	neither	sls	business and mailing addresses; can be a sole proprietor's home (SOURCE.md)
+sfbiz	city|mail_city	city	no	neither	sss	city
+sfbiz	state|mail_state	region	no	neither	sss	state
+sfbiz	business_zip|mail_zipcode	postal_code	no	neither	sss	ZIP
+sfbiz	dba_start_date|dba_end_date|location_start_date|location_end_date	datetime	no	neither	sss	datetime type
+sfbiz	lic_code_description|lic_code_descriptions_list	code_description	no	neither	sls	licence descriptions; the list column joins several (SOURCE.md)
+sfbiz	location	coordinate	depends	neither	sss	point of the business location
+sfbiz	business_corridor|supervisor_district|community_benefit_district|neighborhoods_analysis_boundaries	region	no	neither	sss	districts and neighbourhoods
+sfbiz	data_as_of|data_loaded_at	bookkeeping	no	neither	sss	snapshot timestamps (SOURCE.md)
+sfbiz	.*	category	no	neither	sss	NAICS code, licence code, tax flags
+
+@table	ctnurse	small-survey-text/ct-nursing-facility-registry/Nursing_Facility_Registry.csv
+@subject	ctnurse	FACILITY NAME	facility-year	l	one row per facility and reporting year; the provider number is 49% missing
+ctnurse	Federal Provider Number|CT Credential Number	reference	no	reference	sss	facility licence and provider numbers, repeat over years, filled from 2019 only (49% missing)
+ctnurse	FACILITY NAME	organisation_name	no	neither	sss	facility name
+ctnurse	FACILITY TELEPHONE	phone	no	neither	sss	facility switchboard number (SOURCE.md: facilities, no individuals)
+ctnurse	ADDRESS	street_address	no	neither	sss	facility address
+ctnurse	TOWN	city	no	neither	sss	town
+ctnurse	COUNTY|STATE	region	no	neither	sss	county and state
+ctnurse	.*Room Rate.*	money	no	neither	sss	daily room rate in dollars
+ctnurse	Reporting Year	datetime	no	neither	sss	year
+ctnurse	New Georeferenced Column	coordinate	no	neither	sss	facility point (WKT text)
+ctnurse	Level of Care|OWNERSHIP TYPE|MEDICARE CERTIFIED|MEDICAID CERTIFIED	category	no	neither	sss	few levels
+ctnurse	.*	measure	no	neither	sss	counts of beds and of residents by age, sex, marital status, race, payer
+
+@table	cttax	small-survey-text/ct-tax-revenue-by-month/Tax_Revenue_by_Month.csv
+@subject	cttax	-	month	s	a monthly time series; no entity
+cttax	Month|Calendar Year|Fiscal Year	datetime	no	neither	lss	month name, calendar year, fiscal year label
+cttax	.*	money	no	neither	sss	tax revenue in dollars by tax type
+
+@table	nhtsa	small-survey-text/nhtsa-complaints-slice/nhtsa_complaints_ldate2024.csv
+@subject	nhtsa	ODINO	complaint component line	l	one complaint (ODINO) has a row per component; CMPLID is the row key (CMPL.txt)
+nhtsa	CMPLID	record_id	no	row_id	sss	record id, unique (CMPL.txt)
+nhtsa	ODINO	reference	no	reference	sss	complaint number, repeats over components (CMPL.txt)
+nhtsa	MFR_NAME	organisation_name	no	neither	sss	manufacturer
+nhtsa	MAKETXT|MODELTXT|COMPDESC|PROD_TYPE	category	no	neither	sss	make, model, component, product type
+nhtsa	YEARTXT	datetime	no	neither	lss	model year, 9999 when unknown (SOURCE.md)
+nhtsa	FAILDATE|DATEA|LDATE|PURCH_DT|MANUF_DT	datetime	no	neither	sss	dates as yyyymmdd integers (CMPL.txt)
+nhtsa	INJURED|DEATHS|MILES|VEH_SPEED|NUM_CYLS|OCCURENCES	measure	no	neither	sss	counts, mileage, speed
+nhtsa	CITY	city	no	neither	sss	complainant city
+nhtsa	STATE|STATE_OF_INCIDENT	region	no	neither	sss	state
+nhtsa	VIN	category	no	neither	lll	partial VIN, 11 characters (CMPL.txt CHAR(11)): character 10 is the model year, no serial part; describes the model, year and plant, not one vehicle (R-PARTIAL-VIN)
+nhtsa	CDESCR	free_text	depends	neither	sss	complaint narrative; might contain personal details (SOURCE.md)
+nhtsa	DEALER_NAME	organisation_name	no	neither	sls	dealer name
+nhtsa	DEALER_TEL	phone	depends	neither	sls	dealer phone number, 10 digits (SOURCE.md)
+nhtsa	DEALER_CITY	city	no	neither	sss	dealer city
+nhtsa	DEALER_STATE	region	no	neither	sss	dealer state
+nhtsa	DEALER_ZIP	postal_code	no	neither	sss	dealer ZIP
+nhtsa	VEHICLE_OPERATOR	person_name	yes	neither	sss	VEHICLE OPERATOR'S NAME (CMPL.txt field 51); empty in all records (SOURCE.md; R-EMPTY)
+nhtsa	.*	category	no	neither	sss	Y/N flags and tyre, seat and fuel codes (CMPL.txt)
+
+@table	blsdata	time-and-linked/bls-laus-states-monthly/la.data.3.AllStatesS.tsv
+@subject	blsdata	series_id\s*	series-month observation	s	one value per series and period
+blsdata	series_id\s*	reference	no	reference	sss	LAUS series id, repeats per month; key of la.series (BLS readme)
+blsdata	year	datetime	no	neither	sss	year
+blsdata	period	datetime	no	neither	lss	month code M01 to M13 (BLS readme)
+blsdata	\s*value	measure	no	neither	sss	rate or count, padded numeric text
+blsdata	footnote_codes	category	no	neither	sss	footnote code
+
+@table	blsseries	time-and-linked/bls-laus-states-monthly/la.series.tsv
+@subject	blsseries	series_id\s*	series	s	one row per series
+blsseries	series_id\s*	record_id	no	row_id	sss	LAUS series id, unique (BLS readme)
+blsseries	area_code	region	no	neither	ssl	area code, 8,351 levels; key of la.area (BLS readme); a region code (key rule 1)
+blsseries	srd_code	region	no	neither	sss	state code (BLS readme)
+blsseries	series_title	code_description	no	neither	lss	title of the series id
+blsseries	begin_year|end_year|begin_period|end_period	datetime	no	neither	sss	first and last year and period
+blsseries	.*	category	no	neither	sss	area type, measure, seasonal flag, footnote
+
+@table	airport	time-and-linked/bts-ontime-2023-01/L_AIRPORT_ID.csv
+@subject	airport	Code	airport (lookup row)	s	lookup table, one row per airport
+airport	Code	record_id	no	row_id	sss	airport id, unique
+airport	Description	code_description	no	neither	sss	airport and city name of the code
+
+@table	epa	time-and-linked/epa-aqs-daily-pm25-2023/daily_88101_2023.csv
+@subject	epa	State Code+County Code+Site Num	site-day measurement	s	a site is state, county and site number (AQS dictionary)
+epa	State Code|County Code|State Name|County Name|CBSA Name	region	no	neither	sss	state, county, CBSA
+epa	City Name	city	no	neither	sss	city
+epa	Site Num	category	no	neither	lsl	site number within the county (AQS dictionary); 274 numbers name 1,014 sites, up to 53 each, so it names a site only with state and county (R-PART-KEY)
+epa	Latitude|Longitude	coordinate	no	neither	sss	monitor site coordinates
+epa	Parameter Name|Method Name	code_description	no	neither	sss	description of the code beside it
+epa	Date Local	datetime	no	neither	sss	date type
+epa	1st Max Hour	datetime	no	neither	lss	hour of the day's maximum
+epa	Observation Count|Observation Percent|Arithmetic Mean|1st Max Value|AQI	measure	no	neither	sss	measurements
+epa	Local Site Name	other_name	no	neither	sss	monitor site name
+epa	Address	street_address	no	neither	sss	monitor site address
+epa	Date of Last Change	bookkeeping	no	neither	lss	date the record last changed (AQS dictionary)
+epa	.*	category	no	neither	sss	parameter, POC, datum, duration, standard, event, units, method code
+
+@table	co2	time-and-linked/noaa-mauna-loa-co2-monthly/co2_mm_mlo.csv
+@subject	co2	-	month	s	a monthly time series of one station
+co2	year|month|decimal date	datetime	no	neither	sss	year, month, decimal date
+co2	.*	measure	no	neither	sss	CO2 averages, days, deviation, uncertainty (file notes)
+
+@table	usgs	time-and-linked/usgs-earthquakes-2023/usgs_m2p5_2023.csv
+@subject	usgs	id	earthquake event	s	one row per event
+usgs	time	datetime	no	neither	sss	event time, UTC datetime
+usgs	updated	bookkeeping	no	neither	lss	time the event record was last updated (USGS feed docs)
+usgs	latitude|longitude	coordinate	no	neither	sss	epicentre
+usgs	id	record_id	no	row_id	sss	event id, unique
+usgs	place	other	no	neither	sss	generated distance-and-direction from a named place, or a Flinn-Engdahl region name (USGS event terms; kind rule 6)
+usgs	magType|net|type|status|locationSource|magSource	category	no	neither	sss	codes, few levels
+usgs	.*	measure	no	neither	sss	depth, magnitude, station counts, errors (USGS feed docs)

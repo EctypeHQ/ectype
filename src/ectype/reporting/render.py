@@ -672,6 +672,8 @@ def _card(p: _Page, k: int, c: ColumnView, compact: bool) -> str:
 
     if c.chart_note:
         out.append(f'<p class="small">{_e(c.chart_note)}</p>')
+    if c.time_of_day is not None:
+        out.append(_time_of_day(p, c, title, compact))
     if not compact:
         if c.conditional_on:
             out.append(f'<p class="small">Tied directly to {p.link(c.conditional_on)} in the '
@@ -704,6 +706,61 @@ def _card(p: _Page, k: int, c: ColumnView, compact: bool) -> str:
                    "</summary><ul>" + "".join(f"<li>{_e(n)}</li>" for n in notes)
                    + "</ul></details>")
     out.append("</article>")
+    return "".join(out)
+
+
+def _span_words(seconds: float) -> str:
+    """A step or heaping level in words: "a whole second", "15 minutes", "an hour"."""
+    if seconds >= 86_400:
+        return "midnight"
+    if seconds >= 3_600:
+        h = seconds / 3_600
+        return "the hour" if h == 1 else f"{h:g} hours"
+    if seconds >= 60:
+        m = seconds / 60
+        return "the minute" if m == 1 else f"{m:g} minutes"
+    if seconds >= 1:
+        return "the second" if seconds == 1 else f"{seconds:g} seconds"
+    if seconds >= 1e-3:
+        return "the millisecond"
+    return "the microsecond"
+
+
+def _time_of_day(p: _Page, c: ColumnView, title: str, compact: bool) -> str:
+    """The time-of-day part of a timestamp card (ADR-0018): the step, the heaping and, when a
+    shape of the day is stored, its hours."""
+    t = c.time_of_day
+    if t is None:
+        return ""
+    if t.date_only:
+        return ('<p class="small">Time of day: every value is at midnight (a date stored as a '
+                "timestamp); generated values are too.</p>")
+    bits: list[str] = []
+    step = _f(t.step)
+    if step is not None and step > 1e-6:
+        word = _span_words(step)
+        whole = {"the second": "whole seconds", "the minute": "whole minutes",
+                 "the hour": "whole hours", "the millisecond": "whole milliseconds"}
+        bits.append(_e(f"every value on {whole.get(word, 'multiples of ' + word)}"))
+    for pair in t.heaping or []:
+        if len(pair) != 2:
+            continue
+        lv, w = _f(pair[0]), _f(pair[1])
+        if lv is None or w is None:
+            continue
+        where = "at midnight" if lv >= 86_400 else f"rounded to {_span_words(lv)}"
+        bits.append(_e(f"{fmt.share(w)} of the rows {where}"))
+    if t.hour_shares:
+        bits.append("the shape of the day is kept" + (", by weekday" if t.by_weekday else ""))
+    elif t.follows:
+        bits.append(f"the time of day follows {p.link(t.follows)}")
+    if t.clock == "hhmm":
+        bits.insert(0, "a time written as HHMM, generated as valid times")
+    text = ("Time of day: " + "; ".join(bits) + "."
+            if bits else "Time of day: restored after generation.")
+    out = [f'<p class="small">{text}</p>']
+    if t.hour_shares and not compact:
+        out.append(charts.hours(t.hour_shares, uid=p.uid(), title=f"{title}: rows per hour"))
     return "".join(out)
 
 
@@ -1024,6 +1081,7 @@ _SUM_MODES = {
     "split": "the parts are modeled as shares of the total",
     "scale": "in generated rows the parts are scaled so that they add up",
     "sum": "the total is computed from the parts",
+    "ratio": "the column is the base column times a ratio of its own (replicate weights)",
 }
 
 _DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -1351,6 +1409,38 @@ def _structure(p: _Page) -> str:
                                                     "Rows checked", "Rows that break it"),
                                 rows, "Suggested rules", cls="wide", num_cols=(4, 5))
                        + shown + "</details>")
+    if s.panel:
+        any_part = True
+        out.append("<h3>The panel model</h3><ul>"
+                   + "".join(f"<li>{_e(x)}</li>" for x in s.panel) + "</ul>")
+    if s.temporal:
+        any_part = True
+        out.append("<h3>Rows that follow an entity over time</h3>")
+        for ts in s.temporal:
+            what = {"panel": "a panel", "events": "event sequences per entity",
+                    "series": "one time series"}.get(ts.shape, _e(ts.shape))
+            text = f"The rows look like {what}: time {p.link(ts.time_col)}"
+            if ts.entity_col:
+                text += f", entity {p.link(ts.entity_col)}"
+                if ts.n_entities is not None:
+                    text += f" ({fmt.plural(ts.n_entities, 'entity', 'entities')}"
+                    if len(ts.rows_per_entity) == 3:
+                        text += (f", {_e(fmt.number(ts.rows_per_entity[1]))} rows each "
+                                 "at the median")
+                    text += ")"
+            if ts.spacing:
+                text += f", {_e(ts.spacing)} spacing"
+                if ts.cadence:
+                    text += f" every {_e(ts.cadence)}"
+            text += "."
+            per = " per entity" if ts.entity_col else ""
+            out.append(f"<p>{text} This was found and not applied (id {_e(ts.id)}). For "
+                       f"time-ordered output{per}, profile again with "
+                       f"<code>--temporal {_e(ts.confirm)}</code> (then generate with "
+                       "<code>ectype timeseries</code>). The table model is unchanged if you "
+                       "do nothing.</p>")
+            if ts.grid:
+                out.append(f"<p>{_e(ts.grid)}</p>")
     if s.not_applied or s.n_not_applied:
         any_part = True
         n_na = max(int(_f(s.n_not_applied) or 0), len(s.not_applied))

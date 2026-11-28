@@ -146,6 +146,7 @@ details.more>summary{cursor:pointer;color:var(--ink-2);padding:6px 0}
 .strip a:hover .track,.strip a:focus .track{fill:var(--purple-wash);stroke:var(--purple);stroke-width:1;vector-effect:non-scaling-stroke}
 .mini{max-width:330px;margin:8px 0 4px}
 .chart.weekdays{max-width:360px}
+.chart.hours{max-width:420px}
 .pairs{list-style:none;margin:0;padding:0;max-width:86ch}
 .pairs li{display:grid;grid-template-columns:72px 38px minmax(0,1fr);gap:10px;align-items:center;padding:7px 0;border-bottom:1px solid var(--line)}
 .meter{display:block;height:6px;border-radius:3px;background:var(--track);overflow:hidden}

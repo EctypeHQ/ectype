@@ -28,7 +28,7 @@ from ectype.profiling.structural import profile_structure
 from ectype.types import LogicalType, Role
 from ectype.validation.metrics.base import METRICS
 from ectype.validation.metrics.univariate import rank_profiles
-from ectype.validation.validator import validate
+from ectype.validation.validator import pseudonym_labels, validate
 
 PERSONAL = ("contractor_company", "contractor_name", "contractor_phone")
 N = 20_000
@@ -196,7 +196,7 @@ def test_personal_columns_get_the_pseudonym_role_and_say_why(fp):
         "contractor_company": {"token_style": "indexed"},
         "contractor_name": {"token_style": "indexed"},
         "contractor_phone": {"token_style": "shape"}}
-    assert fp.manifest.fingerprint_version == "0.4.0"
+    assert fp.manifest.fingerprint_version == "0.5.0"
 
 
 def test_detection_decision_is_the_same_at_20_000_and_200_000_rows(source):
@@ -269,13 +269,18 @@ def test_level_frequency_profile_and_empty_share_match_the_source(fp, source, sy
                              _measure(fp, synthetic, "univariate.frequencies", name))
         assert len(a["labels"]) > 80                       # about a hundred levels are kept
         assert freq.distance(a, b) < 0.06, name
-        # the pooled bucket holds the rows of the values below the support minimum
+        # the rows of the values below the support minimum are pooled by the model and written
+        # as fresh stand-ins (ADR-0019): labels the marginal does not store
         pooled_src = 1.0 - repeat_share(source[name], STANDARD)
         filled = synthetic[name].drop_nulls()
-        assert abs(float((filled == "__other__").mean()) - pooled_src) < 0.04, name
+        stored = {str(x) for x in fp.arrays.get(
+            fp.manifest.model.marginals[name].arrays["labels"]).tolist()}
+        on_pool = ~filled.is_in(sorted(stored))
+        assert float((filled == "__other__").mean()) == 0.0
+        assert abs(float(on_pool.mean()) - pooled_src) < 0.04, name
         # and the most frequent level has the source's share
         top_src = source[name].drop_nulls().value_counts()["count"].max() / N
-        top_syn = filled.filter(filled != "__other__").value_counts()["count"].max() / N
+        top_syn = filled.filter(~on_pool).value_counts()["count"].max() / N
         assert abs(top_src - top_syn) < 0.01
 
 
@@ -316,11 +321,11 @@ def test_generation_is_deterministic_and_fitting_is_reproducible(fp, synthetic):
     assert gen.generate(N, seed=3).equals(synthetic)
     other = gen.generate(N, seed=4)
     assert not other.equals(synthetic)
-    # the tokens belong to the fingerprint: every run draws from the same set
+    # the tokens belong to the fingerprint: every run draws from the same set (the stored
+    # labels and the stand-ins of the pooled rows, ADR-0019)
+    labels = pseudonym_labels(fp)
     for name in PERSONAL:
-        assert set(other[name].drop_nulls().unique()) <= {
-            str(x) for x in fp.arrays.get(
-                fp.manifest.model.marginals[name].arrays["labels"]).tolist()}
+        assert set(other[name].drop_nulls().unique()) <= labels[name]
     small = permits(4000, k=300)
     a = Profiler(seed=5).fit(small)
     b = Profiler(seed=5).fit(small)

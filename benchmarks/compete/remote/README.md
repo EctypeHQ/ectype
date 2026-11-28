@@ -8,11 +8,15 @@ its rows into its own origin under `benchmarks/compete/results/`:
 | `remote` | first pass | every method, 9 datasets × 5 seeds, GPU box |
 | `remote2` | second pass | Ectype's methods on engine `307c6ea` (before the default changed) |
 | `remote3` | third pass | Ectype's six methods on engine `c778150`, CPU only |
-| `remote4` | **final pass** | the same six methods on the release engine (count-column and verdict fixes), same box |
+| `remote4` | final pass of 0.1.0 | the same six methods on the 0.1.0 release engine (count-column and verdict fixes), same box |
+| `remote5` | **pass of 0.2.0** | the same six methods on the 0.2.0 engine `7252fc9`, on a different CPU (see `RUNLOG.md`) |
 
 The commands below name `remote3`; for the final pass read `remote4` (`run.sh --final --origin remote4`,
 `status.sh remote4`, `collect.ps1 -Origin remote4`). `remote3` is the base of the release gate:
 `run.py compare --base remote3 --new remote4`.
+
+The release gate of 0.2.0 is `run.py compare --base remote4 --new remote5 --base-method ectype
+--new-method ectype`, and the published report is `run.py report --origins remote remote2 remote5`.
 
 `run.py report --origins remote remote2 remote4` takes the other methods' rows from `remote`
 and **all** of Ectype's rows from the last origin listed that has any. Ectype rows of two

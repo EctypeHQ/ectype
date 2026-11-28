@@ -23,8 +23,10 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     ValidationError,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -202,6 +204,47 @@ class CalendarSpec(_Model):
     base: str | None = None
 
 
+class IntradaySpec(_Model):
+    """The time of day of a timestamp column, restored on generated rows (ADR-0018).
+
+    ``column`` is a generated timestamp (``unit`` ``"us"``: epoch microseconds, read in UTC
+    days; naive or UTC columns only) or a whole-number column that writes a time as
+    ``HHMM`` (``unit`` ``"hhmm"``). Values are read as a day and a time of day (microseconds
+    since midnight, or minutes since midnight for ``"hhmm"``). Right after the calendars, the
+    time of day of each row is replaced, the day is kept:
+
+    * ``model`` and ``profile`` (both or neither): per weekday slot (``slots`` is 1 or 7; slot
+      ``j`` holds the days with day number ``j`` modulo 7), ``model`` is a quantile grid of
+      the fitted model's time of day (seconds, or minutes, at evenly spaced levels from 0 to
+      1) and ``profile`` the source's share of rows in each of ``bins`` equal parts of the day.
+      A row at model level ``u`` moves to the profile's quantile at ``u``.
+    * ``levels``: heaping, ``[level, weight]`` pairs. With probability ``weight`` the time is
+      rounded to the nearest multiple of ``level`` (in the unit of the time of day); a level of
+      a whole day means midnight. The rest stays at ``step``.
+    * ``step``: every generated time of day is a multiple of it (floored). A ``step`` of a
+      whole day means a date stored as a timestamp: every value is at midnight.
+
+    ``anchors`` and ``base`` are those of a calendar: a row equal to an anchor equals it
+    afterwards, a row before (after) an anchor stays before (after) it, and a value computed
+    from ``base`` first takes that column's move along. A spec without ``model`` keeps the
+    time of day as generated (after that move) and only applies ``levels`` and ``step``.
+    Specs run in the listed order, an anchor before the columns tied to it. A reader that
+    does not know ``method`` or ``unit`` rejects the fingerprint at compile time.
+    """
+
+    column: str
+    unit: str = "us"
+    method: str = "transport"
+    step: int = 1
+    levels: list[list[float]] = Field(default_factory=list)
+    slots: int = 1
+    bins: int = 0
+    profile: list[list[float]] = Field(default_factory=list)
+    model: list[list[float]] = Field(default_factory=list)
+    anchors: list[str] = Field(default_factory=list)
+    base: str | None = None
+
+
 class EntityAttribute(_Model):
     """One attribute of an entity group (:class:`EntitySpec`).
 
@@ -290,6 +333,10 @@ class SumSpec(_Model):
     ``"sum"``
         The total is computed as ``sum(signs[i] * parts[i])`` (``signs`` empty: all ``+1``)
         and rounded to ``decimals``; it has no marginal of its own.
+    ``"ratio"``
+        Nothing adds up: the one part is the total times its hidden ratio (``latents``, one
+        column named ``__ratio__<part>``), which is modeled in place of the part (ADR-0023,
+        replicate weights). A total of zero gives a part of zero.
 
     In the first two modes ``rounding`` ``"exact"`` allocates the total in units of
     ``10 ** -decimals`` by the largest-remainder rule, so the parts add up exactly;
@@ -320,6 +367,43 @@ class SumSpec(_Model):
     constraint: str | None = None
 
 
+class CoordinateSpec(_Model):
+    """Two columns that are the halves of a location, modelled as one place (ADR-0017).
+
+    ``latitude`` and ``longitude`` are the two columns (for ``kind="projected"`` the northing
+    and the easting, or any planar pair; ``"geographic"`` pairs are in degrees and scale
+    east-west distances by the cosine of the latitude). Neither has a marginal, an encoding or
+    a slot in the joint model: ``latent`` (``__place__<latitude>``) has them instead, a hidden
+    column on ``[0, 1)`` whose value names a cell of the pair's tiling and a position in it.
+
+    ``arrays`` holds the tiling (``method`` ``"cells"``, the only one): the tree (``axis`` per
+    node, ``-1`` for a leaf; ``cut``; ``left``, the first child, the second being
+    ``left + 1``; ``cell``, the cell of a leaf) and per cell its ``share`` of the rows, the
+    ``mean`` and the standard deviations ``sd`` of its density (with ``smoothing``, the
+    factor on the rows' variance, and the source precision already applied), their
+    correlation ``corr``, and ``atom_share`` and ``atom``: the share of the cell's points
+    placed exactly on one location that at least ``min_category_support`` source rows share
+    (0: none), and that location. ``bounds`` is the box the cells tile,
+    ``[lo, hi]`` of the first column then of the second. Right after decoding, each row's
+    place picks a cell, the point is drawn from the cell's normal density truncated to the
+    cell, and each coordinate is rounded to its ``decimals`` (``None``: not rounded).
+    ``source`` is informational (``"detected"`` or ``"declared"``). A reader that does not know
+    ``method`` or ``kind`` rejects the fingerprint at compile time
+    (``profiling.coordinates.check_coordinates``).
+    """
+
+    latitude: str
+    longitude: str
+    latent: str
+    kind: str = "geographic"
+    method: str = "cells"
+    decimals: list[int | None] = Field(default_factory=lambda: list[int | None]([None, None]))
+    bounds: list[float] = Field(default_factory=list)
+    smoothing: float = 1.0
+    arrays: dict[str, str] = Field(default_factory=dict)
+    source: str = "detected"
+
+
 class ModelSection(_Model):
     marginals: dict[str, ModelSpec] = Field(default_factory=dict)
     encodings: dict[str, ModelSpec] = Field(default_factory=dict)
@@ -337,6 +421,10 @@ class ModelSection(_Model):
     #: Weekly patterns of date columns, restored after decoding (format 0.4, ADR-0012), in
     #: the order they run. Empty for older files.
     calendars: list[CalendarSpec] = Field(default_factory=list)
+    #: Time of day of timestamp columns, restored after the calendars (format 0.5,
+    #: ADR-0018), in the order they run. Optional: omitted from the manifest when empty.
+    #: Empty for older files.
+    intraday: list[IntradaySpec] = Field(default_factory=list)
     #: Entity groups (format 0.4, ADR-0013): attribute columns looked up from a key column, in
     #: the order they run. Empty for older files.
     entities: list[EntitySpec] = Field(default_factory=list)
@@ -346,11 +434,38 @@ class ModelSection(_Model):
     #: Totals and their parts (format 0.4, ADR-0014), in the order they run after decoding.
     #: Empty for older files.
     sums: list[SumSpec] = Field(default_factory=list)
+    #: Coordinate pairs modelled as one place (format 0.5, ADR-0017), decoded first after
+    #: the joint model. Optional: omitted from the manifest when empty, so fingerprints without a pair
+    #: are unchanged. Empty for older files.
+    coordinates: list[CoordinateSpec] = Field(default_factory=list)
+    #: Fresh stand-ins for the pooled rows of pseudonymised columns (format 0.5, ADR-0019):
+    #: column to a ``rare_pool`` spec. Optional: omitted from the manifest when empty. Empty
+    #: for older files and for fits with ``rare_stand_ins="pool"``.
+    stand_ins: dict[str, ModelSpec] = Field(default_factory=dict)
+    #: Date columns written as whole numbers ``YYYYMMDD`` (format 0.5, ADR-0022): modeled as
+    #: dates (the column's ``pattern`` is ``"%Y%m%d"``) and written back as numbers.
+    #: Optional: omitted from the manifest when empty, so fingerprints without such a column
+    #: are unchanged. A reader that does not know the field refuses a file of its own minor
+    #: version that has it; from a newer minor version it drops the field with a warning and
+    #: writes day numbers (an engine before 0.2 does).
+    date_numbers: list[str] = Field(default_factory=list)
     column_order: list[str] = Field(default_factory=list)
     generation_order: list[str] = Field(
         default_factory=lambda: ["joint", "transforms", "conditional", "identifiers",
                                  "derived", "missingness", "constraints"]
     )
+
+    @model_serializer(mode="wrap")
+    def _drop_empty_sections(self, handler: SerializerFunctionWrapHandler) -> Any:
+        """The sections added in format 0.5 are written only when they are not empty: a
+        fingerprint that uses none of them has the model section of format 0.4, and an
+        engine before 0.2 that reads it warns about no field it would not use."""
+        out = handler(self)
+        if isinstance(out, dict):
+            for key in ("intraday", "coordinates", "stand_ins", "date_numbers"):
+                if not out.get(key):
+                    out.pop(key, None)
+        return out
 
 
 # ---------------------------------------------------------------------------------------------
@@ -473,6 +588,22 @@ PSEUDONYM_SINCE: Final = (0, 4)
 ENTITIES_SINCE: Final = (0, 4)
 #: first format version with ``model.sums`` (ADR-0014)
 SUMS_SINCE: Final = (0, 4)
+#: first format version with ``model.intraday`` (ADR-0018)
+INTRADAY_SINCE: Final = (0, 5)
+#: first format version with ``model.coordinates`` (ADR-0017)
+COORDINATES_SINCE: Final = (0, 5)
+#: first format version with ``model.stand_ins`` (ADR-0019)
+STAND_INS_SINCE: Final = (0, 5)
+#: first format version with ``model.date_numbers`` (ADR-0022)
+DATE_NUMBERS_SINCE: Final = (0, 5)
+#: first format version with the ``copy`` transform kind, near-copies (ADR-0021)
+COPIES_SINCE: Final = (0, 5)
+#: first format version with the sum mode ``ratio``, replicate weights (ADR-0023)
+RATIOS_SINCE: Final = (0, 5)
+#: first format version with section format 2 of a ``panel`` temporal section (ADR-0026)
+PANEL_FORMAT_2_SINCE: Final = (0, 5)
+#: first format version with ``requires``, the features a reader must know (ADR-0028)
+REQUIRES_SINCE: Final = (0, 5)
 
 
 def _version_tuple(version: str) -> tuple[int, int] | None:
@@ -484,6 +615,10 @@ def _version_tuple(version: str) -> tuple[int, int] | None:
 
 class Manifest(_Model):
     fingerprint_version: str = FORMAT_VERSION
+    #: The features a reader must know to generate from this file (format 0.5, ADR-0028),
+    #: sorted. Computed from the content whenever the manifest is serialised
+    #: (``ectype.fingerprint.features.required_features``) and written only when not empty.
+    requires: list[str] = Field(default_factory=list)
     dataset: DatasetInfo
     columns: list[ColumnSchema]
     disclosure_policy: DisclosurePolicySpec
@@ -499,6 +634,20 @@ class Manifest(_Model):
     relational: ReservedSection | None = None
     extensions: dict[str, JSONValue] = Field(default_factory=dict)
 
+    @model_serializer(mode="wrap")
+    def _write_requires(self, handler: SerializerFunctionWrapHandler) -> Any:
+        """``requires`` is what the content needs (ADR-0028), written only when not empty."""
+        from ectype.fingerprint.features import required_features
+
+        out = handler(self)
+        if isinstance(out, dict):
+            names = sorted(set(self.requires) | set(required_features(self)))
+            if names:
+                out["requires"] = names
+            else:
+                out.pop("requires", None)
+        return out
+
     @model_validator(mode="after")
     def _features_need_their_version(self) -> Manifest:
         """A manifest may not use a feature newer than the version it declares: a reader of
@@ -507,6 +656,11 @@ class Manifest(_Model):
         parsed = _version_tuple(self.fingerprint_version)
         if parsed is None:
             return self
+        if self.requires and parsed < REQUIRES_SINCE:
+            raise ValueError(
+                f"the field 'requires' requires fingerprint_version >= "
+                f"{'.'.join(map(str, REQUIRES_SINCE))} (the manifest declares "
+                f"{self.fingerprint_version})")
         if self.model.transforms and parsed < TRANSFORMS_SINCE:
             raise ValueError(
                 f"model.transforms requires fingerprint_version >= "
@@ -527,10 +681,48 @@ class Manifest(_Model):
                 f"model.calendars requires fingerprint_version >= "
                 f"{'.'.join(map(str, CALENDARS_SINCE))} (the manifest declares "
                 f"{self.fingerprint_version})")
+        if self.model.intraday and parsed < INTRADAY_SINCE:
+            raise ValueError(
+                f"model.intraday requires fingerprint_version >= "
+                f"{'.'.join(map(str, INTRADAY_SINCE))} (the manifest declares "
+                f"{self.fingerprint_version})")
         if self.model.sums and parsed < SUMS_SINCE:
             raise ValueError(
                 f"model.sums requires fingerprint_version >= "
                 f"{'.'.join(map(str, SUMS_SINCE))} (the manifest declares "
+                f"{self.fingerprint_version})")
+        if self.model.coordinates and parsed < COORDINATES_SINCE:
+            raise ValueError(
+                f"model.coordinates requires fingerprint_version >= "
+                f"{'.'.join(map(str, COORDINATES_SINCE))} (the manifest declares "
+                f"{self.fingerprint_version})")
+        if self.model.stand_ins and parsed < STAND_INS_SINCE:
+            raise ValueError(
+                f"model.stand_ins requires fingerprint_version >= "
+                f"{'.'.join(map(str, STAND_INS_SINCE))} (the manifest declares "
+                f"{self.fingerprint_version})")
+        if self.model.date_numbers and parsed < DATE_NUMBERS_SINCE:
+            raise ValueError(
+                f"model.date_numbers requires fingerprint_version >= "
+                f"{'.'.join(map(str, DATE_NUMBERS_SINCE))} (the manifest declares "
+                f"{self.fingerprint_version})")
+        if any(t.kind == "copy" for t in self.model.transforms) and parsed < COPIES_SINCE:
+            raise ValueError(
+                f"a copy transform requires fingerprint_version >= "
+                f"{'.'.join(map(str, COPIES_SINCE))} (the manifest declares "
+                f"{self.fingerprint_version})")
+        if any(x.mode == "ratio" for x in self.model.sums) and parsed < RATIOS_SINCE:
+            raise ValueError(
+                f"a sum of mode 'ratio' requires fingerprint_version >= "
+                f"{'.'.join(map(str, RATIOS_SINCE))} (the manifest declares "
+                f"{self.fingerprint_version})")
+        temporal = (self.temporal.model_extra or {}) if self.temporal is not None else {}
+        panel_format = temporal.get("format")
+        if (temporal.get("kind") == "panel" and isinstance(panel_format, int)
+                and panel_format >= 2 and parsed < PANEL_FORMAT_2_SINCE):
+            raise ValueError(
+                f"a panel section of format {panel_format} requires fingerprint_version >= "
+                f"{'.'.join(map(str, PANEL_FORMAT_2_SINCE))} (the manifest declares "
                 f"{self.fingerprint_version})")
         pseudonyms = [c.name for c in self.columns if c.role == Role.PSEUDONYM]
         if pseudonyms and parsed < PSEUDONYM_SINCE:

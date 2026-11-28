@@ -77,7 +77,17 @@ Each change is a `{column: value}` mapping, or a scalar together with `column=".
 | `seed`, `n_sample` | Seed and size (default 20,000) of the sample used to measure the result and recompute targets. |
 
 When several of `mean_multiplier`, `scale` and `shift` apply to one column they compose in that
-order. A column that the profiler computes from another one (`end = start + gap`) is changed
+order.
+
+On a column of whole numbers (a count), a change that does not map whole numbers to whole
+numbers (`mean_multiplier`, `scale`, a fractional `shift`) is written by stochastic rounding:
+`1.1 * 3 = 3.3` is written as 3 on 70% of such rows and as 4 on 30%. The mean then moves exactly
+as requested, which rounding to the nearest whole number does not do for small counts
+(`round(1.1 * k)` is `k` up to 4). The cost is spread: the rounding adds its own variance, so
++10% on a count of mean 1.5 raises the standard deviation by about 13% instead of 10%. Values
+stay whole, and a value that keeps a column's hard bound in the parent (`qty >= 1`) is never
+rounded past it. `result.notes` says which columns were rounded this way, and
+`result.effects[col]["rounding"]` is `"stochastic"`. A column that the profiler computes from another one (`end = start + gap`) is changed
 through its gap; see
 [Scenarios and structural relationships](#scenarios-and-structural-relationships).
 
@@ -91,7 +101,17 @@ through its gap; see
 | `collateral` | Parent calibration targets that moved beyond tolerance although you did not ask for them to. |
 | `expected_to_move` | Targets the engine expected to move as a consequence of the request. |
 | `infeasible` | Requests met only approximately, with an explanation. |
+| `effects` | Per column, its statistics before and after (mean and spread, category shares, missing share) and how they moved, measured on the two samples `mutate` generates anyway. For a merge, `ectype.scenarios.effects([a, b], merged)` gives the same, from the model where it has the numbers in closed form. |
+| `limits` | Rules that tie a changed column to another column and hold the change back: the rule, the share of rows the change makes break it, the expected and the achieved value, and the request that moves the columns together. |
 | `ok` | True when every check is within tolerance and nothing is infeasible. |
+
+A rule that ties two columns (`ship_date` between 1 and 7 days after `order_date`) holds back a
+change of one of them: the rows the change moves out of the rule are redrawn, and the population
+that remains moved less. `mutate` checks such rules before it generates and names the rule in
+`infeasible` and `limits`, with the expected result and the request that moves both columns
+(`shift={"order_date": 30, "ship_date": 30}`; `ectype mutate --shift order_date=30 --shift
+ship_date=30`). `ectype.scenarios.check_rules(fp, shift={...})` runs that check alone, without
+building anything.
 
 A change rarely stays local. Raising incomes while keeping debt fixed changes the debt-to-income
 ratio, and anything that depends on it. `collateral` is how the engine tells you instead of
@@ -184,7 +204,7 @@ rules, and rules from one component never reject another's rows. The scoping is 
 A constraint that cannot be scoped is dropped with a `UserWarning` and listed in
 `manifest.diagnostics["merge_dropped_constraints"]`. The shares achieved after enforcement are in
 `manifest.diagnostics["merge_component_shares"]`. If they deviate from the requested weights by
-more than two percentage points, `merge` raises `ScenarioError`.
+more than two percentage points beyond sampling noise (three standard errors of the estimate, which is measured on enough rows that the rules accept), `merge` raises `ScenarioError`.
 
 `interpolate(a, b, t)` is `merge([a, b], [1 - t, t])`. It is **population interpolation**, not
 parameter interpolation: a share `t` of rows comes from `b`. Means move linearly, but a
@@ -244,18 +264,21 @@ end: computed as end = start + delta; shift[end] = 5 with 'start' unchanged is m
 | Anything on an **identity** column (`total == quantity * price`) | Refused: the column is derived and has no model. Change its inputs; it is recomputed from them. |
 
 The gap can never become negative, or `start <= end` would no longer hold by construction. A
-request that needs a negative gap raises a `ScenarioError` that says how many rows would break
-the ordering and what to ask for instead:
+request that needs a negative gap raises a `ScenarioError` that says what to ask for instead. Its
+message names columns and the request but no statistic of the data; the share of rows that would
+break the ordering, and the smallest gap the model generates, are in `details`:
 
 ```python
 try:
     ectype.mutate(fp_jobs, shift={"end": -5})                # would put end before start
 except ectype.ScenarioError as e:
     print(str(e).split(". ")[0])
+    print(round(e.details["broken_share"], 3))
 ```
 
 ```text
-infeasible: shift[end] = -5 with 'start' unchanged needs a negative gap between 'end' and 'start' for 49.6% of the rows (end < start)
+infeasible: shift[end] = -5 with 'start' unchanged needs a negative gap between 'end' and 'start' on some rows (end < start; their share is in the error's details)
+0.496
 ```
 
 `mean_multiplier` and `scale` on a computed column are solved on a sample generated from the
@@ -301,6 +324,33 @@ print(mixed.manifest.diagnostics["merge_component_shares"]["achieved"])
 {'shared': [], 'measured': {'0': ['end']}}
 [0.5, 0.5]
 ```
+
+### Merging fingerprints with structure
+
+Every component generates its rows with its own structure (sums, entity groups, near-copies,
+coordinate pairs, the time of day, orderings), so each component's rows hold its own
+relationships. A relationship that **every** input holds in the same way is also kept by the
+merged fingerprint, so its rows satisfy it by construction, also after a later `mutate`:
+
+| Structure | In a merge |
+| --- | --- |
+| Orderings and computed columns (`end = start + gap`, `total = qty * price`) | Kept when every input has them; otherwise the column is modeled directly (above). |
+| Near-copies | Kept when every input has them; otherwise modeled directly, like a transform. |
+| Totals and parts (sums) | Kept when every input computes the sum; refused otherwise. |
+| Entity groups | Kept when every input has the group, with the union of their tables; refused when only some inputs have it, or when two inputs give one key different attributes. |
+| Columns computed from one other column (`weekday`, bands) | Kept when every input computes them in the same way; refused otherwise. |
+| Weekly calendars | Restored for all rows when every input has one, with the weighted mean of their kernels; otherwise in the rows of the inputs that have one. |
+| Time of day | Restored in each input's rows; the merged fingerprint keeps the step. |
+| Coordinate pairs | Kept when every input has the same cells (a fit and the scenarios made from it); refused for two fits, whose cells differ. |
+| Dates written as numbers, reference keys | Kept. |
+| Stand-ins of pooled rows | Kept when every input has the same pool; otherwise the pooled rows are generated as `__other__`. |
+
+A refusal names the relationship, the inputs that have it and those that do not, and the ways
+out: state the relationship in every fit (for a sum, `constraints=["total == a + b + c"]`,
+`ectype profile --constraint "total == a + b + c"`), or fit every input without the
+relationships the profiler finds by itself (`structure="confirmed"`,
+`ectype profile --structure confirmed`). [ADR-0025](../adr/0025-scenarios-keep-structure.md) has
+the decisions per kind.
 
 ## Extrapolate
 

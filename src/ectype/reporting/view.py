@@ -173,6 +173,28 @@ class Levels:
 
 
 @dataclass
+class TimeOfDay:
+    """The time of day of a timestamp column, or of a number that writes a time as ``HHMM``
+    (``clock`` ``"timestamp"`` or ``"hhmm"``), as the engine restores it on generated rows.
+
+    ``step`` is the resolution every value is on, in seconds (``86400`` for a date stored as a
+    timestamp, then ``date_only``). ``heaping`` lists ``(level in seconds, share of rows)``:
+    rows rounded to a coarser time (a level of ``86400`` is midnight). ``hour_shares`` is the
+    share of rows per hour of the day, 0 to 23 (empty when no shape is stored); with
+    ``by_weekday`` the engine keeps a shape per weekday and these are their mean. ``follows``
+    names the column whose time of day this one takes along instead of a shape of its own.
+    """
+
+    clock: str = "timestamp"
+    step: float | None = None
+    date_only: bool = False
+    heaping: list[list[float]] = field(default_factory=list)
+    hour_shares: list[float] = field(default_factory=list)
+    by_weekday: bool = False
+    follows: str | None = None
+
+
+@dataclass
 class ColumnView:
     """One source column.
 
@@ -218,6 +240,7 @@ class ColumnView:
     stand_in_style: str | None = None         # how a pseudonym's tokens are built, as stored
     notes: list[str] = field(default_factory=list)       # the engine's notes, verbatim
     unread: list[Unread] = field(default_factory=list)   # what could not be read about it
+    time_of_day: TimeOfDay | None = None      # ADR-0018: how its time of day is restored
 
 
 # -- relationships ----------------------------------------------------------------------------
@@ -403,10 +426,29 @@ class Constraint:
 
 
 @dataclass
+class TemporalSuggestion:
+    """A panel, per-entity event sequences or a series the engine found and did not apply
+    (``shape`` as stored: ``"panel"``, ``"events"``, ``"series"``)."""
+
+    id: str = ""
+    shape: str = ""
+    time_col: str = ""
+    entity_col: str = ""
+    spacing: str = ""                         # "regular" or "irregular", as stored
+    cadence: str = ""                         # a duration such as "1d", as stored
+    n_entities: int | None = None
+    rows_per_entity: list[float] = field(default_factory=list)   # 10th, 50th, 90th percentile
+    attributes: int | None = None             # value columns that passed the entity test
+    order_columns: int | None = None          # value columns that passed the order test
+    confirm: str = ""                         # the profile option that confirms it
+    grid: str = ""                            # what each path does to a (entity, period) grid
+
+
+@dataclass
 class NotApplied:
     """A structure the engine considered and turned down, with its reason (verbatim)."""
 
-    kind: str = ""                            # "ordering", "computed", "sum", "entity", "weekly"
+    kind: str = ""          # "ordering", "computed", "sum", "entity", "weekly", "copy"
     subject: str = ""                         # the columns or expression concerned
     reason: str = ""
 
@@ -414,6 +456,8 @@ class NotApplied:
 @dataclass
 class Structure:
     orderings: list[Ordering] = field(default_factory=list)
+    #: what a confirmed panel fit found and did (``temporal.panel.describe_panel``)
+    panel: list[str] = field(default_factory=list)
     computed: list[Computed] = field(default_factory=list)
     sums: list[SumRule] = field(default_factory=list)
     entities: list[EntityGroup] = field(default_factory=list)
@@ -423,6 +467,7 @@ class Structure:
     suggested: list[Constraint] = field(default_factory=list)      # capped; see n_suggested
     n_suggested: int = 0
     suggested_families: list[Fact] = field(default_factory=list)   # family -> count
+    temporal: list[TemporalSuggestion] = field(default_factory=list)   # suggested, not applied
     not_applied: list[NotApplied] = field(default_factory=list)    # capped; see n_not_applied
     n_not_applied: int = 0
     mode: str = ""                            # the profiler's structure setting, as stored
@@ -591,5 +636,5 @@ __all__ = [
     "Constraint", "DriftColumn", "DriftPair", "DriftView", "EntityAttribute", "EntityGroup",
     "Fact", "Histogram", "Level", "Levels", "Matrix", "NotApplied", "Ordering", "Overview",
     "Pair", "PersonalColumn", "PooledColumn", "Privacy", "ReferenceKey", "Relationships",
-    "ReportView", "Structure", "SumRule", "Unread", "WeeklyPattern",
+    "ReportView", "Structure", "SumRule", "TimeOfDay", "Unread", "WeeklyPattern",
 ]

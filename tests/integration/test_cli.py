@@ -145,7 +145,8 @@ def test_profile_options(data_dir, tmp_path, capsys):
     fp = Fingerprint.load(out)
     m = fp.manifest
     assert m.disclosure_policy.profile == "strict"
-    assert m.dataset.name == "real"
+    assert m.dataset.name == "dataset"          # the file's name is not stored by default
+    assert "name: dataset (give the fingerprint a name with --name real)" in stdout
     assert m.targets.sealed_fraction == 0.4
     assert m.column("qty").logical_type.value == "discrete"
     assert [c.expression for c in m.constraints.confirmed] == ["qty >= 0"]

@@ -143,7 +143,8 @@ Ectype is and is not for.
 **Pooled `__other__` labels appear in output.** Categories rarer than the policy's minimum
 support are stored only as `__other__`, so generated data contains that literal label. For a
 categorical column whose dtype cannot hold the string (integer codes), pooled values become
-null instead, counted in the generation manifest's `pooled_to_null`.
+null instead, counted in the generation manifest's `pooled_to_null`. A pseudonymised column
+writes its pooled rows as fresh stand-in tokens instead.
 
 ```python
 cities = ["Paris", "Lyon"] + [f"town_{i}" for i in range(30)]

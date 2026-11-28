@@ -107,10 +107,13 @@ def pinned_correlation(r: np.ndarray, pinned: Mapping[tuple[int, int], float], *
 
 
 def explain_not_pd(r: np.ndarray, names: Sequence[str],
-                   specified: Mapping[Pair, float] | None = None) -> str:
+                   specified: Mapping[Pair, float] | None = None, *,
+                   values: bool = True) -> str:
     """Human explanation of why ``r`` is not positive definite: the eigen-direction that fails
     and the specified pairs among its columns, marking the pairs whose removal (set to 0)
-    alone would make the matrix valid."""
+    alone would make the matrix valid. With ``values=False`` (a fingerprint fitted to data)
+    the explanation quotes only the specified values, never the matrix's own entries or its
+    eigenvalue."""
     r = np.asarray(r, dtype=float)
     w, v = np.linalg.eigh(0.5 * (r + r.T))
     vec = v[:, int(np.argmin(w))]
@@ -128,12 +131,13 @@ def explain_not_pd(r: np.ndarray, names: Sequence[str],
             rows.append(f"({a}, {b}) = {rho:+.3f}" + (" [removing it resolves the conflict]"
                                                       if fixes else ""))
     if not rows:
-        rows = [f"({a}, {b}) = {r[pos[a], pos[b]]:+.3f}" for k, a in enumerate(involved)
-                for b in involved[k + 1:]]
-    return (f"the correlation matrix is not positive definite (smallest eigenvalue "
-            f"{float(w.min()):.4g}); the conflict involves columns {involved}. Conflicting "
-            f"pairs: " + "; ".join(rows) + ". Correlations must be jointly consistent (e.g. "
-            "if a~b and b~c are both strongly positive, a~c cannot be strongly negative).")
+        rows = [f"({a}, {b})" + (f" = {r[pos[a], pos[b]]:+.3f}" if values else "")
+                for k, a in enumerate(involved) for b in involved[k + 1:]]
+    eig = f" (smallest eigenvalue {float(w.min()):.4g})" if values else ""
+    return (f"the correlation matrix is not positive definite{eig}; the conflict involves "
+            f"columns {involved}. Conflicting pairs: " + "; ".join(rows) + ". Correlations "
+            "must be jointly consistent (e.g. if a~b and b~c are both strongly positive, a~c "
+            "cannot be strongly negative).")
 
 
 def require_pd(r: np.ndarray, names: Sequence[str], specified: Mapping[Pair, float],
@@ -268,10 +272,10 @@ class Structure:
         #: transforms in topological order (inputs before the targets computed from them)
         self.transforms: list[TransformSpec] = raw
         self.by_target: dict[str, TransformSpec] = {t.target: t for t in raw}
-        #: hidden latent column -> its ``difference`` transform
+        #: hidden latent column -> its ``difference`` or ``copy`` transform
         self.by_latent: dict[str, TransformSpec] = {
             str(t.params["latent"]): t for t in raw
-            if t.kind == "difference" and "latent" in t.params}
+            if t.kind in ("difference", "copy") and "latent" in t.params}
 
     def __bool__(self) -> bool:
         return bool(self.transforms)
@@ -305,6 +309,9 @@ class Structure:
             return f"{t.target} = {t.inputs[0]} {op} {lat}"
         if t.kind == "identity" and len(t.inputs) == 2:
             return f"{t.target} = {t.inputs[0]} {t.params.get('op')} {t.inputs[1]}"
+        if t.kind == "copy" and len(t.inputs) == 1:
+            lat = str(t.params.get("latent", "difference")) if hidden else "difference"
+            return f"{t.target} = {t.inputs[0]}, or {lat} where that is filled"
         return f"{t.target} = {t.kind}({', '.join(t.inputs)})"
 
     # -- the dependency graph -----------------------------------------------------------------
@@ -340,7 +347,8 @@ class Structure:
     def slot(self, column: str) -> tuple[str, float] | None:
         """The column of the joint model that stands for ``column``, and the direction in which
         ``column`` moves with it: ``(column, 1.0)`` for a plain column, ``(latent, sign)`` for
-        a ``difference`` target, ``None`` for a target without a model (``identity``)."""
+        a ``difference`` target, ``None`` for a target without a model of its own
+        (``identity``; a near-copy, ``copy``, moves with its base)."""
         t = self.by_target.get(column)
         if t is None:
             return column, 1.0
@@ -398,9 +406,18 @@ class Structure:
 
 def generated_columns(manifest: Manifest) -> set[str]:
     """The source columns the model itself generates: the encoded features (without the hidden
-    latents of ``difference`` transforms) plus the transform targets."""
+    latents of ``difference`` and ``copy`` transforms, the shares of sums and the places of
+    coordinate pairs) plus the transform targets, the columns the sums compute and both
+    halves of every coordinate pair."""
+    from ectype.profiling.sums import computed_columns
+
     structure = Structure(manifest)
-    return (set(manifest.model.encodings) - set(structure.by_latent)) | set(structure.by_target)
+    model = manifest.model
+    hidden = set(structure.by_latent) | {x for s in model.sums for x in s.latents} \
+        | {p.latent for p in model.coordinates}
+    return ((set(model.encodings) - hidden) | set(structure.by_target)
+            | set(computed_columns(model.sums))
+            | {c for p in model.coordinates for c in (p.latitude, p.longitude)})
 
 
 __all__ = [

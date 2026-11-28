@@ -249,13 +249,16 @@ def test_declared_groups_are_checked():
     for declared, match in (
             ({"nope": ["shop_street"]}, "unknown column"),
             ({"basket": ["shop_street"]}, "must be a categorical"),
-            ({"shop": ["basket"]}, "whole-number"),
             ({"shop": []}, "no attributes"),
             ({"shop": ["shop"]}, "it is the key"),
             ({"shop": ["shop_tier"], "shop_street": ["shop_tier"]}, "more than one key"),
             ({"shop": ["shop_street"], "shop_street": ["shop"]}, "cycle")):
         with pytest.raises(ProfilingError, match=match):
             _plan(df, mode="confirmed", declared=declared)
+    # a measured number may be declared as an attribute of a key that is not personal
+    # (ADR-0023; it was refused as "not a whole number" before)
+    plan, _ = _plan(df, mode="confirmed", declared={"shop": ["basket"]})
+    assert _groups(plan) == {"shop": ["basket"]}
 
 
 def test_excluded_columns_take_no_part():

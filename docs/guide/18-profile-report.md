@@ -52,7 +52,7 @@ ectype report orders.dfp
 
 ```text
 orders: 400 rows x 7 columns
-Policy standard, format 0.4.0
+Policy standard, format 0.5.0
 Columns: 5 modeled, 1 computed, 1 with stand-in tokens
 Structure: 1 computed column
 Alerts: 2 worth acting on, 1 note
@@ -62,7 +62,9 @@ wrote orders-report.html (57 KB, 7 columns, full detail)
 ```
 
 The page is written to the folder you run the command from, as `<name>-report.html`; `-o` names
-another file. An existing file is not overwritten unless you pass `--force`. Open the page in
+another file. Its heading is `--title` if you give one, else the fingerprint's stored name
+(here `orders`), else, for a fingerprint fitted without a name (stored as `dataset`), the name
+of the file you report on. That is display only: the report never changes the fingerprint. An existing file is overwritten, as by every other command. Open the page in
 any browser.
 
 In Python, `ectype.report` takes a fingerprint or the path of a `.dfp`:
@@ -75,7 +77,7 @@ rep.to_html("orders.html")
 
 ```text
 orders: 400 rows x 7 columns
-Policy standard, format 0.4.0
+Policy standard, format 0.5.0
 Columns: 5 modeled, 1 computed, 1 with stand-in tokens
 Structure: 1 computed column
 Alerts: 2 worth acting on, 1 note
@@ -97,7 +99,10 @@ The sections come in this order, and a rail on the left links to each.
   from the bars, a triangle at the median), bars for categories with the pooled rare values as
   one bar. Next to it the key figures (empty cells, distinct values, quantiles, the most common
   value), how the column is produced (modeled, computed, a regenerated key, stand-in tokens,
-  left out) and the engine's own notes. A filter box narrows the cards by name.
+  left out) and the engine's own notes. The card of a timestamp also says what its time of
+  day keeps (the step its values are on, rounding to quarter hours and the like, midnight for
+  a date stored as a timestamp) and draws its rows per hour of the day. A filter box narrows
+  the cards by name.
 - **Relationships.** How strongly pairs of columns move together, strongest first, each
   stated in a sentence ("quote and final_amount rise together, strongly"), with a tag when a
   rule the engine found explains it. Columns that move as one are stated once, as a group. A
@@ -234,7 +239,9 @@ wrote orders-from-table.html (57 KB, 7 columns, full detail)
 fitted in memory; the fingerprint was not saved (ectype profile keeps one)
 ```
 
-`--policy` sets the policy of that fit. The fingerprint is not kept. To keep one, so that you
+`--policy` sets the policy of that fit. The page is headed with the file's name (`orders`)
+unless `--title` gives another heading. The name is used for this page only; the fingerprint
+fitted in memory has the default name `dataset`, as with `ectype profile`, and is not kept. To keep one, so that you
 can report on it again, compare it with a later snapshot (see [Drift](07-drift.md)) or
 generate from it, fit it with `ectype profile` and report on the `.dfp`.
 
@@ -320,8 +327,10 @@ drift ['order_day', 'unit_price', 'total', 'region']
 
 ## The Python API
 
-`ectype.report(source, *, detail="auto", columns=None, max_bytes=5_000_000, title=None)` returns a
-`ProfileReport`:
+`ectype.report(source, *, detail="auto", columns=None, max_bytes=5_000_000, title=None,
+display_name=None)` returns a `ProfileReport`. `display_name` is the name the page and the
+summary show when the fingerprint has no name of its own (stored as `dataset`); for a `.dfp`
+path it defaults to the file's name.
 
 | Member | What it is |
 | --- | --- |

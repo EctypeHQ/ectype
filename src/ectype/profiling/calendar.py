@@ -357,7 +357,8 @@ def plan_calendars(detected: Sequence[str], transforms: Sequence[TransformSpec],
     parents: dict[str, list[str]] = {}
     computed_from: dict[str, str] = {}
     for t in transforms:
-        if t.kind == "difference":
+        # (the target of a near-copy, ADR-0021, follows its base like a difference)
+        if t.kind in ("difference", "copy"):
             parents.setdefault(t.target, []).extend(t.inputs)
             computed_from[t.target] = t.inputs[0]
     for o in orderings:

@@ -73,7 +73,7 @@ path = "src/ectype/_version.py"
 packages = ["src/ectype"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "docs", "README.md", "LICENSE", "pyproject.toml"]
+include = ["/src", "/tests", "/docs", "/README.md", "/LICENSE", "/NOTICE", "/pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

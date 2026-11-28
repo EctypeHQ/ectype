@@ -200,7 +200,7 @@ print(gen.last_manifest.to_json())
     "polars": "2.2.0",
     …
   },
-  "engine_version": "0.1.1",
+  "engine_version": "0.2.0",
   "fingerprint_hash": "…",
   …
 }
@@ -277,7 +277,7 @@ of three kinds:
 | --- | --- | --- |
 | `int_sequence` | Integer keys | `start + row index` (start is 1). Unique across chunks. |
 | `uuid4` | UUID strings | RFC 4122 version-4 UUIDs, deterministic for a seed and chunk layout. |
-| `string_token` | Other string keys | Tokens shaped like the source pattern (`A` becomes a letter, `9` a digit). A keyed permutation of the row index, so tokens are unique without state and do not depend on the chunk size. |
+| `string_token` | Other string keys | Values in the formats the source values share: constant parts such as a `CUST-` prefix are kept, and each other position keeps its class (digit, upper- or lower-case letter, hex digit). Keys that count up continue above the largest source key (`CUST-030000` after `CUST-029998`); random keys are drawn from a permutation checked at fit time against every source value. A column of e-mail addresses gets e-mail addresses. Unique, never equal to a source value, and independent of the chunk size. See [Identifier formats](04-profiling.md#identifier-formats). |
 
 ```python
 print(fp.manifest.model.identifiers["ticket_id"].kind)

@@ -20,6 +20,13 @@ This module models such relationships directly, so they hold by construction:
 ``identity``
     ``target = a op b`` with ``op`` in ``+ - *``. The target is derived, not modeled, and is
     rounded to its source precision (``decimals``).
+``copy``
+    A near-copy (ADR-0021): ``target = f(base)`` on the rows where the hidden latent (named
+    :func:`copy_name`, ``__copy__<target>``) is empty, and the latent's value elsewhere.
+    ``f`` is the base itself, or for numbers ``round(base * scale, decimals)``. The latent has
+    the target's own type and schema: its marginal is the target's values on the rows where
+    it differs from ``f(base)``, and its missingness indicator, modeled jointly with the other
+    columns, says when it differs. Detected by :mod:`ectype.profiling.copies`.
 
 A transform is recorded in ``manifest.model.transforms`` as a
 :class:`~ectype.fingerprint.schema.TransformSpec` (``kind``, ``target``, ``inputs``, ``params``);
@@ -123,6 +130,7 @@ from ectype.fingerprint.schema import (
     ColumnSchema,
     ConstraintSpec,
     DisclosurePolicySpec,
+    IntradaySpec,
     OrderingSpec,
     SuggestedConstraint,
     SumSpec,
@@ -136,9 +144,11 @@ from ectype.types import Enforcement, LogicalType, Role, Severity
 if TYPE_CHECKING:
     from ectype.models.base import MarginalModel
     from ectype.models.encoding import MixedEncoder
+    from ectype.profiling.coordinates import CoordinateTable
 
 __all__ = [
     "AUTO_MAX_VIOLATION",
+    "COPY_PREFIX",
     "AUTO_MIN_CONFIDENCE",
     "AUTO_MIN_NULL_VIOLATION",
     "AUTO_MIN_SPEARMAN",
@@ -155,6 +165,10 @@ __all__ = [
     "apply_inverse",
     "apply_structure",
     "check_orderings",
+    "copy_differs",
+    "copy_name",
+    "copy_values",
+    "has_latent",
     "check_transforms",
     "delta_name",
     "forward",
@@ -173,7 +187,9 @@ __all__ = [
 
 #: prefix of the hidden latent column of a ``difference`` transform
 LATENT_PREFIX = "__delta__"
-KINDS = ("difference", "identity")
+#: prefix of the hidden latent column of a ``copy`` transform (ADR-0021)
+COPY_PREFIX = "__copy__"
+KINDS = ("difference", "identity", "copy")
 MODES = ("auto", "confirmed", "off")
 #: auto mode: minimum suggestion confidence (the "high" label) and |Spearman| for an ordering
 AUTO_MIN_CONFIDENCE = 0.99
@@ -198,6 +214,13 @@ DEPENDENCE_REPLICATES = 4
 #: auto mode: at most this many column pairs are scanned for orderings with a few
 #: out-of-order rows (the budget of the constraint suggestions)
 MAX_SCAN_PAIRS = 1250
+# rows of the vectorised look that picks the pairs to scan on a wide table (``_orderable``)
+SCAN_SAMPLE_ROWS = 2000
+#: a detected numeric difference ``target = base +- gap`` is applied only when the gap is at
+#: most this share of the target on the median row; beyond, the target is mostly gap, and an
+#: ordering that holds because one column is much larger than the other (ages 5 to 13 below
+#: ages 16 and over) is enforced on the target's own model instead (ADR-0023)
+MAX_GAP_SHARE = 0.5
 #: how an ordering without a transform is enforced (``OrderingSpec.method``)
 ORDERING_METHODS = ("reflect",)
 
@@ -206,6 +229,7 @@ PARAMS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "difference": (frozenset({"latent", "sign", "unit", "latent_type"}),
                    frozenset({"strict", "decimals", "source", "constraint", "signed"})),
     "identity": (frozenset({"op"}), frozenset({"decimals", "source", "constraint"})),
+    "copy": (frozenset({"latent"}), frozenset({"scale", "decimals", "source"})),
 }
 _UNITS = ("num", "d", "us")
 _IDENTITY_OPS = ("+", "-", "*")
@@ -216,6 +240,17 @@ _ORDER_OPS = ("<", "<=", ">", ">=")
 def delta_name(target: str) -> str:
     """Name of the hidden latent column that models ``target`` (``__delta__<target>``)."""
     return f"{LATENT_PREFIX}{target}"
+
+
+def copy_name(target: str) -> str:
+    """Name of the hidden latent column of a near-copy (``__copy__<target>``, ADR-0021)."""
+    return f"{COPY_PREFIX}{target}"
+
+
+def has_latent(spec: TransformSpec) -> bool:
+    """Whether the transform's target is generated through a hidden latent column
+    (``difference`` and ``copy``) rather than computed from its inputs alone."""
+    return spec.kind in ("difference", "copy")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -326,11 +361,25 @@ def _decimals(col: ColumnSchema) -> int | None:
     return col.decimals
 
 
-def latent_schema(spec: TransformSpec) -> ColumnSchema:
-    """The :class:`ColumnSchema` of a ``difference`` transform's hidden latent, rebuilt from its
-    parameters alone (the generator needs nothing else): a ``Float64`` feature whose support
-    starts at 0, or has no lower bound when the transform is ``signed``."""
+def latent_schema(spec: TransformSpec,
+                  schemas: Mapping[str, ColumnSchema] | None = None) -> ColumnSchema:
+    """The :class:`ColumnSchema` of a transform's hidden latent. For a ``difference``, rebuilt
+    from its parameters alone (the generator needs nothing else): a ``Float64`` feature whose
+    support starts at 0, or has no lower bound when the transform is ``signed``. For a
+    ``copy``, the target's own schema (``schemas[target]``) under the latent's name: the
+    latent holds the target's values on the rows where it is not a copy."""
     p = spec.params
+    if spec.kind == "copy":
+        if schemas is None or spec.target not in schemas:
+            raise FingerprintError(f"the latent of the copy transform for {spec.target!r} "
+                                   f"needs the schema of its target")
+        tgt = schemas[spec.target]
+        return tgt.model_copy(update={
+            "name": str(p["latent"]), "role": Role.FEATURE, "nullable": True,
+            "overridden": False,
+            "notes": [f"hidden latent of the near-copy of {spec.inputs[0]!r} in "
+                      f"{spec.target!r}: the target's value where it differs, empty where it "
+                      f"is a copy"]})
     discrete = str(p.get("latent_type")) == LogicalType.DISCRETE.value
     dec = p.get("decimals")
     signed = _signed(spec)
@@ -417,7 +466,7 @@ def check_transforms(transforms: Sequence[TransformSpec], schemas: Mapping[str, 
         for flag in ("strict", "signed"):
             if not isinstance(t.params.get(flag, False), bool):
                 problems.append(f"{what}: {flag} must be a boolean")
-        arity = 1 if t.kind == "difference" else 2
+        arity = 1 if t.kind in ("difference", "copy") else 2
         if len(t.inputs) != arity or len(set(t.inputs)) != arity or t.target in t.inputs:
             problems.append(f"{what}: {t.kind} needs {arity} distinct input column(s) other "
                             f"than the target, got {t.inputs}")
@@ -443,6 +492,9 @@ def check_transforms(transforms: Sequence[TransformSpec], schemas: Mapping[str, 
                 problems.append(f"{what}: latent column name {latent!r} must be unique, start "
                                 f"with {LATENT_PREFIX!r} and not name a source column")
             latents.add(latent)
+        elif t.kind == "copy":
+            problems += _check_copy(t, schemas, latents)
+            latents.add(str(t.params.get("latent")))
         else:
             if t.params.get("op") not in _IDENTITY_OPS:
                 problems.append(f"{what}: identity op must be one of {list(_IDENTITY_OPS)}")
@@ -454,6 +506,35 @@ def check_transforms(transforms: Sequence[TransformSpec], schemas: Mapping[str, 
         except FingerprintError as exc:
             problems.append(str(exc))
     return problems
+
+
+def _copy_family(col: ColumnSchema) -> str | None:
+    """The value domain in which a column can be a copy of another: ``"num"``, ``"d"`` or
+    ``"us"`` (as for a difference), or ``"label"`` for a categorical."""
+    if col.logical_type == LogicalType.CATEGORICAL:
+        return "label"
+    return _unit(col)
+
+
+def _check_copy(t: TransformSpec, schemas: Mapping[str, ColumnSchema],
+                latents: set[str]) -> list[str]:
+    what = f"transform for {t.target!r}"
+    out: list[str] = []
+    fams = {_copy_family(schemas[name]) for name in (t.target, *t.inputs)}
+    if len(fams) != 1 or None in fams:
+        out.append(f"{what}: a copy needs two columns of one value domain (numbers, dates, "
+                   f"timestamps or categories), got {sorted(str(f) for f in fams)}")
+    scale = t.params.get("scale", 1)
+    if isinstance(scale, bool) or not isinstance(scale, int | float) \
+            or not math.isfinite(float(scale)) or float(scale) <= 0:
+        out.append(f"{what}: scale must be a positive number")
+    elif (float(scale) != 1 or t.params.get("decimals") is not None) and fams != {"num"}:
+        out.append(f"{what}: scale and decimals apply to numbers only")
+    latent = str(t.params.get("latent"))
+    if latent in schemas or latent in latents or not latent.startswith(COPY_PREFIX):
+        out.append(f"{what}: latent column name {latent!r} must be unique, start with "
+                   f"{COPY_PREFIX!r} and not name a source column")
+    return out
 
 
 def check_orderings(orderings: Sequence[OrderingSpec], transforms: Sequence[TransformSpec],
@@ -567,17 +648,49 @@ def apply_inverse(df: pl.DataFrame, transforms: Sequence[TransformSpec],
     column of ``df``, or whose inputs are not, is left alone; latent columns are kept (drop
     them by name, as :meth:`StructuredEncoder.decode` does)."""
     for t in transforms:
-        needed = [*t.inputs, *([str(t.params["latent"])] if t.kind == "difference" else [])]
+        needed = [*t.inputs, *([str(t.params["latent"])] if has_latent(t) else [])]
         if t.target in df.columns or any(c not in df.columns for c in needed):
+            continue
+        if t.kind == "copy":
+            df = df.with_columns(_copy_inverse(t, df, schemas))
             continue
         if t.kind == "difference":
             base = _values(df, t.inputs[0], schemas)
             delta = _latent_values(df, str(t.params["latent"]))
-            vals = base + float(t.params["sign"]) * delta  # type: ignore[arg-type]
+            sign = float(t.params["sign"])  # type: ignore[arg-type]
+            vals = base + sign * delta
+            if not _signed(t):
+                vals = _keep_side(vals, base, sign, schemas[t.target],
+                                  bool(t.params.get("strict")))
         else:
             vals = _identity_values(t, df, schemas)
         df = df.with_columns(values_to_column(vals, schemas[t.target]).alias(t.target))
     return df
+
+
+def _keep_side(vals: np.ndarray, base: np.ndarray, sign: float, col: ColumnSchema,
+               strict: bool) -> np.ndarray:
+    """``target = base + sign * delta`` with ``delta >= 0`` is on the right side of its base,
+    but the target is then written on its own lattice (``io.values``: its decimals, whole
+    numbers), which can round it across a base that has more decimals (a daily maximum of one
+    decimal below a mean of six). Such a value is moved to the nearest lattice value on the
+    allowed side (:func:`_snap`), so the ordering the transform stands for holds on every
+    generated row."""
+    step = _value_step(col)
+    if step is None:
+        return vals
+    with np.errstate(invalid="ignore"):
+        written = np.round(vals / step) * step
+        if sign > 0:
+            crossed = (written < base) | ((written == base) & strict)
+        else:
+            crossed = (written > base) | ((written == base) & strict)
+    crossed &= np.isfinite(vals) & np.isfinite(base)
+    if not crossed.any():
+        return vals
+    out = vals.copy()
+    out[crossed] = _snap(base[crossed], step, up=sign > 0, strict=strict)
+    return out
 
 
 def forward(df: pl.DataFrame, transforms: Sequence[TransformSpec],
@@ -590,6 +703,9 @@ def forward(df: pl.DataFrame, transforms: Sequence[TransformSpec],
     number of clamped rows per target."""
     clamped: dict[str, int] = {}
     for t in transforms:
+        if t.kind == "copy":
+            df = df.with_columns(_copy_latent(t, df, schemas))
+            continue
         if t.kind == "identity":
             if t.target not in df.columns and all(c in df.columns for c in t.inputs):
                 vals = _identity_values(t, df, schemas)
@@ -608,6 +724,94 @@ def forward(df: pl.DataFrame, transforms: Sequence[TransformSpec],
         s = pl.Series(str(t.params["latent"]), delta, dtype=pl.Float64).fill_nan(None)
         df = df.with_columns(s)
     return df, clamped
+
+
+# ---------------------------------------------------------------------------------------------
+# Near-copies (ADR-0021)
+# ---------------------------------------------------------------------------------------------
+
+
+def _copy_numbers(t: TransformSpec, base: np.ndarray) -> np.ndarray:
+    """``round(base * scale, decimals)`` on numbers (NaN: empty)."""
+    scale = float(t.params.get("scale", 1))  # type: ignore[arg-type]
+    with np.errstate(all="ignore"):
+        out = base * scale if scale != 1.0 else base.copy()
+    dec = t.params.get("decimals")
+    if dec is not None:
+        out = np.round(out, int(dec))  # type: ignore[call-overload]
+    return np.asarray(out, dtype=np.float64)
+
+
+def _labels(s: pl.Series) -> pl.Series:
+    return s.cast(pl.String, strict=False)
+
+
+def copy_values(t: TransformSpec, df: pl.DataFrame, schemas: Mapping[str, ColumnSchema]
+                ) -> np.ndarray | pl.Series:
+    """``f(base)`` of a ``copy`` transform: floats in the epoch or number domain of the target
+    (NaN: empty) for numbers, dates and timestamps, the base's labels as text for a
+    categorical."""
+    if _copy_family(schemas[t.target]) == "label":
+        return _labels(df.get_column(t.inputs[0]))
+    return _copy_numbers(t, _values(df, t.inputs[0], schemas))
+
+
+def copy_differs(t: TransformSpec, df: pl.DataFrame, schemas: Mapping[str, ColumnSchema]
+                 ) -> np.ndarray:
+    """Rows on which the target is not ``f(base)``: a different value, or a value where the
+    other is empty (rows where both are empty agree)."""
+    fa = copy_values(t, df, schemas)
+    if isinstance(fa, pl.Series):
+        b = _labels(df.get_column(t.target))
+        same = (fa == b).fill_null(False) | (fa.is_null() & b.is_null())
+        return ~np.asarray(same.to_numpy(), dtype=bool)
+    b_vals = _values(df, t.target, schemas)
+    same_v = (fa == b_vals) | (np.isnan(fa) & np.isnan(b_vals))
+    return ~np.asarray(same_v, dtype=bool)
+
+
+def _copy_latent(t: TransformSpec, df: pl.DataFrame,
+                 schemas: Mapping[str, ColumnSchema]) -> pl.Series:
+    """The latent of a ``copy`` transform: the target's value where it is not a copy of its
+    base, empty where it is. (A row whose target is empty although ``f(base)`` is not has no
+    value to keep: it is empty here too, and is generated as a copy; the detector admits a
+    near-copy only when such rows are few.) Unknown, all empty, when a side is missing."""
+    name = str(t.params["latent"])
+    if t.target not in df.columns or t.inputs[0] not in df.columns:
+        return pl.repeat(None, df.height, dtype=df.schema.get(t.target, pl.Float64),
+                         eager=True).alias(name)
+    differs = pl.Series(copy_differs(t, df, schemas))
+    target = df.get_column(t.target)
+    return target.zip_with(differs, pl.repeat(None, df.height, dtype=target.dtype,
+                                              eager=True)).alias(name)
+
+
+def _copy_inverse(t: TransformSpec, df: pl.DataFrame,
+                  schemas: Mapping[str, ColumnSchema]) -> pl.Series:
+    """The target of a ``copy`` transform from its base and decoded latent."""
+    col = schemas[t.target]
+    latent = df.get_column(str(t.params["latent"]))
+    fa = copy_values(t, df, schemas)
+    if isinstance(fa, pl.Series):
+        lat = _labels(latent)
+        out = lat.zip_with(lat.is_not_null(), fa).alias(t.target)
+        return values_like(out, col)
+    lat_schema = col.model_copy(update={"name": latent.name})
+    lv = np.asarray(column_to_values(latent, lat_schema), dtype=np.float64)
+    vals = np.where(np.isnan(lv), fa, lv)
+    return values_to_column(vals, col).alias(t.target)
+
+
+def values_like(labels: pl.Series, col: ColumnSchema) -> pl.Series:
+    """Text labels in the physical form of a categorical column (text, ``Categorical`` or
+    numbers), as the encoder decodes it."""
+    if col.physical_dtype.startswith("Categorical"):
+        return labels.cast(pl.Categorical)
+    if col.physical_dtype.startswith(("Int", "UInt", "Float")):
+        dtype = getattr(pl, col.physical_dtype.split("(")[0], None)
+        if dtype is not None:
+            return labels.cast(dtype, strict=False)
+    return labels
 
 
 def _value_step(col: ColumnSchema) -> float | None:
@@ -787,6 +991,15 @@ def working_frame(df: pl.DataFrame, features: Sequence[ColumnSchema],
         if t is None:
             modeled.append(c)
             continue
+        if t.kind == "copy":
+            lat = latent_schema(t, schemas)
+            col_ = work.get_column(lat.name)
+            nulls = int(col_.null_count())
+            modeled.append(lat.model_copy(update={
+                "nullable": nulls > 0,
+                "null_fraction": float(nulls / max(work.height, 1)),
+                "n_unique": int(col_.drop_nulls().n_unique())}))
+            continue
         if t.kind != "difference":
             continue
         lat = latent_schema(t)
@@ -826,36 +1039,51 @@ class StructuredEncoder:
 
     With ``calendars`` (format 0.4, ADR-0012) ``decode`` then restores the weekly pattern of
     the date columns (:func:`~ectype.profiling.calendar.apply_calendars`). That step draws
-    one uniform number per row and calendar from the ``rng`` given to ``decode``; nothing else
-    in decoding is random. ``complete`` does not run it.
+    one uniform number per row and calendar from the ``rng`` given to ``decode``. With
+    ``intraday`` (ADR-0018) the time of day of timestamp columns is restored next
+    (:func:`~ectype.profiling.intraday.apply_intraday`, two uniform numbers per row and spec
+    from the same ``rng``); nothing else in decoding is random. ``complete`` runs neither.
 
     With ``sums`` (format 0.4, ADR-0014) the columns a sum computes are computed last, from
     the final value of their total or parts (:func:`~ectype.profiling.sums.apply_sums`); the
     hidden shares are handled like the latents of a difference (``schemas`` must hold
-    theirs)."""
+    theirs).
+
+    With ``coordinates`` (ADR-0017) each pair's place is decoded first, into its two columns
+    (:func:`~ectype.profiling.coordinates.apply_coordinates`), before the transforms; that
+    step draws two normal numbers per row and pair from the ``rng`` given to ``decode``."""
 
     def __init__(self, inner: MixedEncoder, transforms: Sequence[TransformSpec],
                  schemas: Mapping[str, ColumnSchema],
                  orderings: Sequence[OrderingSpec] = (),
                  calendars: Sequence[CalendarSpec] = (),
-                 sums: Sequence[SumSpec] = ()) -> None:
+                 sums: Sequence[SumSpec] = (),
+                 intraday: Sequence[IntradaySpec] = (),
+                 coordinates: Sequence[CoordinateTable] = ()) -> None:
         from ectype.profiling.sums import computed_columns, order_sums
 
         self.inner = inner
+        self.coordinates = list(coordinates)
         self.transforms = order_transforms(transforms)
         self.orderings = list(orderings)
         self.calendars = list(calendars)
+        self.intraday = list(intraday)
         self.sums = order_sums(sums)
         #: transforms and orderings in the order they run after decoding
         self.steps = order_steps(self.transforms, self.orderings)
         self.schemas = dict(schemas)
         to_target = {str(t.params["latent"]): t.target for t in self.transforms
-                     if t.kind == "difference"}
+                     if has_latent(t)}
         to_target.update({latent: part for spec in self.sums
                           for latent, part in zip(spec.latents, spec.parts)})
+        to_target.update({t.spec.latent: t.spec.latitude for t in self.coordinates})
         self.hidden = set(to_target)
-        #: source columns the encoder consumes (each latent replaced by its target)
-        self.columns = [to_target.get(c, c) for c in inner.columns]
+        second = {t.spec.latent: t.spec.longitude for t in self.coordinates}
+        #: source columns the encoder consumes (each latent replaced by its target, a place by
+        #: both halves of its pair)
+        self.columns = [x for c in inner.columns
+                        for x in ([to_target[c], second[c]] if c in second
+                                  else [to_target.get(c, c)])]
         self._derived = [t.target for t in self.transforms if t.kind == "identity"]
         self._derived += [c for c in computed_columns(self.sums) if c not in self.columns]
 
@@ -876,6 +1104,9 @@ class StructuredEncoder:
         return self.inner.missing_columns
 
     def encode(self, df: pl.DataFrame, rng: np.random.Generator) -> np.ndarray:
+        if self.coordinates:
+            from ectype.profiling.coordinates import forward as places
+            df = places(df, self.coordinates, rng)
         work, _ = forward(df, self.transforms, self.schemas, clamp=False)
         if self.sums:
             from ectype.profiling.sums import sums_forward
@@ -887,8 +1118,15 @@ class StructuredEncoder:
         order, and compute what the sums compute. Idempotent on a frame that went through it.
         (Calendars are not applied here: they move rows at random, once, in
         :meth:`decode`.)"""
-        out = apply_structure(df, self.steps, self.schemas, self.inner.marginals)
+        out = self._places(df, None)
+        out = apply_structure(out, self.steps, self.schemas, self.inner.marginals)
         return self._sums(out)
+
+    def _places(self, df: pl.DataFrame, rng: np.random.Generator | None) -> pl.DataFrame:
+        if not self.coordinates:
+            return df
+        from ectype.profiling.coordinates import apply_coordinates
+        return apply_coordinates(df, self.coordinates, self.schemas, rng)
 
     def _sums(self, df: pl.DataFrame) -> pl.DataFrame:
         if not self.sums:
@@ -897,10 +1135,14 @@ class StructuredEncoder:
         return apply_sums(df, self.sums, self.schemas)
 
     def decode(self, z: np.ndarray, rng: np.random.Generator | None = None) -> pl.DataFrame:
-        out = apply_structure(self.inner.decode(z, rng), self.steps, self.schemas,
-                              self.inner.marginals)
+        out = apply_structure(self._places(self.inner.decode(z, rng), rng), self.steps,
+                              self.schemas, self.inner.marginals)
         if self.calendars:
             out = apply_calendars(out, self.calendars, self.schemas, rng)
+        if self.intraday:
+            from ectype.profiling.intraday import apply_intraday
+            out = apply_intraday(out, self.intraday, self.schemas, rng,
+                                 keep_day=[c.column for c in self.calendars])
         out = self._sums(out)
         order = [*self.columns, *[c for c in self._derived if c not in self.columns]]
         return out.select(order)
@@ -1059,6 +1301,7 @@ class _Planner:
         self.n = df.height
         self._values: dict[str, np.ndarray] = {}
         self._dependence: dict[tuple[str, str, int, bool], dict[str, float]] = {}
+        self._sorted: dict[str, np.ndarray] = {}
         self.specs: list[TransformSpec] = []
         self.orderings: dict[str, OrderingSpec] = {}  # target -> ordering without a transform
         self.deps: dict[str, set[str]] = {}          # target -> inputs
@@ -1098,8 +1341,12 @@ class _Planner:
     def null_violation(self, lo: str, hi: str) -> float:
         """``P(lo > hi)`` for independent draws of the two columns' observed values (how
         often separate models with no dependence would break ``lo <= hi``)."""
-        x, y = self.values(lo), self.values(hi)
-        x, y = x[np.isfinite(x)], np.sort(y[np.isfinite(y)])
+        x = self.values(lo)
+        x = x[np.isfinite(x)]
+        if hi not in self._sorted:
+            y = self.values(hi)
+            self._sorted[hi] = np.sort(y[np.isfinite(y)])
+        y = self._sorted[hi]
         if x.size == 0 or y.size == 0:
             return 0.0
         return float(np.mean(np.searchsorted(y, x, side="left")) / y.size)
@@ -1244,8 +1491,19 @@ class _Planner:
     def _fits(self, cand: _Cand, target: str, base: str, sign: int
               ) -> tuple[float, Mapping[str, float]] | str:
         """Whether ``target = base + sign * delta`` can stand for ``cand``: the null patterns
-        allow it and it does not distort the target (:func:`gap_dependence`). The null
-        mismatch rate and the dependence record, or the reason it is refused."""
+        allow it, it does not distort the target (:func:`gap_dependence`), and the gap is not
+        most of the target (:data:`MAX_GAP_SHARE`). The null mismatch rate and the dependence
+        record, or the reason it is refused."""
+        if not cand.confirmed and _unit(self.by_name[target]) == "num":
+            t, b = self.values(target), self.values(base)
+            ok = np.isfinite(t) & np.isfinite(b) & (t != 0)
+            if ok.sum() >= 30:
+                share = float(np.median(np.abs(t[ok] - b[ok]) / np.abs(t[ok])))
+                if share > MAX_GAP_SHARE:
+                    return (f"{target} = {base} {'+' if sign > 0 else '-'} delta would put most "
+                            f"of {target!r} in the gap (the gap is {self.c(share):.3g} of "
+                            f"{target!r} on the median row): the ordering holds by size, and "
+                            f"{target!r} keeps its own model")
         mismatch = self.null_mismatch([base], target)
         if mismatch > MAX_NULL_MISMATCH:
             return (f"incompatible nulls: {mismatch:.2%} of rows have a null {base!r} but a "
@@ -1513,6 +1771,38 @@ def _where(planner: _Planner, broken: np.ndarray, both: np.ndarray, lo: str, hi:
     return test
 
 
+def _orderable(planner: _Planner, pairs: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The pairs of ``pairs``, in their order, that a row sample of :data:`SCAN_SAMPLE_ROWS`
+    does not rule out as an ordering in either direction: out of order on at most twice the
+    share the shared rule of ``profiling.tolerance`` allows, plus two rows. One vectorised
+    look at every pair, so that on a wide table :func:`_scan_orderings` spends its
+    :data:`MAX_SCAN_PAIRS` on pairs that may hold."""
+    from ectype.rng import stream
+
+    n = planner.df.height
+    if n == 0:
+        return []
+    rng = stream(planner.seed, "structure", "scan-sample")
+    idx = np.sort(rng.choice(n, size=min(n, SCAN_SAMPLE_ROWS), replace=False))
+    names = sorted({x for p in pairs for x in p})
+    pos = {c: i for i, c in enumerate(names)}
+    X = np.column_stack([planner.values(c)[idx] for c in names])
+    ok = np.isfinite(X)
+    allow = 2.0 * tolerance.DIRTY * len(idx) + 2
+    keep = np.zeros(len(pairs), dtype=bool)
+    by_first: dict[str, list[int]] = {}
+    for t, (a, _) in enumerate(pairs):
+        by_first.setdefault(a, []).append(t)
+    for a, ts in by_first.items():
+        js = np.array([pos[pairs[t][1]] for t in ts], dtype=np.int64)
+        both = ok[:, [pos[a]]] & ok[:, js]
+        with np.errstate(invalid="ignore"):
+            gt = ((X[:, [pos[a]]] > X[:, js]) & both).sum(axis=0)
+            lt = ((X[:, [pos[a]]] < X[:, js]) & both).sum(axis=0)
+        keep[np.asarray(ts)] = (gt <= allow) | (lt <= allow)
+    return [p for p, k in zip(pairs, keep) if k]
+
+
 def _scan_orderings(planner: _Planner, soft: Mapping[tuple[str, str], SuggestedConstraint],
                     taken: set[tuple[str, str]], screened: int
                     ) -> tuple[list[_Cand], list[dict[str, Any]]]:
@@ -1536,7 +1826,11 @@ def _scan_orderings(planner: _Planner, soft: Mapping[tuple[str, str], SuggestedC
 
     names = [n for n, c in planner.by_name.items() if _eligible(c) is None]
     pairs = [(a, b) for i, a in enumerate(names) for b in names[i + 1:]
-             if _unit(planner.by_name[a]) == _unit(planner.by_name[b])][:MAX_SCAN_PAIRS]
+             if _unit(planner.by_name[a]) == _unit(planner.by_name[b])]
+    if len(pairs) > MAX_SCAN_PAIRS:
+        # a wide table: the pairs whose ordering could hold, not the first ones in column order
+        pairs = _orderable(planner, pairs)
+    pairs = pairs[:MAX_SCAN_PAIRS]
     m = max(int(screened), 2 * len(pairs), 1)
     out: list[_Cand] = []
     passed_over: list[dict[str, Any]] = []

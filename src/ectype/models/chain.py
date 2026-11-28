@@ -461,8 +461,10 @@ def _layout(columns: list[str], atoms: Mapping[str, Any] | None
     return kind, parent, indicator, lower, upper
 
 
-def chain_order(cols: list[_Column], score: np.ndarray) -> list[int]:
-    """The order in which the columns are generated (see the module doc)."""
+def chain_order(cols: list[_Column], score: np.ndarray, first: Sequence[int] = ()
+                ) -> list[int]:
+    """The order in which the columns are generated (see the module doc). The columns in
+    ``first`` come before all others, in that order, each behind its indicator and parent."""
     d = len(cols)
     if d == 0:
         return []
@@ -483,6 +485,17 @@ def chain_order(cols: list[_Column], score: np.ndarray) -> list[int]:
     need = [{p for p in (c.indicator, c.parent) if p >= 0} for c in cols]
     placed: list[int] = []
     done = np.zeros(d, dtype=bool)
+
+    def place(j: int) -> None:
+        if done[j]:
+            return
+        done[j] = True
+        for p in sorted(need[j]):
+            place(p)
+        placed.append(j)
+
+    for j in first:
+        place(int(j))
     while len(placed) < d:
         free = [j for j in range(d) if not done[j] and all(done[p] for p in need[j])]
         if not free:                                       # cyclic prerequisites: give up on them
@@ -1914,7 +1927,14 @@ class ChainCopula(JointModel):
         a, b = self._atom_off[j], self._atom_off[j + 1]
         return _Column(int(self.col_kind[j]), self.atom_lower[a:b].reshape(shape),
                        self.atom_upper[a:b].reshape(shape), int(self.col_parent[j]),
-                       int(self.col_indicator[j]), self.n_bins)
+                       int(self.col_indicator[j]), self._bins_of(j))
+
+    def _bins_of(self, j: int) -> int:
+        """Bins of column ``j`` as a predictor: ``n_bins``, or its own count from
+        ``params["column_bins"]`` (the place of a coordinate pair, ADR-0017)."""
+        own = self.info.get("column_bins") or {}
+        return int(own.get(self.columns[j], self.n_bins)) if isinstance(own, dict) \
+            else self.n_bins
 
     def _column_dists(self, j: int) -> _Dists:
         a, b = int(self.col_dists[j]), int(self.col_dists[j + 1])
@@ -1967,6 +1987,11 @@ class ChainCopula(JointModel):
         self._rank = rank
         if not 2 <= self.n_bins <= MAX_BINS:
             raise ValueError(f"chain supports 2 to {MAX_BINS} bins")
+        own = self.info.get("column_bins", {})
+        if not isinstance(own, dict) or any(
+                c not in self.columns or not isinstance(v, int) or isinstance(v, bool)
+                or not 2 <= v <= MAX_BINS for c, v in own.items()):
+            raise ValueError(f"chain column_bins must map columns to 2 to {MAX_BINS} bins")
         shape = self.atom_shape
         if shape.shape[0] != d or np.any(shape[:, 0] < 1) or np.any(shape[:, 1] < 0) \
                 or self.atom_lower.size != int((shape[:, 0] * shape[:, 1]).sum()) \
@@ -2142,8 +2167,9 @@ class ChainCopula(JointModel):
             prune: float = DEFAULT_PRUNE, lines: bool = True, linear: bool = True,
             leaf_blocks: int = CONTINUOUS_LEAF_BLOCKS,
             values: Mapping[str, Any] | None = None,
-            order: Sequence[str] | None = None, max_rows: int = MAX_FIT_ROWS,
-            max_predictors: int | None = None,
+            order: Sequence[str] | None = None, first: Sequence[str] = (),
+            column_bins: Mapping[str, int] | None = None,
+            max_rows: int = MAX_FIT_ROWS, max_predictors: int | None = None,
             work_budget: float | None = DEFAULT_WORK_BUDGET,
             **kwargs: Any) -> ChainCopula:
         """Fit the chain to latent normal scores (see the module doc).
@@ -2159,7 +2185,11 @@ class ChainCopula(JointModel):
         gain on the held-out rows (negative keeps more splits). ``lines=False`` and
         ``linear=False`` take the local lines and the linear base away from the continuous
         columns. ``order`` overrides the generation order (column names; prerequisites are
-        still honoured).
+        still honoured). ``first`` names columns that the heuristic order puts before all
+        others (the place of a coordinate pair, ADR-0017); names that are not columns are
+        ignored. ``column_bins`` gives single columns another number of bins as a predictor
+        than ``n_bins`` (the place of a coordinate pair is seen through about one bin per
+        cell, ADR-0017); it is stored in ``params["column_bins"]``.
 
         ``work_budget`` keeps the fit of a wide or tall table from taking long by surprise.
         The fit counts the passes its tree growing makes. Before each column it works out,
@@ -2207,8 +2237,11 @@ class ChainCopula(JointModel):
             z = z[np.sort(rng.choice(n, int(max_rows), replace=False))]
             n = z.shape[0]
         kind, parent, indicator, lower, upper = _layout(columns, atoms)
+        own_bins = {str(c): int(v) for c, v in (column_bins or {}).items() if c in columns}
+        if any(not 2 <= v <= MAX_BINS for v in own_bins.values()):
+            raise ValueError(f"column_bins must lie between 2 and {MAX_BINS}")
         cols = [_Column(int(kind[j]), lower[j], upper[j], int(parent[j]), int(indicator[j]),
-                        n_bins) for j in range(d)]
+                        own_bins.get(columns[j], n_bins)) for j in range(d)]
         info: dict[str, Any] = {"n_trees": n_trees, "max_depth": max_depth,
                                 "max_leaves": int(max_leaves), "leaf_min": leaf_min,
                                 "cell_min": cell_min, "subsample": float(subsample),
@@ -2218,8 +2251,13 @@ class ChainCopula(JointModel):
                                 "work_budget": budget}
         # indicators and parents first, so that every row can be put in model coordinates
         st = _encode(z, cols, _topological(cols))
+        lead = [columns.index(c) for c in first if c in columns]
         chain = _named_order(columns, order, cols) if order is not None else chain_order(
-            cols, st.score)
+            cols, st.score, lead)
+        if lead:
+            info["first"] = [columns[j] for j in lead]
+        if own_bins:
+            info["column_bins"] = own_bins
         n_values = np.array([c.n_values for c in cols], dtype=np.int64)
         tables = _value_tables(columns, values)
         levels = np.linspace(-GRID_Z, GRID_Z, GRID_POINTS)

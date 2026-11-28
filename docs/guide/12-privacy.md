@@ -98,15 +98,15 @@ print(out.select("client_name", "phone").head(3))
 {'age': 'feature', 'salary': 'feature', 'city': 'feature', 'smoker': 'feature', 'client_name': 'pseudonym', 'phone': 'pseudonym'}
 0
 shape: (3, 2)
-┌─────────────────────┬──────────────┐
-│ client_name         ┆ phone        │
-│ ---                 ┆ ---          │
-│ str                 ┆ str          │
-╞═════════════════════╪══════════════╡
-│ __other__           ┆ __other__    │
-│ client_name_jnct_04 ┆ 649-618-8380 │
-│ client_name_jnct_03 ┆ 002-624-3562 │
-└─────────────────────┴──────────────┘
+┌──────────────────────┬──────────────┐
+│ client_name          ┆ phone        │
+│ ---                  ┆ ---          │
+│ str                  ┆ str          │
+╞══════════════════════╪══════════════╡
+│ client_name_jnct_029 ┆ 391-359-1287 │
+│ client_name_jnct_004 ┆ 239-766-5633 │
+│ client_name_jnct_003 ┆ 905-855-0363 │
+└──────────────────────┴──────────────┘
 ```
 
 What this does for the two questions at the top of the page:
@@ -117,7 +117,20 @@ What this does for the two questions at the top of the page:
   is stored, and tokens are not computed from the values they replace, so there is nothing to
   reverse or to brute-force.
 - **The synthetic output** carries the same tokens. A token never equals a value of the source
-  column.
+  column. Rows whose value is rare (pooled by the policy) carry fresh stand-ins of the same
+  style. How many there are and how many rows each gets follow from the pooled share and the
+  policy alone, so they show nothing about the rare values that the pooled share did not;
+  `Profiler(rare_stand_ins="pool")` writes such rows as `__other__`.
+
+**E-mail addresses that are identifiers** (one per row) are generated as fresh addresses whose
+local parts keep only the lengths of their letter and digit runs and their case. By default
+nothing about the domains is stored: every generated address is at one reserved domain
+(`example.com`), as in 0.1.0. `Profiler(email_domains="providers")` (CLI
+`--email-domains providers`) keeps a domain when it is a public mail provider (`gmail.com`,
+`outlook.com`, ...) that at least `min_category_support` distinct addresses use, with its
+share; every other domain (an employer, a school, a private domain) is replaced by a stand-in
+under `example.com`, keeping its share when enough addresses use it. The fingerprint then
+holds which public providers the source uses and their shares, which a default fit does not.
 
 The default applies under `strict` and `standard` and under custom policies. `research` keeps
 real labels and notes on the column that it looks personal; opt in with
@@ -170,12 +183,48 @@ table holds the stand-in tokens. What the table adds to the file is exactness: w
 levels of several columns belong to one entity. If that link itself must not be shared, fit
 with `structure="off"`.
 
+## Coordinates
+
+A precise location can be a home. When a latitude and a longitude are modelled as one place
+([Profiling](04-profiling.md#coordinates)), the fingerprint stores a tiling of the points into
+cells, and what it stores is set by the policy:
+
+| | `strict` | `standard` | `research` |
+| --- | --- | --- | --- |
+| rows in a cell, at least | 24 | 12 | 6 |
+| rows a cell's density describes, at least | 20 | 10 | 5 |
+| a cell's mean is rounded to (counted on the extent of the points) | 4 significant digits | 6 | 10 |
+
+A cell stores its share of the rows, the mean and the spread of its rows and their
+correlation; the tree that divides the points stores, for each split, a number in the gap
+between two rows, never a row's value. The box the cells cover is the range of the points
+rounded outward to one digit of its extent, so no extreme is stored either.
+
+What the generated points show is the density of the cells: a town is where it is, and a
+region with many rows has many generated points. What they do not show:
+
+- **A single location.** Rows that lie far from the others of their cell (beyond three robust
+  standard deviations) take no part in its density, so an isolated home is not where its
+  cell's points are drawn.
+- **Exact source points.** A coordinate with few decimals repeats, and a generated point can
+  equal a source location by chance. Each cell's density is widened by four steps of the
+  source's precision, so that a generated row equals a source location no more often than a
+  fresh row of the same population does, for locations held by fewer rows than the policy
+  minimum (the tests check this on a table at two decimals, under each policy, and under
+  `strict` and `standard` for all locations together). Coordinates with six decimals are not reproduced at all, with one
+  exception: a location that at least `min_category_support` rows share (a bike dock, a
+  station, a point a publisher snaps records to) is kept as it is, like a category label
+  held by that many rows.
+
+`coordinates="off"` restores the earlier model, which describes each coordinate by its own
+marginal; it spreads generated points more widely, including where no source point lies.
+
 ## Run the attack suite
 
 `run_privacy_suite` generates a synthetic sample and runs three attacks against it, using real
 rows the profiler saw (`train`, the "members") and real rows it did not see (`holdout`):
 
-| Attack | Question | No-leak value |
+| Attack | Question | Value when the attack finds nothing |
 | --- | --- | --- |
 | Distance to closest record (DCR) | Are synthetic rows closer to training rows than to unseen rows? Includes exact-match rates. | ratio ≈ 1, closer-to-train share ≈ 0.5 |
 | Membership inference (MIA) | Can an attacker tell members from non-members by their distance to the synthetic data? | AUC ≈ 0.5, advantage ≈ 0 |
@@ -193,13 +242,16 @@ report.to_html("privacy.html")
 Privacy attack report: risk LOW (train=800, holdout=400, synthetic=800)
   membership inference: AUC 0.517 [0.482, 0.560], advantage 0.073
   DCR: median train/holdout ratio 0.956, closer-to-train share 0.519, exact matches 0.00% (holdout baseline 0.00%)
+  exact matches, full frames: None of the 800 synthetic rows equals a training row on the compared columns. At this sample size, copies of rare training rows would be detected at a rate of about 4.778% of synthetic rows or more.
   attribute 'salary': member acc 0.102, non-member 0.070, baseline 0.117, gap +0.032
   attribute 'smoker': member acc 0.680, non-member 0.652, baseline 0.790, gap +0.028
-  Note: These are empirical attack results against one synthetic sample, not formal privacy guarantees. A low risk level means these specific attacks did not succeed; it does not prove the data is anonymous. Only a differential-privacy mechanism with stated adjacency, budget and accounting gives a formal guarantee.
+  Note: These are empirical attack results against one synthetic sample, not formal privacy guarantees: a distance-based membership test against a holdout, checks for copied rows and an attribute-inference test, each with a detection limit. They can show a problem and cannot prove its absence: a low risk level means that these attacks found none. Only a differential-privacy mechanism with stated adjacency, budget and accounting gives a formal guarantee.
 ```
 
-Every indicator is near its no-leak value: the AUC interval contains 0.5, and synthetic rows are
-as close to unseen rows as to training rows.
+Every indicator is near the value it has when the attack finds nothing: the AUC interval
+contains 0.5, and synthetic rows are as close to unseen rows as to training rows. That is what
+these attacks can show: they found no signal in this sample, which is not proof that there is
+none.
 
 | Option | Meaning |
 | --- | --- |
@@ -230,12 +282,54 @@ low []
 | MIA AUC (only when its 95% CI excludes 0.5) | ≥ 0.60 | ≥ 0.70 |
 | MIA advantage (only above its permutation null) | ≥ 0.15 | ≥ 0.30 |
 | Excess exact-match rate (train minus holdout) | ≥ 0.01 | ≥ 0.05 |
+| Exact matches beyond chance (full frames, one-sided p < 0.001) | any | ≥ 0.01 |
 | DCR closer-to-train share | ≥ 0.60 | ≥ 0.75 |
 | DCR median ratio (train / holdout) | ≤ 0.85 | ≤ 0.50 |
 | Attribute-inference accuracy gap | ≥ 0.10 | ≥ 0.25 |
 
 The confidence-interval and permutation conditions stop small-sample noise on tiny tables from
 raising the level on its own.
+
+### Exact matches
+
+On tables with few columns and small category sets, many synthetic rows equal some real row
+by chance, and they equal unseen holdout rows about as often as training rows. The suite
+therefore judges exact matches against chance, in two ways:
+
+- The excess exact-match rate compares the synthetic rows with train and holdout references
+  of the same size (the larger side is subsampled).
+- The full-frame check compares every synthetic row with every train and every holdout row.
+  It counts the synthetic rows equal to a training row and the number expected without any
+  copying, given how often those rows occur among all real rows. Only a count significantly
+  above that expectation (one-sided p < 0.001, z > 3.090) is reported as "beyond chance",
+  together with the estimated share of copied rows. Subsampling would hide rare copies, so
+  this check does not subsample.
+
+The level is strict on purpose. The report is meant to be run often, and at p < 0.01 a
+generator that copies nothing would be rated "elevated" in about one report in a hundred; at
+p < 0.001 that is about one in a thousand, and fewer in practice because the variance used is
+conservative. The price is a smallest detectable copy rate 22% to 45% higher at the same
+sample size (measured on fabricated tables of 40,000 training rows: 0.20% of copied rows at
+40,000 synthetic rows, 0.026% at 400,000, 0.013% at 1,000,000).
+
+Between the two levels the report says what it saw without raising anything. When the count
+is significant at p < 0.01 but not at p < 0.001 (z between 2.326 and 3.090), the indicator
+stays unset and the risk level does not change, but the statement says that the count is more
+than chance would usually give and not enough to call, and suggests a number of synthetic
+rows at which copies of the estimated size would be found nine times in ten (at most
+10,000,000; a larger need is named, not suggested). In the JSON this is
+`exact_match_suggestive` and `exact_match_suggested_n_synthetic`. Run the suite again with
+that `n_synthetic` to settle it. A generator that copies nothing lands in this band in at most
+about one report in a hundred, and less often when only a few rows equal a real row by chance
+(measured on fabricated tables).
+
+Values are compared as stored, without rounding, on every attacked column. Identifier,
+reference-key, excluded and pseudonymised columns are left out, as for the other attacks.
+`report.summary()` says in one sentence how many synthetic rows matched, how many matches
+chance explains, and the smallest copy rate this sample size can detect. Copies are easier to
+detect in a larger sample: pass `n_synthetic` (for example ten times the training rows) when
+rare copies matter. Copies of rows that recur among real records cannot be told apart from
+chance, and they disclose little about any one record.
 
 For contrast, here is what a leaky "generator" looks like: one that copies training rows.
 
@@ -257,9 +351,14 @@ Copying rows gives a perfect membership AUC. The same attacks on the fingerprint
 
 ## What the measurements do and do not show
 
+Ectype measured with outside tools, Anonymeter and NIST SDNist, on the benchmark tables is in
+[privacy reference points](../results/privacy-reference.md).
+
 - **Empirical, not formal.** A `low` risk level means these specific attacks did not succeed
-  against one synthetic sample. Stronger attacks may succeed. It does not prove the data is
-  anonymous.
+  against one synthetic sample. Stronger attacks may succeed. The membership score is the
+  result of one attack, a distance-based membership test against a holdout, and the exact-match
+  checks look for copied rows; each has a detection limit (the report states the one for
+  copies). They can show a problem and cannot prove its absence.
 - **The attacks look at output, not at the artifact.** They do not measure what the `.dfp`
   itself discloses: exact extremes when the tail clip is `(0, 1)`, or categories and cells with
   support 1 under `research`. In the [frontier study](../results/frontier.md), `research`

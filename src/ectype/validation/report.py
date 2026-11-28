@@ -494,8 +494,10 @@ class ValidationReport(ReportShell):
             f"  policy={h.get('policy')}  rows={h.get('n_rows')}",
         ]
         n_bad = sum(not c.passed for c in self.structural)
+        what = ("columns, types, one row per entity and period, whole numbers, sign, row count"
+                if h.get("panel") else "columns, types, identifiers, row count")
         lines.append(f"  structural   {len(self.structural) - n_bad}/{len(self.structural)} "
-                     "checks ok (columns, types, identifiers, row count)")
+                     f"checks ok ({what})")
         hard = [c for c in self.constraints if c.severity == "hard"]
         lines.append(f"  constraints  {len(hard) - len(self.hard_violations)}/{len(hard)} hard "
                      "constraints hold on every row")
@@ -524,6 +526,13 @@ class ValidationReport(ReportShell):
         if h.get("reference_columns"):
             lines.append("  reference keys (fresh keys, compared by group size): "
                          + ", ".join(h["reference_columns"]))
+        for c in self.structural:
+            if c.name == "grid" and c.details.get("duplicate_rows"):
+                # information (ADR-0026): what the row-level path did to a panel's grid
+                lines.append(f"  note: {c.message}")
+        if h.get("panel"):
+            lines.append(f"  panel output: {h.get('panel_entities')} entities; the sealed "
+                         "section holds the panel targets recorded at fit time")
         for reason in self._summary_reasons()[:5]:
             lines.append(f"  ! {reason}")
         return "\n".join(lines)

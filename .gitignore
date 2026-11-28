@@ -25,3 +25,9 @@ benchmarks/compete/3.12/
 .scratch/
 docs/_report-shots/
 benchmarks/compete/results/ALL_DONE*
+
+# outside privacy measures: their own environments, working frames and downloaded data
+.venv-anonymeter/
+.venv-sdnist/
+benchmarks/compete/reference/work/
+benchmarks/compete/reference/downloads/

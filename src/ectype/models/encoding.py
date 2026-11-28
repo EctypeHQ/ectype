@@ -201,8 +201,14 @@ def rank_moments(lo: np.ndarray, hi: np.ndarray, terms: int = HERMITE_TERMS, *,
     u = special.ndtr(_GRID_Z)
     g = u.copy()
     if wide.any():
-        pairs = np.unique(np.round(np.column_stack([lo[wide], hi[wide]]), 12), axis=0)
-        alo, ahi = pairs[:, 0], pairs[:, 1]
+        # the distinct (lo, hi) pairs in lexicographic order: as complex numbers, which sort
+        # by real part and then imaginary part (far faster than unique rows of a 2-column
+        # array)
+        pairs = np.empty(int(wide.sum()), dtype=np.complex128)
+        pairs.real = np.round(lo[wide], 12)
+        pairs.imag = np.round(hi[wide], 12)
+        pairs = np.unique(pairs)
+        alo, ahi = pairs.real.copy(), pairs.imag.copy()
         j = np.searchsorted(alo, u, side="right") - 1
         ok = j >= 0
         inside = np.zeros_like(ok)
@@ -318,7 +324,8 @@ def _category_table(marginal: MarginalModel, col: ColumnSchema) -> tuple[np.ndar
 
 def order_categories_by(df: pl.DataFrame, cat_col: str, numeric_cols: list[str], *,
                         categories: np.ndarray | None = None,
-                        return_column: bool = False, return_strength: bool = False) -> Any:
+                        return_column: bool = False, return_strength: bool = False,
+                        cache: dict[Any, Any] | None = None) -> Any:
     """Data-informed category order for frequency-interval encoding.
 
     Picks the numeric column most associated with ``cat_col`` (largest correlation ratio
@@ -330,6 +337,9 @@ def order_categories_by(df: pl.DataFrame, cat_col: str, numeric_cols: list[str],
     unique non-null labels of the column. Unobserved categories get the overall mean rank; ties
     keep code order. With ``return_column=True`` returns ``(perm, chosen_column_or_None)``;
     ``return_strength=True`` appends the chosen column's eta^2 (0 when none) to the tuple.
+    ``cache`` (a dict the caller keeps for one frame) holds each numeric column's values and,
+    for categories without nulls, its ranks, so that ordering several categorical columns of
+    the same frame ranks every numeric column once.
     """
     s = df.get_column(cat_col)
     if categories is None:
@@ -341,20 +351,30 @@ def order_categories_by(df: pl.DataFrame, cat_col: str, numeric_cols: list[str],
     k = len(categories)
     identity = np.arange(k, dtype=np.int64)
     codes = category_codes(s, categories)
+    complete = bool(np.isfinite(codes).all())
+    memo: dict[Any, Any] = cache if cache is not None else {}
     best: tuple[float, str | None, np.ndarray | None] = (-1.0, None, None)
     for name in numeric_cols:
         if name == cat_col or name not in df.columns:
             continue
-        num = df.get_column(name)
-        if num.dtype == pl.Boolean:
-            num = num.cast(pl.Int8)
-        if num.dtype.is_temporal():
-            num = num.to_physical()
-        x = num.cast(pl.Float64, strict=False).fill_null(np.nan).to_numpy().astype(float)
+        if ("x", name) not in memo:
+            num = df.get_column(name)
+            if num.dtype == pl.Boolean:
+                num = num.cast(pl.Int8)
+            if num.dtype.is_temporal():
+                num = num.to_physical()
+            memo[("x", name)] = num.cast(pl.Float64, strict=False).fill_null(np.nan)                 .to_numpy().astype(float)
+        x = memo[("x", name)]
         ok = np.isfinite(codes) & np.isfinite(x)
         if ok.sum() < 3:
             continue
-        r = stats.rankdata(x[ok])
+        if complete:
+            # (every row has a category: the rows used are those where x is finite)
+            if ("rank", name) not in memo:
+                memo[("rank", name)] = stats.rankdata(x[ok])
+            r = memo[("rank", name)]
+        else:
+            r = stats.rankdata(x[ok])
         c = codes[ok].astype(np.int64)
         tot = r.var()
         if tot <= 0:
@@ -864,6 +884,7 @@ class MixedEncoder:
         """
         used = [c for c in columns if c.name in marginals]
         numeric = [c.name for c in used if c.logical_type in _NUMERIC]
+        ranked: dict[Any, Any] = {}     # numeric columns of df, ranked once for every order
         codecs: list[_Codec] = []
         rates: dict[str, float] = {}
         for col in used:
@@ -876,7 +897,7 @@ class MixedEncoder:
                     labels, _ = _category_table(m, col)
                     order, by, eta2 = order_categories_by(df, col.name, numeric,
                                                           categories=labels, return_column=True,
-                                                          return_strength=True)
+                                                          return_strength=True, cache=ranked)
                 codecs.append(_FrequencyCodec(col, m, order, by))
                 codecs[-1].order_strength = float(eta2)  # type: ignore[attr-defined]
             elif conditional and tree_ordinals and is_tree_ordinal(col, m)                     and col.name in df.columns:

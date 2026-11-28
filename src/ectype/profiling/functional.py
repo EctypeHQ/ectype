@@ -90,8 +90,9 @@ dropped, so two columns that determine each other get one direction.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -251,6 +252,11 @@ def _target(df: pl.DataFrame, col: ColumnSchema, max_values: int) -> _Target | N
     return _Target(col, codes, values, kind, numbers)
 
 
+def _residues(ok: np.ndarray, whole: np.ndarray, p: int) -> np.ndarray:
+    """``whole % p`` where ``ok``, else -1."""
+    return np.where(ok, whole % p, -1)
+
+
 def _majority(keys: np.ndarray, codes: np.ndarray, n_keys: int, n_codes: int
               ) -> tuple[np.ndarray, np.ndarray]:
     """For key ``0..n_keys-1`` (a small table): the most frequent code among its rows and how
@@ -261,12 +267,16 @@ def _majority(keys: np.ndarray, codes: np.ndarray, n_keys: int, n_codes: int
     return table.argmax(axis=1), table.max(axis=1)
 
 
-def _majority_along(x: np.ndarray, codes: np.ndarray
+def _majority_along(x: np.ndarray, codes: np.ndarray, rank: np.ndarray | None = None
                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """For each distinct value of ``x`` (in increasing order): the value, the most frequent
     code among its rows, and how many rows hold it. Needs no table, so ``x`` may take any
-    number of values."""
-    order = np.lexsort((codes, x))
+    number of values. ``rank`` (optional) is the dense rank of each ``x`` among the values of
+    its column: with it the rows are put in the same order by one integer sort."""
+    if rank is not None and codes.size:
+        order = np.argsort(rank * (int(codes.max()) + 1) + codes, kind="stable")
+    else:
+        order = np.lexsort((codes, x))
     xs, cs = x[order], codes[order]
     first = np.flatnonzero(np.r_[True, (xs[1:] != xs[:-1]) | (cs[1:] != cs[:-1])])
     held = np.diff(np.r_[first, xs.size])            # rows per (value, code)
@@ -276,6 +286,42 @@ def _majority_along(x: np.ndarray, codes: np.ndarray
     last = np.r_[group[by][1:] != group[by][:-1], True]
     top = by[last]
     return px[top], pc[top], held[top]
+
+
+#: largest (value, code) table :func:`_majority_sorted` counts in (cells)
+_TABLE_CELLS = 1 << 23
+
+
+def _majority_sorted(x: np.ndarray, codes: np.ndarray, rank: np.ndarray, order: np.ndarray,
+                     ok: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """:func:`_majority_along` of ``x[ok]`` and ``codes[ok]``, from the rows of the base in
+    the order of their value (``order``, a stable sort of ``rank``), counted without sorting
+    again: values held by one row give their own code, the others are counted in a table of
+    values by codes. Among codes held by equally many rows of a value, the largest wins, as
+    in :func:`_majority_along`. Falls back to it when the table would be too large."""
+    o = order[ok[order]]
+    if o.size == 0:
+        return _majority_along(x[ok], codes[ok], rank[ok])
+    r, c = rank[o], codes[o]
+    new = np.r_[True, r[1:] != r[:-1]]
+    start = np.flatnonzero(new)
+    size = np.diff(np.r_[start, r.size])
+    k = int(c.max()) + 1
+    multi = size > 1
+    m = int(multi.sum())
+    if m * k > _TABLE_CELLS:
+        return _majority_along(x[ok], codes[ok], rank[ok])
+    best = c[start].copy()
+    count = np.ones(start.size, dtype=np.int64)
+    if m:
+        seg = np.cumsum(new) - 1                       # the value each row belongs to
+        slot = np.full(start.size, -1, dtype=np.int64)
+        slot[multi] = np.arange(m)
+        rows = slot[seg] >= 0
+        table = np.bincount(slot[seg[rows]] * k + c[rows], minlength=m * k).reshape(m, k)
+        best[multi] = k - 1 - np.argmax(table[:, ::-1], axis=1)
+        count[multi] = table.max(axis=1)
+    return x[o[start]], best, count
 
 
 # ---------------------------------------------------------------------------------------------
@@ -303,6 +349,13 @@ class _Detector:
         self._numbers: dict[str, np.ndarray] = {}
         self._parts: dict[str, dict[str, np.ndarray]] = {}
         self._distinct: dict[str, int] = {}
+        #: per base and key array (a calendar part, a fiscal year, a residue): the keys
+        #: present and each row's index among them, which do not depend on the target
+        self._keys: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray] | None] = {}
+        self._fiscal: dict[tuple[str, int], np.ndarray] = {}
+        self._whole: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._rank: dict[str, np.ndarray] = {}
+        self._order: dict[str, np.ndarray] = {}
         #: (column, base, family) -> fewest exceptions of a candidate that was refused, and
         #: the reason
         self.near: dict[tuple[str, str, str], tuple[int, str]] = {}
@@ -328,6 +381,24 @@ class _Detector:
             self._numbers[name] = self.df.get_column(name).cast(pl.Float64).fill_null(
                 np.nan).to_numpy().astype(np.float64)
         return self._numbers[name]
+
+    def rank(self, name: str) -> np.ndarray:
+        """The dense rank of each finite value of a numeric base among its distinct values
+        (-1 for none): the order of the values as integers."""
+        if name not in self._rank:
+            x = self.numbers(name)
+            ok = np.isfinite(x)
+            r = np.full(x.size, -1, dtype=np.int64)
+            r[ok] = np.unique(x[ok], return_inverse=True)[1].ravel()
+            self._rank[name] = r
+        return self._rank[name]
+
+    def order(self, name: str) -> np.ndarray:
+        """The rows of a numeric base in the order of their value (a stable sort of
+        :meth:`rank`; rows without a value first)."""
+        if name not in self._order:
+            self._order[name] = np.argsort(self.rank(name), kind="stable")
+        return self._order[name]
 
     def parts(self, name: str) -> dict[str, np.ndarray]:
         """The calendar parts of a date column, as the expression grammar computes them
@@ -405,20 +476,46 @@ class _Detector:
         return self.distinct(base) >= max(MIN_DISTINCT_BASE, MIN_BASE_PER_VALUE * n_values)
 
     # -- lookups ------------------------------------------------------------------------------
-    def table(self, keys: np.ndarray, target: _Target
+    def keyed(self, key: tuple[Any, ...], keys: Callable[[], np.ndarray]
+              ) -> tuple[np.ndarray, np.ndarray] | None:
+        """``(present, full)`` of a key array, computed once per ``key`` (see :meth:`table`):
+        the distinct non-negative keys, and each row's index among them (-1 for none).
+        ``None`` when there is no key or more than ``MAX_KEYS``."""
+        if key not in self._keys:
+            k = keys()
+            valid = k >= 0
+            if not valid.any():
+                self._keys[key] = None
+            else:
+                present, index = np.unique(k[valid], return_inverse=True)
+                if present.size > MAX_KEYS:
+                    self._keys[key] = None
+                else:
+                    full = np.full(k.size, -1, dtype=np.int64)
+                    full[valid] = index
+                    self._keys[key] = (present, full)
+        return self._keys[key]
+
+    def table(self, keys: np.ndarray | tuple[np.ndarray, np.ndarray] | None, target: _Target
               ) -> tuple[list[tuple[int, Any]], int] | None:
         """The function ``key -> target`` for small integer keys (negative: null), and the
         rows it gets wrong. For each key the value most of its rows hold is kept, when
         ``min_category_support`` rows hold it (a rarer key is left out: the function gives null
         there). ``None`` when the keys are too many or fewer than two values are left."""
-        valid = keys >= 0
-        if not valid.any():
+        if keys is None:
             return None
-        present, index = np.unique(keys[valid], return_inverse=True)
-        if present.size > MAX_KEYS:
-            return None
-        full = np.full(keys.size, -1, dtype=np.int64)
-        full[valid] = index
+        if isinstance(keys, tuple):
+            present, full = keys
+            valid = full >= 0
+        else:
+            valid = keys >= 0
+            if not valid.any():
+                return None
+            present, index = np.unique(keys[valid], return_inverse=True)
+            if present.size > MAX_KEYS:
+                return None
+            full = np.full(keys.size, -1, dtype=np.int64)
+            full[valid] = index
         best, count = _majority(full, target.codes, present.size, target.n_values)
         kept = count >= self.support
         if np.unique(best[kept]).size < 2:
@@ -447,7 +544,9 @@ class _Detector:
         present = year >= 0
 
         def fiscal(start: int) -> np.ndarray:
-            return np.where(present, year + (month >= start), -1)
+            if (name, start) not in self._fiscal:
+                self._fiscal[(name, start)] = np.where(present, year + (month >= start), -1)
+            return self._fiscal[(name, start)]
 
         # a numeric column equal to a part
         if target.numbers is not None:
@@ -474,13 +573,16 @@ class _Detector:
             self.refuse(target, name, "calendar", miss)
         # any column that is a function of a part with few values
         best: tuple[int, int, Node, dict[str, Any]] | None = None
-        keyed: list[tuple[int, Node, np.ndarray, dict[str, Any]]] = [
-            (rank, Call(part, (col,)), parts[part], {"part": part})
+        keyed: list[tuple[int, Node, tuple[Any, ...], Callable[[], np.ndarray],
+                          dict[str, Any]]] = [
+            (rank, Call(part, (col,)), ("part", name, part), partial(parts.__getitem__, part),
+             {"part": part})
             for rank, part in enumerate(_PARTS)]
-        keyed += [(100 + start, Call("fiscal_year", (col, Literal(start, "int"))), fiscal(start),
+        keyed += [(100 + start, Call("fiscal_year", (col, Literal(start, "int"))),
+                   ("fiscal", name, start), partial(fiscal, start),
                    {"part": "fiscal_year", "start_month": start}) for start in range(2, 13)]
-        for rank, arg, keys, detail in keyed:
-            found = self.table(keys, target)
+        for rank, arg, key, keys, detail in keyed:
+            found = self.table(self.keyed(key, keys), target)
             if found is None:
                 continue
             pairs, wrong = found
@@ -497,18 +599,22 @@ class _Detector:
 
     def periodic(self, target: _Target, base: ColumnSchema) -> FunctionSpec | None:
         name = base.name
-        x = self.numbers(name)
-        ok = np.isfinite(x)
-        if not ok.any() or np.any(x[ok] != np.rint(x[ok])) or np.max(np.abs(x[ok])) >= 2**53:
-            return None
-        whole = np.where(ok, x, 0).astype(np.int64)
-        seen = np.unique(whole[ok])
+        if name not in self._whole:
+            x = self.numbers(name)
+            ok = np.isfinite(x)
+            if not ok.any() or np.any(x[ok] != np.rint(x[ok])) \
+                    or np.max(np.abs(x[ok])) >= 2**53:
+                return None
+            whole = np.where(ok, x, 0).astype(np.int64)
+            self._whole[name] = (ok, whole, np.unique(whole[ok]))
+        ok, whole, seen = self._whole[name]
         for p in PERIODS:
             if seen.size < max(MIN_DISTINCT_BASE, MIN_CYCLES * p, MIN_BASE_PER_VALUE * p):
                 break
             if int(np.min(np.bincount(seen % p, minlength=p))) < MIN_CYCLES:
                 continue                          # a residue seen at too few base values
-            found = self.table(np.where(ok, whole % p, -1), target)
+            found = self.table(self.keyed(("mod", name, p),
+                                          partial(_residues, ok, whole, p)), target)
             if found is None or len(found[0]) != p:
                 continue                          # no function, or a residue too thinly held
             if found[1] > self.allowed:
@@ -534,7 +640,8 @@ class _Detector:
         if not self.evident(name, 2):
             return None
         # one value per distinct base value: the one most of its rows hold
-        points, best, count = _majority_along(x[ok], target.codes[ok])
+        points, best, count = _majority_sorted(x, target.codes, self.rank(name),
+                                               self.order(name), ok)
         # runs of equal values along the base; a run too thin to be stored is left out
         starts = np.flatnonzero(np.r_[True, best[1:] != best[:-1]])
         if starts.size > MAX_SEGMENTS + 2 * self.allowed + 2:

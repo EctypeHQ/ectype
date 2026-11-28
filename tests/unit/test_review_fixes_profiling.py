@@ -19,6 +19,7 @@ from ectype.fingerprint.disclosure import (
     support_clip_levels,
 )
 from ectype.generation.generator import Generator
+from ectype.io.values import numeric_rule, numeric_style
 from ectype.models import marginals as M
 from ectype.models.base import marginal_from_spec
 from ectype.models.vines import pair_h, pair_hinv
@@ -187,7 +188,9 @@ def test_numeric_strings_parse_as_numbers():
     cols = _types(df)
     assert cols["pct"].logical_type == LogicalType.CONTINUOUS
     assert cols["pct"].pattern == NUMERIC_PARSE_PERCENT
-    assert cols["num"].pattern == NUMERIC_PARSE
+    # the parse rule, then the written form (ADR-0022): missing values are written "N/A"
+    assert numeric_rule(cols["num"].pattern) == NUMERIC_PARSE
+    assert numeric_style(cols["num"].pattern)[2] == "N/A"
     assert cols["num"].null_fraction > 0.02
     assert cols["num"].physical_dtype == "String"
     assert cols["mixed"].pattern != NUMERIC_PARSE

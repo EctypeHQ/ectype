@@ -13,12 +13,12 @@ ectype --version
 ```
 
 ```text
-ectype 0.1.1 (format 0.4.0)
+ectype 0.2.0 (format 0.5.0)
 ```
 
-- The **package version** (`ectype.__version__`, 0.1.1 in this release) is the version of the
+- The **package version** (`ectype.__version__`, 0.2.0 in this release) is the version of the
   library and the command-line tool.
-- The **format version** (`ectype.FORMAT_VERSION`, 0.4.0) is the version of the `.dfp` file
+- The **format version** (`ectype.FORMAT_VERSION`, 0.5.0) is the version of the `.dfp` file
   layout. It moves independently: it changes only when what a fingerprint file can hold
   changes, and every change to it has a written design record in [`docs/adr`](../adr/). Each
   fingerprint records the format version it was written in, and the engine version that wrote
@@ -36,7 +36,7 @@ print(fp.manifest.fingerprint_version, fp.manifest.provenance.engine_version)
 ```
 
 ```text
-0.4.0 0.1.1
+0.5.0 0.2.0
 ```
 
 The package stays at `0.x.y` until the format is frozen. Version 1.0 is the release in which
@@ -76,6 +76,47 @@ newer:
 A dropped field is a feature the older engine does not have, so what it generates lacks that
 feature. Read the warning, and upgrade the engine when it names something you rely on.
 
+**Features a reader must know.** From version 0.2 (format 0.5.0) a fingerprint lists in
+`requires` the features that a reader without them would get wrong, and an engine from 0.2 on
+refuses such a file when it loads it, with one message instead of a warning and wrong rows:
+`UnsupportedFeatureError: this fingerprint requires feature(s) … that this engine (ectype 0.2.0,
+format 0.5.0) does not know; it was written by ectype 0.3.0 (format 0.6.0): read it with that
+version or later` (the versions here are an example). `ectype inspect` still shows the file's
+name, versions and required features, and exits with code 3. Every later release keeps this
+rule: a feature that an older reader would get wrong is named in `requires`
+([ADR-0028](../adr/0028-required-features.md)). A newer field that is not required is dropped
+with the warning above, together with the arrays only it used.
+
+### Engines before 0.2 and the files of 0.2
+
+Version 0.2 writes format 0.5.0. An engine before 0.2 (0.1.0 and 0.1.1, format 0.4) does not
+know `requires`: it drops the field with one more warning and reads a 0.5.0 file as a newer
+minor version, as described above, with three exceptions where it does worse than that. They were measured with 0.1.1 on the saved 0.5.0 fingerprints of the test
+suite:
+
+- **It cannot load a file with a coordinate pair** (a latitude and a longitude modelled as one
+  place), **or with stand-ins for a column whose values have a common shape**, such as phone
+  numbers. A default fit writes such stand-ins for a pseudonymised column of that kind with
+  rare values. The engine stops with an `IntegrityError` ("archive contains arrays the
+  manifest does not reference"), which reads like a damaged file. The file is not damaged.
+- **It writes wrong values for a date written as a number** (`20230308`): it generates the
+  column as day numbers since 1970 (`19424`). The only sign is the warning that names
+  `model.date_numbers`.
+
+Files with any of these should be read with 0.2 or later. To write a file that an engine
+before 0.2 can load and that has none of the three, fit with `coordinates="off"` and
+`rare_stand_ins="pool"`, and give a date written as a number the logical type of a whole
+number (`overrides={"opened": {"logical_type": "discrete"}}`).
+
+Everything else that 0.5.0 added either is refused clearly by an engine before 0.2 (a
+near-copy, a replicate weight or a merged fingerprint that keeps a sum: `unknown kind` or
+`unknown mode` when you generate; a confirmed panel: `unsupported panel section format 2`
+when you generate time-ordered output) or is dropped with the warning, and the rows then
+lack that feature: timestamps without their time of day, pooled rows of a pseudonymised
+column as `__other__`, identifiers in the older engine's own shape, e-mail addresses as
+random tokens, numbers kept as text without their written form.
+[File format](16-file-format.md#versions) lists each addition.
+
 ### The same inputs give the same rows
 
 The same fingerprint, seed, chunk size and engine version give the same rows, byte for byte,
@@ -97,7 +138,7 @@ print(gen.last_manifest.engine_version, sorted(gen.last_manifest.dependencies))
 ```
 
 ```text
-0.1.1 ['numpy', 'polars', 'pyarrow', 'pydantic', 'scipy']
+0.2.0 ['numpy', 'polars', 'pyarrow', 'pydantic', 'scipy']
 ```
 
 ### Changes to the API are announced first

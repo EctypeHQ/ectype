@@ -32,6 +32,7 @@ from ectype.errors import (
     PolicyError,
     ProfilingError,
     ScenarioError,
+    UnsupportedFeatureError,
     VersionError,
 )
 from ectype.fingerprint.core import Fingerprint
@@ -63,6 +64,7 @@ _LAZY = {
     "calibrate": ("ectype.calibration", "calibrate"),
     "mutate": ("ectype.scenarios", "mutate"),
     "merge": ("ectype.scenarios", "merge"),
+    "interpolate": ("ectype.scenarios", "interpolate"),
     "FingerprintBuilder": ("ectype.authoring", "FingerprintBuilder"),
     "generate_temporal": ("ectype.temporal.pipeline", "generate_temporal"),
     "validate_temporal": ("ectype.temporal.pipeline", "validate_temporal"),
@@ -101,6 +103,7 @@ __all__ = [
     "Relationship",
     "calibrate",
     "generate_temporal",
+    "interpolate",
     "merge",
     "mutate",
     "run_privacy_suite",
@@ -120,6 +123,7 @@ __all__ = [
     "ProfilingError",
     "ScenarioError",
     "EctypeError",
+    "UnsupportedFeatureError",
     "ValidationReport",
     "VersionError",
     "__version__",

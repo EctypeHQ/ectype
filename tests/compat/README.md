@@ -59,3 +59,22 @@ Every value in these files is made up. They hold fingerprints only: no rows.
 | `features-vine_copula.dfp` | The same table fitted with `joint="vine_copula"`. |
 | `features-forest_copula.dfp` | The same table fitted with `joint="forest_copula"`. |
 | `plain.dfp` | A small plain table fitted with the defaults: 500 made-up shop orders with six columns (a date, a region with some empty cells, a count of items, an amount with some empty cells, a rating from 1 to 5 and a yes / no flag). |
+
+From format 0.5.0 on, the folder also holds one file per addition of that format
+(`feature_tables.py`; every value made up):
+
+| File | Contents |
+| --- | --- |
+| `coordinates.dfp` | A latitude and a longitude modelled as one place (ADR-0017). |
+| `time-of-day.dfp` | Timestamps with a working-day clock and heaping, a date stored as a timestamp and an `HHMM` column (ADR-0018). |
+| `identifiers.dfp` | A key with a constant prefix, one e-mail address per row, and pseudonymised columns with stand-ins, one of them of style `shape` (ADR-0019). |
+| `single-columns.dfp` | A date written as `YYYYMMDD`, a fixed-width text column of numbers with a missing-value token, a few-valued export timestamp and a date with spikes (ADR-0022). |
+| `near-copy.dfp` | Near-copies: an amount, a weight in two units, a timestamp exported twice, a mailing state (ADR-0021). |
+| `replicate-weights.dfp` | A base weight and 16 replicate weights, as sums of mode `ratio` (ADR-0023). |
+| `entities-measured.dfp` | An entity group with a measured attribute (ADR-0023). |
+| `entities-wide-anchor.dfp` | An entity group anchored on a ZIP code of 90 values (ADR-0023). |
+| `entity-labels.dfp` | Entity groups whose key and anchor are whole numbers stored as floats, in canonical labels (ADR-0022, *Addendum*). |
+| `row-limit.dfp` | A fit on a sample of its rows, with `diagnostics.budget` (ADR-0024). |
+| `panel.dfp` | A confirmed panel, section format 2 (ADR-0026). |
+| `merged-structured.dfp` | A merge that keeps a sum, an entity group and an ordering (`mixture_of_structured_fingerprints`, ADR-0025). |
+| `merged-entities.dfp` | A merge without a sum (`mixture_of_fingerprints` with component sections that carry entity groups and orderings, ADR-0025). |

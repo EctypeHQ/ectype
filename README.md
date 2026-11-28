@@ -2,17 +2,27 @@
 
 # Ectype
 
-**Learn the statistical fingerprint of a table, generate unlimited realistic rows from it, and
-prove how faithful they are.**
+Learn the statistical fingerprint of a table, generate unlimited realistic rows from it, and
+prove how faithful they are.
+
+```text
+              ▄██▄                    
+             ▄█████       ▄████▄      
+            ▄███████▄   ▄████████▄    
+original  ▄████████████████████████▄▄ 
+──────────────────────────────────────
+ectype    ▀████████████████████████▀▀ 
+            ▀███████    ▀▀███████▀    
+             ▀█████        ▀██▀▀▀     
+               ██▀                    
+```
 
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776AB)](#install)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Status: alpha](https://img.shields.io/badge/status-alpha-orange)](#status)
 [![Local-first](https://img.shields.io/badge/runs-fully%20local-2ea44f)](#why-ectype)
 
-[Quickstart](#quickstart) · [Features](#features) · [Uses](#what-people-use-it-for) ·
-[Guide](docs/guide/README.md) ·
-[Format spec](docs/format/README.md)
+[Quickstart](#quickstart) · [Features](#features) · [Uses](#what-people-use-it-for) · [Guide](docs/guide/README.md) · [Format spec](docs/format/README.md)
 
 </div>
 
@@ -133,7 +143,8 @@ with every output shown.
   record, an order number on its lines) come out as **fresh keys** with the source's repeat
   structure.
 - A built-in **attack suite**: membership inference, distance-to-closest-record and attribute
-  inference, gated against null distributions.
+  inference, gated against null distributions. Each is a screen with a stated detection limit:
+  it shows a problem it can see, and is not proof that none exists.
 - DP building blocks (analytic Gaussian mechanism) with a privacy-budget accountant.
 
 </td>
@@ -243,19 +254,20 @@ defaults, every score taken on held-out real rows that no method saw.
 
 | Method | Classifier AUC (0.5 = cannot tell from real) | Mean rank | Quality | Utility kept | Worst-case membership AUC | Median fit |
 | --- | --- | --- | --- | --- | --- | --- |
-| Sequential trees (CART) | 0.596 | 1.0 | 0.980 | 98.3% | 0.533 | 2 s, CPU |
-| **Ectype (chain model)** | **0.700** | **2.6** | **0.975** | **97.8%** | **0.508** | **10 s, CPU** |
-| Diffusion (Synthcity TabDDPM) | 0.744 | 3.4 | 0.908 | 97.3% | 0.505 | 6.4 min, GPU |
-| Deep autoregressive (MOSTLY AI SDK) | 0.790 | 3.7 | 0.966 | 96.3% | 0.507 | 2.3 min, GPU |
+| Sequential trees (CART) | 0.596 | 1.1 | 0.980 | 98.3% | 0.533 | 2 s, CPU |
+| **Ectype (chain model)** | **0.671** | **2.1** | **0.975** | **97.8%** | **0.505** | **10 s, CPU** |
+| Diffusion (Synthcity TabDDPM) | 0.744 | 3.6 | 0.908 | 97.3% | 0.505 | 6.4 min, GPU |
+| Deep autoregressive (MOSTLY AI SDK) | 0.790 | 3.9 | 0.966 | 96.3% | 0.507 | 2.3 min, GPU |
 | Adversarial random forest (ARF) | 0.941 | 6.8 | 0.922 | 97.0% | 0.517 | 3.9 min, CPU |
-| VAE (SDV TVAE) | 0.975 | 8.0 | 0.896 | 89.9% | 0.505 | 2.9 min, GPU |
+| VAE (SDV TVAE) | 0.975 | 8.1 | 0.896 | 89.9% | 0.505 | 2.9 min, GPU |
 | GAN (SDV CTGAN) | 0.976 | 8.1 | 0.882 | 88.5% | 0.505 | 6.5 min, GPU |
 | Gaussian copula (SDV) | 0.994 | 9.3 | 0.869 | 86.8% | 0.506 | 6 s, CPU |
 
 - **Second of ten methods** at passing for real data, and ahead of every deep-learning model
   tested.
 - **97.8% of real-data predictive score kept** by models trained on Ectype's rows (median).
-- **Membership-inference attacks score at chance:** at most 0.508 on any dataset. Sequential
+- **Membership-inference attacks score at chance:** at most 0.505 on any dataset, measured
+  with a distance-based attack against held-out rows. Sequential
   trees rank first on fidelity by emitting values sampled from real rows, and they have the
   highest worst-case membership score of any method (0.533).
 - **Beyond the benchmark:** run on 29 further public government, health and finance tables, from
@@ -310,8 +322,8 @@ Python API reference. A test executes every example in the guide.
 
 ## Status
 
-Version 0.1.1, covered by 2,758 automated tests, including one that
-runs every example in the user guide. The fingerprint format is `0.4.0`, versioned separately
+Version 0.2.0, covered by 3,383 automated tests, including one that
+runs every example in the user guide. The fingerprint format is `0.5.0`, versioned separately
 from the package: a newer engine reads every fingerprint written by an older one of the same
 major format version, and the repository keeps a saved fingerprint of each released format
 that every test run loads. [Versions and compatibility](docs/guide/20-versions-and-compatibility.md)

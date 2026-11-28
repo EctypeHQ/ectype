@@ -23,6 +23,7 @@ from ectype.generation.generator import Generator
 from ectype.profiler import Profiler
 from ectype.profiling.pseudonym import (
     EMAIL_DOMAIN,
+    pool_size,
     pseudonymise,
     repeat_share,
     token_style,
@@ -109,7 +110,15 @@ def test_indexed_tokens_number_kept_levels_first_and_in_no_order_of_the_data():
     numbers = {v: int(t.rsplit("_", 1)[1]) for v, t in m.items()}
     # levels the model keeps get 1..K: the generated tokens do not show how many rare ones exist
     assert sorted(numbers[v] for v in kept) == list(range(1, len(kept) + 1))
-    assert min(numbers[v] for v in m if v not in kept) == len(kept) + 1
+    # the rare levels come after the numbers left free for the stand-ins of pooled rows
+    # (ADR-0019), whose count depends on the pooled rows only
+    pooled = sum(c for c in counts.values() if c < STANDARD.min_category_support)
+    free = pool_size(pooled, STANDARD.min_category_support)
+    assert min(numbers[v] for v in m if v not in kept) == len(kept) + free + 1
+    pooled_only, _, _ = pseudonymise(df, [_column("company_name")], STANDARD, seed=3,
+                                     rare_stand_ins="pool")
+    m_pool = _mapping(df["company_name"], pooled_only["company_name"])
+    assert min(int(m_pool[v].rsplit("_", 1)[1]) for v in m if v not in kept) == len(kept) + 1
     # the numbering follows neither the frequency rank nor the alphabetical order
     by_count = sorted(kept, key=lambda v: (-counts[v], v))
     rank = np.array([numbers[v] for v in by_count], dtype=float)
@@ -439,8 +448,8 @@ def _edit_manifest(src, dst, edit):
     return dst
 
 
-def test_format_version_is_0_4():
-    assert FORMAT_VERSION == "0.4.0"
+def test_format_version_is_0_5():
+    assert FORMAT_VERSION == "0.5.0"
 
 
 def test_a_0_3_file_loads_and_generates_the_same(tmp_path):
@@ -462,11 +471,15 @@ def test_a_0_3_file_loads_and_generates_the_same(tmp_path):
 
 def test_a_0_3_manifest_cannot_carry_the_pseudonym_role(tmp_path):
     fp = Profiler(seed=0).fit(_table())
-    assert fp.manifest.fingerprint_version == "0.4.0"
+    assert fp.manifest.fingerprint_version == "0.5.0"
     src = fp.save(tmp_path / "x.dfp")
+    # (without the stand-ins and requires of format 0.5, which a 0.3 manifest may not carry)
     bad = _edit_manifest(src, tmp_path / "bad.dfp",
-                         lambda m: m.__setitem__("fingerprint_version", "0.3.0"))
-    with pytest.raises(FingerprintError, match=r"requires fingerprint_version >= 0\.4"):
+                         lambda m: (m.__setitem__("fingerprint_version", "0.3.0"),
+                                    m["model"].pop("stand_ins", None),
+                                    m.pop("requires", None)))
+    with pytest.raises(FingerprintError, match=r"'pseudonym' column role .* requires "
+                                               r"fingerprint_version >= 0\.4"):
         Fingerprint.load(bad)
     dumped = fp.manifest.model_dump(mode="json")
     with pytest.raises(ValueError, match="requires fingerprint_version"):

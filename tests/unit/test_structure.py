@@ -464,8 +464,8 @@ def _edit_manifest(src, dst, edit):
     return _write(dst, files)
 
 
-def test_format_version_is_0_4():
-    assert FORMAT_VERSION == "0.4.0"
+def test_format_version_is_0_5():
+    assert FORMAT_VERSION == "0.5.0"
 
 
 def test_a_0_2_file_loads_with_no_transforms(tmp_path):

@@ -25,7 +25,9 @@
 8. validates the calendars (``model.calendars``, format 0.4, ADR-0012): the weekly pattern of
    date columns, restored on the decoded rows after the transforms and orderings
    (``Plan.calendars``, in the order they run). A calendar with a method or period this
-   engine does not know is a :class:`FingerprintError`;
+   engine does not know is a :class:`FingerprintError`. The time-of-day specs
+   (``model.intraday``, ADR-0018) are validated the same way and run right after the
+   calendars (``Plan.intraday``);
 9. validates the entity groups (``model.entities``, format 0.4, ADR-0013) and loads their
    tables (``Plan.entities``, in the order they run): the key and the attributes are decoded
    columns, and after decoding (and after the calendars) an attribute of a row is replaced by
@@ -40,6 +42,11 @@
     appear in the output, like the latent of a difference), the total of a ``sum`` from its
     parts, after the calendars and before the entity groups (``Plan.sums``). A sum with a
     mode or rounding this engine does not know is a :class:`FingerprintError`.
+12. validates the coordinate pairs (``model.coordinates``, ADR-0017) and loads their cells
+    (``Plan.coordinates``): each pair's hidden place is an encoded feature that never appears
+    in the output, and right after decoding, before the transforms, it becomes the pair's two
+    columns. A pair with a method or kind this engine does not know is a
+    :class:`FingerprintError`.
 
 Enforcement semantics (recorded per constraint in ``Plan.enforcement``):
 
@@ -77,17 +84,24 @@ from ectype.fingerprint.schema import (
     CalendarSpec,
     ColumnSchema,
     ConstraintSpec,
+    IntradaySpec,
     ModelSpec,
     OrderingSpec,
     SumSpec,
     TransformSpec,
 )
+from ectype.io.values import DATE_NUMBER_PATTERN, is_date_number_column
 from ectype.profiling.calendar import check_calendars
+from ectype.profiling.coordinates import CoordinateTable, check_coordinates, place_schema
+from ectype.profiling.coordinates import array_refs as coordinate_refs
+from ectype.profiling.coordinates import load_tables as load_coordinates
 from ectype.profiling.entity import EntityTable, array_refs, check_entities, load_tables
+from ectype.profiling.intraday import check_intraday
 from ectype.profiling.reference import check_references
 from ectype.profiling.structure import (
     check_orderings,
     check_transforms,
+    has_latent,
     latent_schema,
     order_steps,
     order_transforms,
@@ -161,6 +175,8 @@ class Plan:
     steps: list[TransformSpec | OrderingSpec] = field(default_factory=list)
     #: weekly patterns restored on the decoded rows after the steps, in the order they run
     calendars: list[CalendarSpec] = field(default_factory=list)
+    #: time of day of timestamp columns, restored after the calendars (ADR-0018)
+    intraday: list[IntradaySpec] = field(default_factory=list)
     #: entity groups with their tables, in the order they run after decoding (format 0.4)
     entities: list[EntityTable] = field(default_factory=list)
     #: surrogate-key specs of the ``reference`` columns (format 0.4)
@@ -168,6 +184,11 @@ class Plan:
     #: totals and parts computed last, in the order they run (format 0.4, ADR-0014); the
     #: schemas of their hidden shares are in ``latent_schemas``
     sums: list[SumSpec] = field(default_factory=list)
+    #: coordinate pairs with their cells (ADR-0017), decoded first; the schemas of their
+    #: hidden places are in ``latent_schemas``
+    coordinates: list[CoordinateTable] = field(default_factory=list)
+    #: pools of fresh stand-ins for the pooled rows of pseudonymised columns (ADR-0019)
+    stand_ins: dict[str, ModelSpec] = field(default_factory=dict)
 
     @property
     def hidden_columns(self) -> list[str]:
@@ -179,6 +200,7 @@ class Plan:
         """Source columns produced by decoding: encoded features (without the hidden latents)
         plus the transform targets and the columns the sums compute."""
         out = [c for c in self.feature_columns if c not in self.latent_schemas]
+        out += [c for t in self.coordinates for c in (t.spec.latitude, t.spec.longitude)]
         out += [t.target for t in self.transforms if t.target not in out]
         return out + [c for c in computed_columns(self.sums) if c not in out]
 
@@ -213,12 +235,17 @@ class Plan:
                            "method": o.method} for o in self.orderings],
             "calendars": [{"column": c.column, "anchors": list(c.anchors),
                            "moves": bool(c.kernel)} for c in self.calendars],
+            "intraday": [{"column": c.column, "anchors": list(c.anchors),
+                          "step": c.step, "maps": bool(c.model)} for c in self.intraday],
             "entities": [{"key": g.key, "attributes": [a.column for a in g.attributes],
                           "anchor": g.anchor.column if g.anchor is not None else None}
                          for g in self.entities],
             "references": {c: s.kind for c, s in self.references.items()},
             "sums": [{"mode": x.mode, "total": x.total if x.total is not None else x.constant,
                       "parts": list(x.parts)} for x in self.sums],
+            "coordinates": [{"columns": [t.spec.latitude, t.spec.longitude],
+                             "kind": t.spec.kind, "cells": int(t.cells.share.size)}
+                            for t in self.coordinates],
             "constraints": self.enforcement,
             "output_columns": list(self.output_columns),
             "notes": list(self.notes),
@@ -271,8 +298,10 @@ def _validate_kinds(fp: Fingerprint) -> None:
 def _all_array_refs(fp: Fingerprint) -> list[str]:
     m = fp.manifest.model
     specs = [*m.marginals.values(), *m.encodings.values(), *m.missingness.values(),
-             *m.identifiers.values()] + ([m.joint] if m.joint is not None else [])
-    return [ref for s in specs for ref in s.arrays.values()] + array_refs(m.entities)
+             *m.identifiers.values(), *m.stand_ins.values()] + (
+                 [m.joint] if m.joint is not None else [])
+    return ([ref for s in specs for ref in s.arrays.values()] + array_refs(m.entities)
+            + coordinate_refs(m.coordinates))
 
 
 def _output_schema(col: ColumnSchema) -> ColumnSchema:
@@ -392,8 +421,8 @@ def compile_plan(fp: Fingerprint) -> Plan:
     for t in transforms:
         if t.target in excluded:
             problems.append(f"transform target {t.target!r} is an excluded column")
-        if t.kind == "difference":
-            lat = latent_schema(t)
+        if has_latent(t):
+            lat = latent_schema(t, schemas)
             latents[lat.name] = lat
             if lat.name not in model.encodings or lat.name not in model.marginals:
                 problems.append(f"transform for {t.target!r}: its latent {lat.name!r} has no "
@@ -416,7 +445,7 @@ def compile_plan(fp: Fingerprint) -> Plan:
                                 f"model does not generate it)")
         latents.update(shares)
         redrawn = {o.target for o in model.orderings}
-        moved = {c.column for c in model.calendars}
+        moved = {c.column for c in model.calendars} | {c.column for c in model.intraday}
         scaled = scaled_columns(sums)
         for c in scaled:
             if c not in model.encodings or c not in model.marginals:
@@ -436,6 +465,31 @@ def compile_plan(fp: Fingerprint) -> Plan:
             if used:
                 problems.append(f"column {c!r} is computed by a sum, after the transforms and "
                                 f"orderings run: it cannot be an input of {used}")
+    # -- coordinate pairs: decoded first; their hidden places are encoded features --------
+    pairs = list(model.coordinates)
+    paired: list[str] = []
+    if not problems and pairs:
+        problems += check_coordinates(pairs, schemas)
+        for pair in pairs:
+            latents[pair.latent] = place_schema(pair)
+            if pair.latent not in model.encodings or pair.latent not in model.marginals:
+                problems.append(f"coordinate pair {pair.latitude!r}: its place {pair.latent!r} has "
+                                f"no marginal and encoding (the model does not generate it)")
+            for c in (pair.latitude, pair.longitude):
+                paired.append(c)
+                if c in excluded:
+                    problems.append(f"coordinate column {c!r} is an excluded column")
+                if c in model.encodings or c in model.marginals:
+                    problems.append(f"coordinate column {c!r} also has a marginal or encoding; "
+                                    f"it must be produced by its pair only")
+        made = {*(t.target for t in transforms), *(o.target for o in model.orderings),
+                *(c.column for c in model.calendars), *computed_columns(model.sums),
+                *scaled_columns(model.sums), *(d.column for d in model.derived),
+                *(a.column for g in model.entities for a in g.attributes)}
+        for c in paired:
+            if c in made:
+                problems.append(f"coordinate column {c!r} is produced by its pair and cannot "
+                                f"also be computed, redrawn or looked up")
     orphans = [c for c in model.encodings if c not in schemas and c not in latents]
     if orphans and not problems:
         problems.append(f"encoded column(s) {orphans} are neither source columns nor the "
@@ -457,8 +511,9 @@ def compile_plan(fp: Fingerprint) -> Plan:
                                          if c.role != Role.EXCLUDED]
     # encoded features in source order, each latent where its target sits
     latent_of = {t.target: str(t.params["latent"]) for t in transforms
-                 if t.kind == "difference"}
+                 if has_latent(t)}
     latent_of.update({part: latent for x in sums for latent, part in zip(x.latents, x.parts)})
+    latent_of.update({pair.latitude: pair.latent for pair in pairs})
     features: list[str] = []
     for col_schema in manifest.columns:
         name = col_schema.name
@@ -472,7 +527,7 @@ def compile_plan(fp: Fingerprint) -> Plan:
     if len(derived_specs) != len(model.derived):
         raise ConstraintError("a derived column is declared more than once")
     produced: dict[str, str] = {}
-    for kind, cols in (("feature", [f for f in features if f not in latents]),
+    for kind, cols in (("feature", [f for f in features if f not in latents] + paired),
                        ("transform", list(targets)), ("sum", summed),
                        ("identifier", list(model.identifiers)),
                        ("constant", list(model.constants)), ("derived", list(derived_specs))):
@@ -494,9 +549,20 @@ def compile_plan(fp: Fingerprint) -> Plan:
                 f"the orderings run (bounds must be modeled features or transform targets)")
     problems = check_calendars(model.calendars, schemas, [
         c for c, kind in produced.items() if kind in ("feature", "transform")])
+    problems += check_intraday(model.intraday, schemas, [
+        c for c, kind in produced.items() if kind in ("feature", "transform")])
     problems += check_entities(model.entities, schemas, [
         c for c, kind in produced.items() if kind in ("feature", "transform")])
     problems += check_references(model.references, schemas)
+    if model.stand_ins:
+        from ectype.generation.stand_ins import check_stand_ins
+        problems += check_stand_ins(
+            model.stand_ins, {c for c, sc in schemas.items() if sc.role == Role.PSEUDONYM},
+            fp.arrays)
+        for c in model.stand_ins:
+            if produced.get(c) != "feature":
+                problems.append(f"stand-ins {c!r}: the column is not decoded from the model "
+                                f"(only a modeled column has pooled rows)")
     for c in model.references:
         if produced.get(c) != "feature":
             problems.append(f"reference {c!r}: the column has no marginal and encoding (the "
@@ -505,9 +571,20 @@ def compile_plan(fp: Fingerprint) -> Plan:
         if col_schema.role == Role.REFERENCE and col_schema.name not in model.references:
             problems.append(f"reference column {col_schema.name!r} has no entry in "
                             f"model.references")
+    # -- dates written as whole numbers (ADR-0022): the schema and the section agree -----
+    numbered = {c.name for c in schemas.values() if is_date_number_column(c)}
+    listed = set(model.date_numbers)
+    for c in sorted(listed - numbered):
+        problems.append(f"model.date_numbers lists {c!r}, which is not a date column written "
+                        f"as whole numbers (pattern {DATE_NUMBER_PATTERN!r} on a numeric "
+                        f"source type)")
+    for c in sorted(numbered - listed):
+        problems.append(f"column {c!r} is a date written as whole numbers but is not listed "
+                        f"in model.date_numbers")
     if problems:
         raise FingerprintError("fingerprint cannot be compiled: " + "; ".join(problems))
-    entities = load_tables(model.entities, fp.arrays)
+    entities = load_tables(model.entities, fp.arrays, schemas)
+    coordinates = load_coordinates(pairs, fp.arrays)
     for x in sums:
         needed = ([x.total] if x.total is not None else []) + list(x.parts)
         bad = [c for c in needed if produced.get(c) not in ("feature", "transform", "sum")]
@@ -576,7 +653,7 @@ def compile_plan(fp: Fingerprint) -> Plan:
     measured: list[ConstraintSpec] = []
     seen_ids: set[str] = set()
     # difference targets are sampled (through their latent); identity targets are derived
-    sampled = features + [t.target for t in transforms if t.kind == "difference"]
+    sampled = features + [t.target for t in transforms if has_latent(t)]
     sampled_numeric = {c for c in sampled if c in check_schemas and
                        check_schemas[c].logical_type in
                        (LogicalType.CONTINUOUS, LogicalType.DISCRETE)}
@@ -668,9 +745,12 @@ def compile_plan(fp: Fingerprint) -> Plan:
         orderings=orderings,
         steps=order_steps(transforms, orderings),
         calendars=list(model.calendars),
+        intraday=list(model.intraday),
         entities=entities,
         references=dict(model.references),
         sums=sums,
+        coordinates=coordinates,
+        stand_ins=dict(model.stand_ins),
     )
 
 

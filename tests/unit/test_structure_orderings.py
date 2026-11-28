@@ -470,7 +470,7 @@ def _edit_manifest(src, dst, edit):
 def test_round_trip_through_the_container(tmp_path, fp, signed):
     for name, f in (("ordering", fp), ("signed", signed)):
         loaded = Fingerprint.load(f.save(tmp_path / f"{name}.dfp"))
-        assert loaded.manifest.fingerprint_version == "0.4.0"
+        assert loaded.manifest.fingerprint_version == "0.5.0"
         assert loaded.manifest.model.orderings == f.manifest.model.orderings
         assert loaded.manifest.model.transforms == f.manifest.model.transforms
         assert loaded.content_hash() == f.content_hash()

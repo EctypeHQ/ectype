@@ -247,12 +247,20 @@ def test_tokens_are_consistent_across_the_group(fp, synthetic):
     per = kept.group_by(KEY).agg([pl.col(c).n_unique() for c in CONTRACTOR[1:]])
     for column in CONTRACTOR[1:]:
         assert per[column].max() == 1, column
-    # a pooled company has the phone and the contact of pooled companies: nearly always the
-    # pooled token (the exception is a small firm on its sister company's number)
-    pooled = synthetic.filter(pl.col(KEY) == "__other__")
+    # a pooled company is written as a fresh stand-in (ADR-0019) and keeps one phone, contact
+    # and address on every row, none of them a kept token (the exception, as in the source, is
+    # a small firm on its sister company's number)
+    stored = set(fp.arrays.get(fp.manifest.model.marginals[KEY].arrays["labels"]).tolist())
+    pooled = synthetic.filter(pl.col(KEY).is_not_null() & ~pl.col(KEY).is_in(sorted(stored)))
     assert pooled.height > 0.05 * N
+    assert float((synthetic[KEY] == "__other__").mean()) == 0.0
+    per = pooled.group_by(KEY).agg([pl.col(c).n_unique() for c in CONTRACTOR[1:]])
+    for column in CONTRACTOR[1:]:
+        assert per[column].max() == 1, column
     for column in ("contractor_phone", "contractor_name", "contractor_address1"):
-        assert (pooled[column] == "__other__").mean() > 0.97, column
+        kept_c = set(fp.arrays.get(fp.manifest.model.marginals[column].arrays["labels"])
+                     .tolist())
+        assert (~pooled[column].is_in(sorted(kept_c))).mean() > 0.97, column
 
 
 def test_no_real_name_phone_or_address_is_stored_or_generated(fp, source, synthetic, tmp_path):

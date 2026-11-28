@@ -224,7 +224,8 @@ def test_mean_multiplier_on_the_wrong_side_of_the_base_raises(fp):
     with pytest.raises(ScenarioError) as exc:
         mutate(fp, mean_multiplier={"end": 0.5}, n_sample=N_SAMPLE)
     msg = str(exc.value)
-    assert "cannot go below the mean of 'start'" in msg and "multiplier must stay above" in msg
+    assert "cannot go below the mean of 'start'" in msg and "--mean-multiplier start=0.5" in msg
+    assert exc.value.details["limit_multiplier"] < 1.0
     # close enough to the base, shrinking works and keeps the ordering
     r = mutate(fp, mean_multiplier={"end": 0.95}, n_sample=N_SAMPLE)
     assert r.checks["mean_multiplier[end]"]["within_tolerance"]
@@ -245,7 +246,7 @@ def test_scale_on_a_target():
     assert float(b["end"].mean()) == pytest.approx(float(a["end"].mean()), abs=0.05)
     assert b["start"].equals(a["start"]) and (b["start"] <= b["end"]).all()
     # the base alone contributes a floor ...
-    with pytest.raises(ScenarioError, match="standard deviation cannot go below"):
+    with pytest.raises(ScenarioError, match="standard deviation cannot go that low"):
         mutate(narrow, scale={"end": 0.1}, n_sample=N_SAMPLE)
     # ... and widening about the mean would need negative gaps
     with pytest.raises(ScenarioError, match="negative gap"):

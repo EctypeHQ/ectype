@@ -126,7 +126,15 @@ from pydantic import ValidationError
 from ectype.errors import ProfilingError
 from ectype.fingerprint.disclosure import clip_bounds, resolve_policy
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec
-from ectype.io.values import category_labels
+from ectype.io.values import (
+    DATE_NUMBER_PATTERN,
+    STYLE_SEPARATOR,
+    ZERO_DECADE,
+    category_labels,
+    date_number_days,
+    decade_of,
+    numeric_rule,
+)
 from ectype.profiling.personal import ATTRIBUTE_TOKENS, PersonalHint, detect_personal, name_tokens
 from ectype.profiling.pseudonym import repeat_share, supports_pseudonym
 from ectype.profiling.reference import supports_reference
@@ -154,6 +162,9 @@ __all__ = [
     "NUMERIC_PATTERNS",
     "NUMERIC_NA_TOKENS",
     "parse_numeric_strings",
+    "DATE_NUMBER_PATTERN",
+    "is_date_number",
+    "date_number_days",
 ]
 
 # ---------------------------------------------------------------------------------------------
@@ -672,6 +683,12 @@ def _numeric(s: pl.Series, sample: pl.Series, base: dict[str, Any], k: int, nn: 
     v = _numeric_values(s)
     finite = v[np.isfinite(v)]
     integral = _is_integer_dtype(s.dtype) or bool(np.all(finite == np.round(finite)))
+    if integral and is_date_number(finite):
+        days = date_number_days(finite)
+        lo, hi = _bounds(days, policy)
+        return ColumnSchema(**base, logical_type=LogicalType.DATETIME, min_value=lo,
+                            max_value=hi, datetime_unit="d", is_date=True,
+                            pattern=DATE_NUMBER_PATTERN, notes=[DATE_NUMBER_NOTE])
     lo, hi = _bounds(v, policy)
 
     if not integral:
@@ -716,6 +733,36 @@ def _numeric(s: pl.Series, sample: pl.Series, base: dict[str, Any], k: int, nn: 
         conf = min(conf, 0.6)
     return ColumnSchema(**base, logical_type=LogicalType.DISCRETE, integer_valued=True,
                         decimals=0, min_value=lo, max_value=hi, confidence=conf, notes=notes)
+
+
+#: a whole-number column in which every value writes a calendar date as ``YYYYMMDD``
+#: (ADR-0022, ``io.values.DATE_NUMBER_PATTERN``) is a date: modeled as one and written back as
+#: a number of that form
+DATE_NUMBER_NOTE = ("a date written as a whole number (YYYYMMDD): modeled as a date and "
+                    "written back as a number of that form, so every generated value is a "
+                    "valid date (ADR-0022)")
+#: ... with at least this many distinct values, over at least DATE_NUMBER_MIN_MONTHS months
+#: (a value of a smooth integer column in this range is a valid date about 4 times in 100,
+#: so 30 distinct valid ones do not happen by chance)
+DATE_NUMBER_MIN_DISTINCT = 30
+DATE_NUMBER_MIN_MONTHS = 2
+DATE_NUMBER_YEARS = (1800, 2200)
+
+
+def is_date_number(values: np.ndarray) -> bool:
+    """Whether every finite value is a valid calendar date written as ``YYYYMMDD`` (years
+    1800 to 2200), with at least ``DATE_NUMBER_MIN_DISTINCT`` distinct values over at least
+    ``DATE_NUMBER_MIN_MONTHS`` months."""
+    v = np.asarray(values, dtype=np.float64)
+    v = v[np.isfinite(v)]
+    lo, hi = DATE_NUMBER_YEARS
+    if (v.size == 0 or np.any(v != np.rint(v)) or v.min() < lo * 10_000 + 101
+            or v.max() > hi * 10_000 + 1231):
+        return False
+    u = np.unique(v).astype(np.int64)
+    if u.size < DATE_NUMBER_MIN_DISTINCT or np.unique(u // 100).size < DATE_NUMBER_MIN_MONTHS:
+        return False
+    return bool(np.all(np.isfinite(date_number_days(u.astype(np.float64)))))
 
 
 def _zip_like_integers(name: str, finite: np.ndarray) -> bool:
@@ -810,7 +857,7 @@ def parse_numeric_strings(s: pl.Series, pattern: str | None = NUMERIC_PARSE) -> 
     not parse becomes null.
     """
     t = s.cast(pl.String).str.strip_chars()
-    if pattern == NUMERIC_PARSE_PERCENT:
+    if numeric_rule(pattern) == NUMERIC_PARSE_PERCENT:
         t = t.str.strip_suffix("%").str.strip_chars()
     na = t.str.to_lowercase().is_in(list(NUMERIC_NA_TOKENS))
     t = pl.select(pl.when(na).then(None).otherwise(t).alias(s.name)).to_series()
@@ -849,7 +896,87 @@ def _numeric_string(s: pl.Series, sample: pl.Series, base: dict[str, Any],
     note = (f"numeric strings parsed as numbers (rule {pattern!r}: whitespace stripped, "
             f"NA tokens {sorted(NUMERIC_NA_TOKENS)} are missing"
             + (", '%' suffix removed" if pct else "") + ")")
-    return col.model_copy(update={"pattern": pattern, "notes": [note, *col.notes]})
+    notes = [note, *col.notes]
+    if not pct and col.logical_type in (LogicalType.CONTINUOUS, LogicalType.DISCRETE):
+        style, style_note = written_form(s, full, policy)
+        if style:
+            pattern = pattern + style
+            notes.append(style_note)
+    return col.model_copy(update={"pattern": pattern, "notes": notes})
+
+
+#: a decade of magnitude gets a written number of decimals of its own when at least
+#: ``max(min_category_support, 5)`` rows lie in it and every one is written with that number
+WRITTEN_MIN_ROWS = 5
+
+
+def written_form(raw: pl.Series, parsed: pl.Series, policy: DisclosurePolicySpec
+                 ) -> tuple[str, str]:
+    """The written form of numbers kept as text (ADR-0022), as a pattern suffix
+    (``io.values.numeric_style``) and a note; ``("", "")`` when there is nothing to keep.
+
+    - **width**: every non-null string has the same length and is padded with spaces on one
+      side only (right-aligned or left-aligned numbers of a fixed-width file);
+    - **decimals by decade**: in each decade of magnitude held by at least
+      ``max(min_category_support, 5)`` rows, the number of decimals every row of that decade
+      is written with (counts written as ``123456`` beside rates written as ``4.0``); kept only
+      when the decades differ, and never for numbers in scientific notation;
+    - **missing values**: the NA token (from ``NUMERIC_NA_TOKENS``, a fixed list) when every
+      missing value is written with the same one.
+
+    Nothing here is a value: a length every row shares, a count of decimals per decade of at
+    least ``min_category_support`` rows, a token of a fixed list."""
+    text = raw.cast(pl.String)
+    ok = text.is_not_null().to_numpy()
+    if not ok.any():
+        return "", ""
+    t = text.filter(pl.Series(ok))
+    parts: list[str] = []
+    said: list[str] = []
+    lengths = t.str.len_chars()
+    stripped = t.str.strip_chars()
+    if lengths.n_unique() == 1 and int(cast(int, lengths.max())) > 1:
+        w = int(cast(int, lengths.max()))
+        right = bool((t.str.strip_chars_end() == t).all())      # padded on the left only
+        left = bool((t.str.strip_chars_start() == t).all())     # padded on the right only
+        if (stripped.str.len_chars() < w).any() and (right != left):
+            parts.append(f"w={w if right else -w}")
+            said.append(f"{'right' if right else 'left'}-aligned to {w} characters")
+    num = parsed.filter(pl.Series(ok)).to_numpy().astype(np.float64)
+    good = np.isfinite(num)
+    plain = stripped.str.contains(r"^[+-]?[0-9]*\.?[0-9]*$").to_numpy()
+    use = good & plain
+    m = max(int(policy.min_category_support), WRITTEN_MIN_ROWS)
+    if use.sum() >= m and bool(plain[good].all()):
+        dec = (stripped.filter(pl.Series(use)).str.extract(r"\.([0-9]*)$")
+               .str.len_chars().fill_null(0).to_numpy())
+        band = decade_of(num[use])
+        found: dict[int, int] = {}
+        for b in np.unique(band):
+            d = dec[band == b]
+            if d.size >= m and np.all(d == d[0]):
+                found[int(b)] = int(d[0])
+        if len(set(found.values())) > 1:
+            parts.append("d=" + ",".join(f"{b}:{d}" for b, d in sorted(found.items())))
+            said.append("decimals by magnitude (" + ", ".join(
+                f"{'zero' if b == ZERO_DECADE else f'from {_decade_text(b)}'}: {d}"
+                for b, d in sorted(found.items())) + ")")
+    missing = stripped.filter(pl.Series(~good))
+    tokens = missing.unique().to_list()
+    if (missing.len() > 0 and len(tokens) == 1 and tokens[0].lower() in NUMERIC_NA_TOKENS
+            and STYLE_SEPARATOR not in tokens[0]):
+        parts.append(f"na={tokens[0]}")
+        said.append(f"missing values written as {tokens[0]!r}" if tokens[0]
+                    else "missing values written as empty text")
+    if not parts:
+        return "", ""
+    return (STYLE_SEPARATOR + STYLE_SEPARATOR.join(parts),
+            "numbers kept as text are written as in the source: " + "; ".join(said)
+            + " (ADR-0022)")
+
+
+def _decade_text(b: int) -> str:
+    return f"{10.0 ** b:g}"
 
 
 def _fixed_width_code(smp: pl.Series, hint: bool) -> bool:
