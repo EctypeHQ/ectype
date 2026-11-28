@@ -3,7 +3,9 @@
 * Guide page 04's "Profiler options" table lists every parameter of ``Profiler`` (and no other),
   with its default as the code has it.
 * Every usage block of guide page 14 (``ectype profile`` and the other commands) is the real
-  ``--help`` output at the width the page uses (``COLUMNS=99``).
+  ``--help`` output. The comparison leaves out what ``argparse`` lays out differently from one
+  Python version to the next: the width of the first column (and with it where lines wrap),
+  and ``-o OUTPUT, --output OUTPUT`` against ``-o, --output OUTPUT``.
 """
 
 from __future__ import annotations
@@ -92,6 +94,24 @@ def _doc_blocks() -> list[tuple[list[str], str]]:
 
 BLOCKS = _doc_blocks()
 
+#: ``-o OUTPUT, --output OUTPUT``, as Python before 3.13 writes an option that takes a value
+_REPEATED_VALUE = re.compile(r"(?<![\w-])(-\w) (\S+), (--[\w-]+) \2(?!\S)")
+
+
+def _without_layout(text: str) -> str:
+    """Help text with the value of an option named once and all white space removed."""
+    return "".join(_REPEATED_VALUE.sub(r"\1, \3 \2", text).split())
+
+
+def test_the_help_comparison_ignores_layout_and_nothing_else():
+    old = ("  -o OUTPUT, --output OUTPUT\n"
+           "                        write post-\n"
+           "                        processed rows\n")
+    new = "  -o, --output OUTPUT   write post-processed rows\n"
+    assert _without_layout(old) == _without_layout(new)
+    assert _without_layout(old) != _without_layout(new.replace("rows", "tables"))
+    assert _without_layout("  --seed SEED  the seed") == "--seedSEEDtheseed"
+
 
 def test_cli_reference_has_the_profile_block():
     assert ["profile"] in [w for w, _ in BLOCKS]
@@ -100,4 +120,4 @@ def test_cli_reference_has_the_profile_block():
 @pytest.mark.parametrize(("words", "block"), BLOCKS,
                          ids=[" ".join(w) or "ectype" for w, _ in BLOCKS])
 def test_cli_reference_usage_block_is_the_real_help(words, block, monkeypatch):
-    assert block == _help(words, monkeypatch)
+    assert _without_layout(block) == _without_layout(_help(words, monkeypatch))
