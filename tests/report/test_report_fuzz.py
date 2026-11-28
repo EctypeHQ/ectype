@@ -8,7 +8,7 @@ logical type is also set to an unknown string, the arrays and the diagnostics ar
 the format version is bumped.
 
 For every mutant :func:`check_view` must hold: the adapter returns a view, without raising,
-that converts to strict JSON, and the view renders to a complete page (all seven sections, no
+that converts to strict JSON, and the view renders to a complete page (all eight sections, no
 part replaced by an error sentence) that names every record the adapter could not interpret.
 A mutant that adds an unknown key at a level the adapter tracks, or sets an unknown kind or
 role, must be named in the view (by an unread record or as the raw string the view carries).
@@ -147,13 +147,14 @@ def mutants(manifest: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
         yield label, m
 
 
-SECTIONS = ("overview", "columns", "relationships", "structure", "privacy", "alerts", "reading")
+SECTIONS = ("overview", "quality", "columns", "relationships", "structure", "privacy", "alerts",
+            "reading")
 
 
 def check_view(view: v.ReportView, label: str) -> str:
     """What must hold for the view of every mutant; returns the view as JSON.
 
-    The view converts to strict JSON, and it renders to a complete page: all seven sections
+    The view converts to strict JSON, and it renders to a complete page: all eight sections
     are there, and everything the adapter could not interpret is named on the page."""
     assert isinstance(view, v.ReportView), label
     blob = json.dumps(view.to_dict(), allow_nan=False)

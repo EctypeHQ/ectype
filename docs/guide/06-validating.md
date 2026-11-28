@@ -47,7 +47,7 @@ Validation FAILED  fingerprint 0ded67a9ceef  policy=standard  rows=2000
   sealed       24/29 statistics within tolerance (82.8%); never used in tuning: these decide the result
                4 fail beyond sampling noise (sensitivity standard: false-discovery rate 0.05)
   holdout      51/57 statistics within tolerance (89.5%); real rows the fit never saw (information only)
-  calibration minus sealed: +9.5 points (a large gap: fitted to the tuning targets, not the data)
+  calibration minus sealed: +9.5 points (a large positive gap means fitted to the tuning targets, not the data)
   furthest outside tolerance:
     calibration  bivariate.correlation_ratio:plan|lifetime_spend  distance 0.08759, tolerance 0.05
     calibration  univariate.mean_std:lifetime_spend  distance 0.09781, tolerance 0.06086
@@ -365,7 +365,7 @@ Validation FAILED  fingerprint 4796a63d8b27  policy=standard  rows=2000
   calibration  19/26 statistics within tolerance (73.1%); used in tuning, so not part of the result
   sealed       15/29 statistics within tolerance (51.7%); never used in tuning: these decide the result
                14 fail beyond sampling noise (sensitivity standard: false-discovery rate 0.05)
-  calibration minus sealed: +21.4 points (a large gap: fitted to the tuning targets, not the data)
+  calibration minus sealed: +21.4 points (a large positive gap means fitted to the tuning targets, not the data)
   furthest outside tolerance:
     calibration  bivariate.correlation_ratio:plan|monthly_fee  distance 0.9279, tolerance 0.05
     calibration  bivariate.spearman:tenure_months|lifetime_spend  distance 0.8486, tolerance 0.05

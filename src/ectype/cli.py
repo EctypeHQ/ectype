@@ -795,6 +795,7 @@ def cmd_profile(args: argparse.Namespace) -> int:
         rare_stand_ins=args.rare_stand_ins, email_domains=args.email_domains,
         copies="off" if args.no_copies else "auto", temporal=temporal,
         suggest_temporal=not args.no_temporal_suggestions,
+        quality="auto" if args.quality else "off",
     )
     show = args.progress if args.progress is not None else _is_terminal(sys.stderr)
     printer = _ProgressPrinter(show)
@@ -848,7 +849,78 @@ def cmd_profile(args: argparse.Namespace) -> int:
         _out(f"    {s.what_for(f'{PROG} profile {src.name} -o OUT.dfp --temporal')}")
     for w in m.disclosure_diagnostics.warnings:
         _out(f"  warning: {w}")
+    q = fp.quality
+    if q is not None:
+        for line in q.summary(3).splitlines():
+            _out(f"  {line}")
+        if not q.stored:
+            _out(f"    {_not_stored_line(m.disclosure_policy.profile, src.name)}")
+        else:
+            if q.withheld:
+                _out(f"    {_withheld_line(q.withheld, q.min_count, src.name)}")
+            _out(f"    (the whole analysis: {PROG} quality {out}; the page: {PROG} report {out})")
     return EXIT_OK
+
+
+NO_RECORD = ("the fingerprint holds no quality analysis (it is stored only under the research "
+             "policy, and not with --no-quality or by an older engine)")
+
+
+def _not_stored_line(policy: str, data: str) -> str:
+    """Under standard and strict: the analysis stays with the data (ADR-0027, section 4)."""
+    return (f"(computed from the data; under the {policy} policy it is not stored in the "
+            f"fingerprint. See it again with {PROG} quality {data}, example rows with "
+            f"--details OUT.html)")
+
+
+def _withheld_line(k: int, m: int, data: str) -> str:
+    """What the fingerprint leaves out, for the owner at fit time (ADR-0027, section 4)."""
+    what = "finding" if k == 1 else "findings"
+    verb = "is" if k == 1 else "are"
+    return (f"{k} {what} on fewer than {m} rows {verb} not stored in the fingerprint; see "
+            f"them with {PROG} quality {data}")
+
+
+def _quality_text(q: Any) -> str:
+    """The whole stored analysis as text (``ectype inspect``, ``ectype quality``)."""
+    from ectype.quality import CANNOT
+
+    if getattr(q, "error", ""):
+        return ("Data quality\n  the analysis could not be completed when the fingerprint was "
+                f"fitted: {q.error}\n")
+    lines = ["Data quality", f"  {CANNOT}",
+             f"  rows checked: every row ({q.rows:,}) for the checks of single columns, "
+             f"duplicates and panels; {q.rows_checked.get('fit', q.rows):,} for the relations "
+             f"between columns"]
+    for p in q.pillars:
+        if p.score is None:
+            word = "not applicable" if p.status == "not_applicable" else "not measured"
+            lines.append(f"  {p.title}: {word} ({p.reason})")
+            # (a stated finding, such as a tendency, can exist where nothing is scored)
+            for f in p.findings:
+                lines.append(f"    . {f.text}  [{f.check}, stated]")
+            continue
+        lines.append(f"  {p.title}: {p.score}  (R={p.R:.4g}, C={p.C:.4g}, E={p.E:.4g}, "
+                     f"K={p.K})  {p.question}")
+        scored = [f for f in p.findings if f.scored]
+        stated = [f for f in p.findings if not f.scored]
+        for f in scored[:15]:
+            lines.append(f"    - {f.text}  [{f.check}, weight {f.weight:g}, "
+                         f"{f.points:.3g} points]")
+        if len(scored) > 15:
+            lines.append(f"    ... and {len(scored) - 15} more")
+        for f in stated[:8]:
+            lines.append(f"    . {f.text}  [{f.check}, stated]")
+        if len(stated) > 8:
+            lines.append(f"    . ... and {len(stated) - 8} more stated")
+        for word, status in (("not applicable", "not_applicable"), ("not run", "not_run")):
+            idle = [c for c in p.checks if c.status == status and c.reason]
+            if idle:
+                lines.append(f"    {word}: " + "; ".join(f"{c.check} ({c.reason})"
+                                                      for c in idle))
+    if q.findings_not_listed:
+        lines.append(f"  {q.findings_not_listed} findings that flag the least are not listed")
+    return "\n".join(lines) + "\n"
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
@@ -873,12 +945,75 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             f"{e.written_by or 'a newer version'} or later)",
         ]))
         raise
-    if args.format == "json":
-        _out(json.dumps(_public_manifest(fp), indent=2, ensure_ascii=False))
-    elif args.format == "yaml":
-        _out(to_yaml(_public_manifest(fp)))
+    q = fp.quality
+    if args.format in ("json", "yaml"):
+        doc = _public_manifest(fp)
+        if q is not None:
+            # (the data quality record, ADR-0027: kept with the fingerprint's diagnostics)
+            doc["quality"] = q.to_dict()
+        _out(json.dumps(doc, indent=2, ensure_ascii=False) if args.format == "json"
+             else to_yaml(doc))
     else:
         _out(_summary(fp))
+        if q is not None:
+            _out(_quality_text(q))
+        else:
+            _out(f"Data quality: {NO_RECORD}.")
+    return EXIT_OK
+
+
+def cmd_quality(args: argparse.Namespace) -> int:
+    """The data quality analysis of a fingerprint, or of a table (fitted in memory first);
+    with --details, a local page of examples read from the table (not for sharing)."""
+    from ectype.profiler import Profiler
+
+    src = _existing(args.input, "input")
+    fp: Any
+    data: Any = None
+    if src.suffix.lower() == ".dfp":
+        if args.details:
+            raise UsageError("--details reads the data again: give the table as INPUT and "
+                             "the fingerprint with --fingerprint")
+        fp = _load_fp(str(src))
+    else:
+        data = _read_table(src, "input")
+        policy = args.policy
+        seed = 0
+        if args.fingerprint:
+            # fitted again in memory with the fingerprint's policy and seed: the exact
+            # findings come from the data, never from the file
+            given = _load_fp(args.fingerprint)
+            policy = policy or given.manifest.disclosure_policy.profile
+            seed = int(given.manifest.provenance.fit_seed or 0)
+            if policy == "custom":
+                policy = given.manifest.disclosure_policy
+        fp = Profiler(policy=policy or "standard", seed=seed).fit(data)
+    q = fp.quality
+    if q is None:
+        raise UsageError(f"{NO_RECORD}; see it with {PROG} quality DATA")
+    if args.details:
+        from ectype.quality import details
+
+        page = details(data, fp, args.details)
+        _out(f"wrote {page} (it holds values from the data: keep it local, do not share it)")
+    if args.json:
+        Path(args.json).write_text(json.dumps(q.to_dict(), indent=2, ensure_ascii=False),
+                                   encoding="utf-8")
+        _out(f"wrote {args.json}")
+    if not q.stored:
+        _out("Computed from the data (exact counts); under this policy the analysis is not "
+             "stored in the fingerprint.")
+    _out(_quality_text(q))
+    if data is not None and q.stored and q.min_count > 1 and q.exact_findings:
+        stored = {(f.check, tuple(f.columns)) for f in q.findings}
+        _out("Computed from the data (exact counts; the fingerprint stores counts rounded to "
+             f"multiples of {q.min_count} and leaves out findings on fewer than "
+             f"{q.min_count} rows):")
+        for f in q.exact_findings:
+            if not f.scored and f.basis == "columns":
+                continue
+            mark = "" if (f.check, tuple(f.columns)) in stored else "  [not stored]"
+            _out(f"  - {f.text}{mark}")
     return EXIT_OK
 
 
@@ -1342,12 +1477,39 @@ def build_parser() -> argparse.ArgumentParser:
                    help="show the expected fit time and the step the fit is in, on standard "
                         "error, when the fit is expected to take more than 10 seconds "
                         "(default: only when standard error is a terminal)")
+    p.add_argument("--quality", action=argparse.BooleanOptionalAction, default=True,
+                   help="analyse the data quality of the table (six pillars scored from 0 to "
+                        "100, shown at every fit; stored in the fingerprint under research "
+                        "only; default: on); --no-quality skips it")
     p.set_defaults(func=cmd_profile)
 
     p = sub.add_parser("inspect", parents=[common], help="show a fingerprint's manifest")
     p.add_argument("fingerprint")
     p.add_argument("--format", choices=["yaml", "json", "summary"], default="summary")
     p.set_defaults(func=cmd_inspect)
+
+    p = sub.add_parser(
+        "quality", parents=[common], help="data quality analysis of a table, by pillar",
+        description="Print the data quality analysis of a table: six pillars "
+                    "(completeness, uniqueness, validity, consistency, timeliness, "
+                    "plausibility), each scored from 0 to 100 from the shares its checks flag, "
+                    "and the findings, most important first. Under standard and strict the "
+                    "analysis stays with the data (give the table as INPUT); under research "
+                    "it is stored in the fingerprint, and a .dfp shows it. With --details, "
+                    "read the table again and write a local page of example rows for each "
+                    "finding: it holds values from the data and is not for sharing.")
+    p.add_argument("input", metavar="INPUT",
+                   help="a fingerprint (.dfp), or a table (.csv, .parquet, ...) to analyse")
+    p.add_argument("--fingerprint", default=None, metavar="FP.dfp",
+                   help="with a table as INPUT: the fingerprint fitted to it (default: fit "
+                        "one in memory)")
+    p.add_argument("--details", default=None, metavar="OUT.html",
+                   help="write a local page of examples for each finding (needs the table)")
+    p.add_argument("--json", default=None, metavar="OUT.json",
+                   help="also write the analysis as JSON here")
+    p.add_argument("--policy", choices=["strict", "standard", "research"], default=None,
+                   help="disclosure policy of the fit, for a table without --fingerprint")
+    p.set_defaults(func=cmd_quality)
 
     p = sub.add_parser("constraints", parents=[common],
                        help="list suggested/confirmed constraints; confirm suggestions")

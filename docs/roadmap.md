@@ -38,6 +38,11 @@ What Ectype does today, what is coming next, and where it is heading. Updated wi
 - **Scenarios:** mutate, merge and interpolate; authoring a fingerprint from a specification.
 - **Scale:** DuckDB sources, out-of-core profiling sketches, and parallel generation that is
   byte-identical to sequential.
+- **Data quality:** every fit scores the source table in six pillars (completeness,
+  uniqueness, validity, consistency, timeliness, plausibility) and lists its findings, shown
+  to whoever holds the data and stored in the fingerprint under `research`; see
+  [Data quality](guide/21-data-quality.md). Next: storing it under `standard` and `strict`
+  as counts rounded to the policy's minimum.
 - **For AI agents:** [`ectype-mcp`](https://github.com/EctypeHQ/ectype-mcp), an MCP server in
   a separate package, so an agent can create a table from a spec, profile a real one, generate
   more rows and check the result itself. Tested with Claude Code; see

@@ -116,7 +116,7 @@ Validation PASSED  fingerprint 19f9bc3d9701  policy=standard  rows=5000
   calibration  44/46 statistics within tolerance (95.7%); used in tuning, so not part of the result
   sealed       39/40 statistics within tolerance (97.5%); never used in tuning: these decide the result
                0 fail beyond sampling noise (sensitivity standard: false-discovery rate 0.05)
-  calibration minus sealed: -1.8 points (a large gap: fitted to the tuning targets, not the data)
+  calibration minus sealed: -1.8 points (a large positive gap means fitted to the tuning targets, not the data)
   furthest outside tolerance:
     calibration  bivariate.spearman:income|unit_price  distance 0.08688, tolerance 0.06108
     calibration  bivariate.spearman:age|unit_price  distance 0.08874, tolerance 0.07828

@@ -13,10 +13,10 @@ ectype --version
 ```
 
 ```text
-ectype 0.2.0 (format 0.5.0)
+ectype 0.3.0 (format 0.5.0)
 ```
 
-- The **package version** (`ectype.__version__`, 0.2.0 in this release) is the version of the
+- The **package version** (`ectype.__version__`, 0.3.0 in this release) is the version of the
   library and the command-line tool.
 - The **format version** (`ectype.FORMAT_VERSION`, 0.5.0) is the version of the `.dfp` file
   layout. It moves independently: it changes only when what a fingerprint file can hold
@@ -36,7 +36,7 @@ print(fp.manifest.fingerprint_version, fp.manifest.provenance.engine_version)
 ```
 
 ```text
-0.5.0 0.2.0
+0.5.0 0.3.0
 ```
 
 The package stays at `0.x.y` until the format is frozen. Version 1.0 is the release in which
@@ -79,7 +79,7 @@ feature. Read the warning, and upgrade the engine when it names something you re
 **Features a reader must know.** From version 0.2 (format 0.5.0) a fingerprint lists in
 `requires` the features that a reader without them would get wrong, and an engine from 0.2 on
 refuses such a file when it loads it, with one message instead of a warning and wrong rows:
-`UnsupportedFeatureError: this fingerprint requires feature(s) … that this engine (ectype 0.2.0,
+`UnsupportedFeatureError: this fingerprint requires feature(s) … that this engine (ectype 0.3.0,
 format 0.5.0) does not know; it was written by ectype 0.3.0 (format 0.6.0): read it with that
 version or later` (the versions here are an example). `ectype inspect` still shows the file's
 name, versions and required features, and exits with code 3. Every later release keeps this
@@ -117,6 +117,19 @@ column as `__other__`, identifiers in the older engine's own shape, e-mail addre
 random tokens, numbers kept as text without their written form.
 [File format](16-file-format.md#versions) lists each addition.
 
+### Version 0.2 and the files of 0.3
+
+Version 0.3 writes the same format, 0.5.0, and fits the same models as 0.2. A fingerprint
+fitted under `research` holds a [data quality](21-data-quality.md) record: the optional member
+`diagnostics/quality.json`, kept beside the model and outside the content hash. Under
+`standard` and `strict` the analysis stays with the data and the file holds none. Version 0.2
+loads, inspects and reports a file written by 0.3, generates the same rows from it for the
+same seed, and does not show the record. A fingerprint without a record (fitted under
+`standard` or `strict`, with `--no-quality`, or by 0.2 or earlier) gives `fp.quality` `None`,
+and `ectype quality FP.dfp` and the report's *Data quality* section say the fingerprint holds
+no quality analysis; `ectype quality DATA` shows it from the table.
+
+
 ### The same inputs give the same rows
 
 The same fingerprint, seed, chunk size and engine version give the same rows, byte for byte,
@@ -138,7 +151,7 @@ print(gen.last_manifest.engine_version, sorted(gen.last_manifest.dependencies))
 ```
 
 ```text
-0.2.0 ['numpy', 'polars', 'pyarrow', 'pydantic', 'scipy']
+0.3.0 ['numpy', 'polars', 'pyarrow', 'pydantic', 'scipy']
 ```
 
 ### Changes to the API are announced first

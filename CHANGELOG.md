@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.3.0 (2026-11-28)
+
+Version 0.3 checks the table a fingerprint is learned from. Every fit scores the source
+table's data quality in six pillars and lists what it found. Under `standard` and `strict`
+the analysis stays with the data: shown at every fit and by `ectype quality DATA`, never
+written to the fingerprint. Under `research` it is stored, so `ectype report` shows it
+without the data. The models are those of 0.2: the same table, settings and seed give the
+same rows as 0.2.0, and the benchmark results published for 0.2.0 stand. The fingerprint
+format stays 0.5.0, and 0.2.0 reads files written by 0.3.0.
+
+### Data quality, by pillar
+- **A data quality analysis of the source table, in the fingerprint and on the report page**
+  ([ADR-0027](docs/adr/0027-data-quality.md)). Every fit now checks the table it learns from
+  and scores six pillars from 0 to 100: completeness, uniqueness, validity, consistency,
+  timeliness and plausibility. The checks reuse what the engine already finds while it models
+  a table (orderings, totals, computed columns, keys and their attributes, near-copies, the
+  grid and the outages of a panel) and add the ones no detector made (missing-value tokens and
+  sentinels, duplicate rows and keys, text in number columns, unreadable and mixed dates,
+  labels that differ only by case, gaps in time coverage, extreme values, heaping). A score is
+  a stated function of the shares its checks flag, shown with its inputs so it can be
+  recomputed; a pillar with nothing to check says "not applicable". It is shown by
+  `ectype profile` (the six scores and the three most important findings), the new `ectype
+  quality` command and `Fingerprint.quality` right after a fit. Under `standard` and `strict`
+  it stays with the data and is never written to the fingerprint; under `research` it is
+  stored, and `ectype inspect` and a *Data quality* section of the profile report and the
+  comparison page show it from the fingerprint alone. `Profiler(quality="off")`
+  (`--no-quality`) skips it. `ectype quality DATA --fingerprint FP.dfp --details OUT.html`
+  writes a local page of example rows for each finding, marked as holding values from the data.
+
+### Command line
+- **The validation summary's note on the gap between calibration and sealed pass rates reads
+  as an explanation, not a finding.** The line ended "(a large gap: fitted to the tuning
+  targets, not the data)" whatever the gap was, so beside a gap of zero it looked like a
+  verdict. It now ends "(a large positive gap means fitted to the tuning targets, not the
+  data)". Nothing else in the summary changed.
+
 ## 0.2.0 (2026-11-28)
 
 Version 0.2 models more of the structure real tables have: places, times of day, identifiers

@@ -465,7 +465,8 @@ class Profiler:
                  rare_stand_ins: str = "expand",
                  email_domains: str = "replace", copies: str = "auto",
                  row_limit: int | None | str = "default",
-                 progress: ProgressCallback | None = None) -> None:
+                 progress: ProgressCallback | None = None,
+                 quality: str = "auto") -> None:
         from ectype.profiling.pseudonym import RARE_STAND_INS
         from ectype.profiling.structure import MODES
 
@@ -527,6 +528,9 @@ class Profiler:
         if copies not in ("auto", "off"):
             raise ValueError(f"copies must be 'auto' or 'off', got {copies!r}")
         self.copies = copies
+        if quality not in ("auto", "off"):
+            raise ValueError(f"quality must be 'auto' or 'off', got {quality!r}")
+        self.quality = quality
 
     def config(self) -> dict[str, Any]:
         cfg = self._config()
@@ -567,6 +571,8 @@ class Profiler:
             # (near-copies, ADR-0021: recorded only when turned off)
             **({"copies": self.copies} if self.copies != "auto" else {}),
             **({"row_limit": self.row_limit} if self.row_limit != "default" else {}),
+            # (the data quality analysis, ADR-0027: recorded only when turned off)
+            **({"quality": self.quality} if self.quality != "auto" else {}),
         }
 
     # ---------------------------------------------------------------------------------------
@@ -608,6 +614,9 @@ class Profiler:
         if floats:
             df = df.with_columns(pl.col(floats).fill_nan(None))
         policy = self.policy
+        # the source frame as read, for the data quality analysis (ADR-0027): every row, before
+        # pseudonyms, reference keys and parsed numbers; only counts are kept from it
+        source = df
 
         overrides = dict(self.overrides)
         for col in self.derived:
@@ -1308,6 +1317,26 @@ class Profiler:
             if section is not None:
                 manifest.temporal = ReservedSection(**section)
 
+        quality_record: dict[str, Any] | None = None
+        quality_local: dict[str, Any] = {}
+        if self.quality == "auto":
+            quality_record = _quality(
+                source, columns, policy, df, manifest, seed=self.seed,
+                evidence={"suggestions": suggestions, "structure": structure_diag,
+                          "functions": functions_diag, "copies": copies_diag,
+                          "entities": entity_plan.diagnostics, "sums": sums_diag,
+                          "temporal": temporal_found if temporal_found is not None
+                          else _confirmed_shape(source, self.temporal)},
+                exclude={*references, *paired, *self.derived}, local=quality_local)
+            # stored only under research (m = 1, exact); under standard and strict the analysis
+            # stays with the data: shown at fit time, never written (ADR-0027, section 4)
+            if not _quality_stored(policy):
+                if "record" not in quality_local:
+                    quality_local["record"] = quality_record      # (an error record)
+                quality_record = None
+            elif QUALITY_IN_MANIFEST:
+                manifest.diagnostics["quality"] = _json_safe(quality_record)
+
         excluded = {c.name: c.notes for c in columns if c.role == Role.EXCLUDED}
         diagnostics = {
             "marginal_selection": fit_diags,
@@ -1318,10 +1347,77 @@ class Profiler:
             diagnostics["pseudonymised_columns"] = pseudonyms
         if joint_diag_out is not None:
             diagnostics["joint"] = joint_diag_out
+        if quality_record is not None and not QUALITY_IN_MANIFEST:
+            diagnostics["quality"] = quality_record
         fp = Fingerprint.build(manifest, store, calibration, sealed,
                                diagnostics=_json_safe(diagnostics))
+        if quality_local:
+            # the exact analysis, for whoever holds the data at fit time: an attribute of the
+            # object, never written to the file (Fingerprint.save writes diagnostics only)
+            quality_local["stored"] = quality_record is not None
+            fp._quality_local = _json_safe(quality_local)  # type: ignore[attr-defined]
         step("done")
         return fp
+
+
+def _quality_stored(policy: DisclosurePolicySpec) -> bool:
+    """Whether the data quality record is written to the fingerprint: only under a policy
+    whose minimum support is 1 (research). Under standard and strict the analysis is shown to
+    whoever holds the data and not stored (ADR-0027, section 4)."""
+    return int(policy.min_category_support) <= 1
+
+
+#: where the data quality record is written (ADR-0027, section 5): False writes it to the
+#: container's diagnostics (``diagnostics/quality.json``, outside the content hash, like the
+#: association strengths); True to ``manifest.diagnostics["quality"]``, inside it
+QUALITY_IN_MANIFEST = False
+
+
+def _quality(source: pl.DataFrame, columns: list[ColumnSchema], policy: DisclosurePolicySpec,
+             fit_frame: pl.DataFrame, manifest: Manifest, *, seed: int,
+             evidence: dict[str, Any], exclude: set[str],
+             local: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The data quality record (ADR-0027). Never fails the fit: an error is recorded.
+    ``local`` receives the exact findings for the owner at fit time (never stored)."""
+    import datetime as dt
+
+    from ectype.quality.checks import analyse, pair_orderings
+
+    try:
+        created = manifest.provenance.created_at
+        today = (created.date() if isinstance(created, dt.datetime)
+                 else dt.date.fromisoformat(str(created)[:10]))
+    except Exception:  # noqa: BLE001
+        today = None
+    try:
+        evidence = {**evidence, "pairs": pair_orderings(fit_frame, columns, seed, exclude),
+                    "frame": fit_frame}
+        record = analyse(source, columns, policy, evidence=evidence,
+                         fit_rows=fit_frame.height, today=today, local=local)
+    except Exception as e:  # noqa: BLE001 - the analysis describes; it never stops a fit
+        record = {"version": 1, "error": f"{type(e).__name__}: {e}"[:300], "pillars": [],
+                  "findings": []}
+    out: dict[str, Any] = _json_safe(record)
+    return out
+
+
+def _confirmed_shape(df: pl.DataFrame, temporal: Any) -> dict[str, Any] | None:
+    """For a fit with ``temporal=`` confirmed: the shape the quality checks of a panel read
+    (the suggestion search does not run then)."""
+    if not isinstance(temporal, Mapping) or not temporal.get("time_col"):
+        return None
+    try:
+        from ectype.temporal.detect import detect_temporal_shape
+
+        shape = detect_temporal_shape(df, time_col=str(temporal["time_col"]),
+                                      entity_col=temporal.get("entity_col"))
+    except Exception:  # noqa: BLE001
+        return None
+    if shape.shape not in ("panel", "series") or not shape.cadence:
+        return None
+    return {"suggested": [{"shape": shape.shape, "time_col": temporal["time_col"],
+                           "entity_col": temporal.get("entity_col"),
+                           "cadence": shape.cadence}]}
 
 
 def merged_values_note(values: pl.Series, column: ColumnSchema, model: Any,

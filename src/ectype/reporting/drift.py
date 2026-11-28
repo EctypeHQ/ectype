@@ -42,6 +42,8 @@ from ectype.reporting.view import (
     Histogram,
     Levels,
     Privacy,
+    QualityFinding,
+    QualityPillar,
     ReportView,
 )
 
@@ -49,6 +51,7 @@ from ectype.reporting.view import (
 SECTIONS = (
     ("overview", "Overview"),
     ("changed", "What changed"),
+    ("quality", "Data quality"),
     ("relationships", "Relationships"),
     ("schema", "Schema and policy"),
     ("steady", "Steady columns"),
@@ -822,6 +825,77 @@ def _reading(p: _Ctx) -> str:
 # -- the document -----------------------------------------------------------------------------
 
 
+def quality_changes(a: ReportView, b: ReportView) -> tuple[list[QualityFinding],
+                                                            list[QualityFinding]]:
+    """Scored findings of ``b`` that ``a`` does not have (appeared), and of ``a`` that ``b``
+    does not have (went away), matched by check and columns."""
+    def key(f: QualityFinding) -> tuple[str, tuple[str, ...]]:
+        return f.check, tuple(f.columns)
+
+    qa = a.quality.findings if a.quality is not None else []
+    qb = b.quality.findings if b.quality is not None else []
+    ka = {key(f) for f in qa if f.weight > 0}
+    kb = {key(f) for f in qb if f.weight > 0}
+    return ([f for f in qb if f.weight > 0 and key(f) not in ka],
+            [f for f in qa if f.weight > 0 and key(f) not in kb])
+
+
+def _q_score(qp: QualityPillar | None) -> str:
+    if qp is None:
+        return "\u2014"
+    if qp.score is None:
+        return "n/a"
+    return str(int(qp.score))
+
+
+def _quality(p: _Ctx) -> str:
+    qa, qb = p.a.quality, p.b.quality
+    out = ['<section id="quality" aria-labelledby="quality-h"><h2 id="quality-h">Data quality'
+           "</h2>"]
+    if qa is None and qb is None:
+        out.append('<p class="intro">Neither fingerprint holds a data quality analysis.</p>'
+                   "</section>")
+        return "".join(out)
+    out.append('<p class="intro">The data quality scores of each source table, from 0 to 100 '
+               "(the share of the table the checks did not flag, weighted), side by side, and "
+               "the findings that appeared or went away. Each side is described in full on "
+               "its own profile report.</p>")
+    pa = {x.name: x for x in (qa.pillars if qa is not None else [])}
+    pb = {x.name: x for x in (qb.pillars if qb is not None else [])}
+    names = list(dict.fromkeys([*pa, *pb]))
+    rows = []
+    for n in names:
+        xa, xb = pa.get(n), pb.get(n)
+        title = (xa or xb).title if (xa or xb) is not None else n  # type: ignore[union-attr]
+        change = ""
+        if xa is not None and xb is not None and xa.score is not None and xb.score is not None:
+            d = int(xb.score) - int(xa.score)
+            change = "no change" if d == 0 else f"{d:+d}"
+        rows.append(f"<tr><th scope=\"row\">{_e(title or n)}</th><td class=\"num\">"
+                    f"{_e(_q_score(xa))}</td><td class=\"num\">{_e(_q_score(xb))}</td>"
+                    f"<td class=\"num\">{_e(change)}</td></tr>")
+    out.append(_table("Data quality scores of the two fingerprints",
+                      ["Pillar", _e(p.la.capitalize()), _e(p.lb.capitalize()), "Change"], rows,
+                      "Data quality scores", cls="two", num_cols=(1, 2, 3)))
+    if qa is None or qb is None:
+        out.append('<p class="small">Only one fingerprint holds the analysis: findings are not '
+                   "compared.</p></section>")
+        return "".join(out)
+    came, went = quality_changes(p.a, p.b)
+    for label, items in (("Appeared in the second", came), ("Went away", went)):
+        out.append(f'<h3>{label} <span class="num">{len(items)}</span></h3>')
+        if not items:
+            out.append('<p class="small">No finding.</p>')
+            continue
+        out.append('<ul class="rules">' + "".join(
+            f"<li>{_notice(f.text)} <span class=\"with\">({_e(f.pillar)}: "
+            f"{_e(f.label or f.check)})</span></li>" for f in items[:20]) + "</ul>")
+        if len(items) > 20:
+            out.append(f'<p class="small">{fmt.plural(len(items) - 20, "more finding")}.</p>')
+    out.append("</section>")
+    return "".join(out)
+
+
 def summary(view: DriftView) -> str:
     """The short terminal summary of a comparison: three to five plain lines."""
     try:
@@ -837,6 +911,11 @@ def summary(view: DriftView) -> str:
     top = [c.name for c in p.by_status("drifted", "changed") if isinstance(c.name, str)]
     if top:
         lines.append("Most changed: " + fmt.join(top, LEDE_NAMES))
+    if p.a.quality is not None and p.b.quality is not None:
+        came, went = quality_changes(p.a, p.b)
+        if came or went:
+            lines.append(f"Data quality: {len(came)} finding(s) appeared, {len(went)} went "
+                         "away")
     unread = [*(view.unread or []), *p.a.all_unread(), *p.b.all_unread()]
     if unread:
         lines.append(f"Not described: {fmt.plural(len(unread), 'item')} this version of the "
@@ -871,6 +950,7 @@ def render_drift(view: DriftView, *, title: str | None = None,
     builders: list[Callable[[], str]] = [
         lambda: _overview(p, heading, notices),
         lambda: _changed(p, max_cards if isinstance(max_cards, int) else None),
+        lambda: _quality(p),
         lambda: _relationships(p),
         lambda: _schema(p),
         lambda: _steady(p),

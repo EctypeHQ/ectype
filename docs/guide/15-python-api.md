@@ -11,7 +11,7 @@ submodules follow the main table.
 ### `Profiler`
 
 ```text
-Profiler(policy: 'str | DisclosurePolicySpec | None' = 'standard', *, sealed_fraction: 'float' = 0.3, seed: 'int' = 0, overrides: 'dict[str, dict[str, Any]] | None' = None, constraints: 'Iterable[str | Mapping[str, Any] | ConstraintSpec] | None' = None, derived: 'Mapping[str, str] | None' = None, joint: 'str | None' = None, name: 'str' = 'dataset', max_pairs: 'int' = 200, suggest_constraints: 'bool' = True, temporal: 'str | Mapping[str, Any] | Any | None' = None, suggest_temporal: 'bool' = True, structure: 'str' = 'auto', entities: 'Mapping[str, Iterable[str]] | None' = None, joint_options: 'Mapping[str, Any] | None' = None, effort: 'str' = 'balanced', coordinates: 'str | Iterable[tuple[str, str]]' = 'auto', rare_stand_ins: 'str' = 'expand', email_domains: 'str' = 'replace', copies: 'str' = 'auto', row_limit: 'int | None | str' = 'default', progress: 'ProgressCallback | None' = None) -> 'None'
+Profiler(policy: 'str | DisclosurePolicySpec | None' = 'standard', *, sealed_fraction: 'float' = 0.3, seed: 'int' = 0, overrides: 'dict[str, dict[str, Any]] | None' = None, constraints: 'Iterable[str | Mapping[str, Any] | ConstraintSpec] | None' = None, derived: 'Mapping[str, str] | None' = None, joint: 'str | None' = None, name: 'str' = 'dataset', max_pairs: 'int' = 200, suggest_constraints: 'bool' = True, temporal: 'str | Mapping[str, Any] | Any | None' = None, suggest_temporal: 'bool' = True, structure: 'str' = 'auto', entities: 'Mapping[str, Iterable[str]] | None' = None, joint_options: 'Mapping[str, Any] | None' = None, effort: 'str' = 'balanced', coordinates: 'str | Iterable[tuple[str, str]]' = 'auto', rare_stand_ins: 'str' = 'expand', email_domains: 'str' = 'replace', copies: 'str' = 'auto', row_limit: 'int | None | str' = 'default', progress: 'ProgressCallback | None' = None, quality: 'str' = 'auto') -> 'None'
 ```
 
 Learn a fingerprint from a source table. See [Profiling](04-profiling.md).
@@ -49,6 +49,7 @@ The fingerprint: manifest, arrays, calibration targets and the committed seal. C
 | `content_hash(self) -> 'str'` | Identity of the fingerprint's content (ignores creation timestamp and arrays that nothing references, which are not saved). |
 | `confirm_constraint(self, constraint_id: 'str') -> 'Fingerprint'` | Promote a suggested constraint to a confirmed hard constraint (returns a copy). |
 | `suggested_constraints  (property)` | Inferred constraints with evidence; never enforced until confirmed. |
+| `quality  (property)` | The data quality analysis of the source table stored in the fingerprint (`ectype.quality.QualityReport`: six pillar scores and the findings; ADR-0027), or `None` when it holds none. See [Data quality](21-data-quality.md). |
 | `temporal_suggestions  (property)` | Panels, per-entity event sequences or a series the profiler found and did not apply (`ectype.temporal.suggest.TemporalSuggestion`, strongest evidence first; ADR-0020). Confirm one by fitting again: `Profiler(temporal=fp.temporal_suggestions[0])`. |
 | `open_seal(self) -> 'TargetSet'` | Decode sealed targets (validation only). Verifies the committed hash. |
 | `calibration_view(self) -> 'CalibrationView'` | The model and calibration targets only, without the seal (what `calibrate` sees). |
@@ -317,6 +318,45 @@ What `compare_report` returns: the view the page is drawn from (`view`, a `Drift
 | `to_json(self, path: 'str \| os.PathLike[str]', *, indent: 'int' = 2) -> 'Path'` | Write `to_dict()` as JSON. |
 | `size_bytes  (property)` | Size of the page in UTF-8 bytes. |
 
+## Data quality
+
+### `ectype.quality.QualityReport`
+
+What `Fingerprint.quality` returns: the data quality analysis stored in the fingerprint
+(ADR-0027). `pillars` (each a `Pillar`: `name`, `title`, `question`, `status`, `score` from 0
+to 100 or `None` with the `reason`, the score's inputs `R`, `C`, `E`, `K`, its `findings` and
+`checks`), `findings` (each a `Finding`: `pillar`, `check`, `label`, `basis`, `weight`,
+`columns`, `count` or `None` with `below` when the policy writes "fewer than N", `of`, `share`,
+`points`, `text`), `rows`, `rows_checked`, `min_count`, `policy`, `lowest` (the lowest pillar
+and its score) and `findings_not_listed`.
+
+| Member | Description |
+| --- | --- |
+| `summary(self, top: 'int' = 3) -> 'str'` | The six scores and the `top` findings that cost the most points, as text. |
+| `top(self, n: 'int' = 3) -> 'list[Finding]'` | The `n` scored findings that cost the most points. |
+| `pillar(self, name: 'str') -> 'Pillar \| None'` | One pillar by name. |
+| `for_column(self, name: 'str') -> 'list[Finding]'` | The findings about one column. |
+| `scores  (property)` | `{pillar: score or None}`. |
+| `to_dict(self) -> 'dict[str, Any]'` | The stored record, as JSON-ready data. |
+
+### `ectype.quality.from_fingerprint`
+
+```text
+from_fingerprint(fp: 'Fingerprint') -> 'QualityReport | None'
+```
+
+The analysis stored in `fp` (the same as `fp.quality`), or `None`.
+
+### `ectype.quality.details`
+
+```text
+details(data: 'Any', fp: 'Fingerprint', path: 'Any', **kwargs: 'Any') -> 'Any'
+```
+
+Read the table again and write a local HTML page (`ectype.quality.examples.write_details`) of example rows and values for each finding of
+`fp.quality`; returns the path. The page holds values from the data, says so at the top, and is
+not for sharing; nothing of it enters the fingerprint. See [Data quality](21-data-quality.md).
+
 ## Versions
 
 ### `FORMAT_VERSION`
@@ -330,7 +370,7 @@ The `.dfp` format version this engine writes.
 ### `__version__`
 
 ```text
-__version__ = '0.2.0'
+__version__ = '0.3.0'
 ```
 
 The package version.

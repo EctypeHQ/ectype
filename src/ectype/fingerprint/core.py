@@ -113,6 +113,14 @@ class Fingerprint:
     _sealed_bytes: bytes = b""
     diagnostics: dict[str, Any] = field(default_factory=dict)
 
+    def __getstate__(self) -> dict[str, Any]:
+        # The exact quality findings of a fresh fit (``_quality_local``, ADR-0027 section 4)
+        # are for the data's owner in this process: a pickled fingerprint travels like a saved
+        # one, without them.
+        state = dict(self.__dict__)
+        state.pop("_quality_local", None)
+        return state
+
     # -- construction --------------------------------------------------------------------
     @classmethod
     def build(cls, manifest: Manifest, arrays: ArrayStore, calibration: TargetSet,
@@ -220,6 +228,15 @@ class Fingerprint:
         from ectype.temporal.suggest import suggestions_from
 
         return list(suggestions_from(self.manifest.diagnostics))
+
+    @property
+    def quality(self) -> Any:
+        """The data quality analysis of the source table stored in this fingerprint
+        (``ectype.quality.QualityReport``: six pillar scores and the findings, ADR-0027), or
+        ``None`` when it holds none (fitted with ``quality="off"`` or by an older engine)."""
+        from ectype.quality import from_fingerprint
+
+        return from_fingerprint(self)
 
     def constraint_aliases(self) -> dict[str, str]:
         """``{stored id: readable alias}`` for every confirmed and suggested constraint, e.g.

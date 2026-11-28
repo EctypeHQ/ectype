@@ -37,6 +37,10 @@ from ectype.reporting.view import (
     Levels,
     Ordering,
     Pair,
+    Quality,
+    QualityCheck,
+    QualityFinding,
+    QualityPillar,
     ReportView,
     SumRule,
     Unread,
@@ -48,6 +52,7 @@ DETAILS = ("full", "compact", "list")
 #: section ids in page order, with their rail labels
 SECTIONS = (
     ("overview", "Overview"),
+    ("quality", "Data quality"),
     ("columns", "Columns"),
     ("relationships", "Relationships"),
     ("structure", "Structure"),
@@ -322,6 +327,226 @@ def _formula(text: str, cls: str = "") -> str:
     return f"<code>{_e(t)}</code>"
 
 
+# -- data quality (ADR-0027) ------------------------------------------------------------------
+
+#: findings listed per pillar before the rest are folded
+QUALITY_VISIBLE = 8
+#: quality lines on one column card
+CARD_QUALITY = 2
+#: checks a column card does not repeat (the card shows the empty share already)
+CARD_QUALITY_SILENT = frozenset({"missing_cells"})
+
+_QUALITY_INTRO = (
+    "Six pillars, each a set of named checks the engine ran on every row of the table when it "
+    "fitted the fingerprint. A pillar's score, from 0 to 100, is the share of the table its "
+    "checks did not flag, weighted by how serious each check is; 100 means no check flagged "
+    "anything. The scores measure what the checks flag. They are not a certification, and "
+    "no analysis of a table alone can tell whether a value is true.")
+
+_QUALITY_RULE = (
+    "Each count comes from the fingerprint, which holds counts and shares only: no row, no "
+    "example value, and a count below the policy's minimum written as \u201cfewer than N\u201d "
+    "(it enters a score as N/2). The local command <code>ectype quality DATA --fingerprint "
+    "FP.dfp --details OUT.html</code> shows examples of each finding to whoever holds the data.")
+
+
+def _qtext(p: _Page, text: str, linked: bool = True) -> str:
+    """An engine sentence: escaped, with backticked column names linked to their cards."""
+    def sub(m: re.Match[str]) -> str:
+        inner = m.group(1)
+        name = html.unescape(inner)
+        if linked and p.href(name):
+            return f'<a href="{p.href(name)}">{inner}</a>'
+        return f"<code>{inner}</code>"
+
+    return _TICKED.sub(sub, _e(text))
+
+
+def _pillar_id(name: str) -> str:
+    safe = "".join(ch for ch in str(name) if ch.isalnum() or ch == "_")[:40]
+    return f"q-{safe or 'pillar'}"
+
+
+def _qnum(x: float | None) -> str:
+    if x is None:
+        return "?"
+    if x == 0:
+        return "0"
+    return f"{x:.4g}"
+
+
+def _made_of(qp: QualityPillar) -> str:
+    """The score's formula with this pillar's numbers, so it can be recomputed."""
+    r, c, e = _f(qp.R), _f(qp.C), _f(qp.E)
+    k = qp.K
+    keep = None if None in (r, c, e) else (1 - r) * (1 - c) * (1 - e)  # type: ignore[operator]
+    eq = (f"score = \u230a100 \u00d7 (1 \u2212 R)(1 \u2212 C)(1 \u2212 E)\u230b = "
+          f"\u230a100 \u00d7 (1 \u2212 {_qnum(r)})(1 \u2212 {_qnum(c)})(1 \u2212 {_qnum(e)})"
+          f"\u230b")
+    if keep is not None:
+        eq += f" = \u230a{100 * keep:.2f}\u230b"
+    if qp.score is not None:
+        eq += f" = {qp.score}"
+        if keep is not None and qp.score < math.floor(100 * keep + 1e-9):
+            eq += " (99 at most when anything is flagged)"
+    return (f'<details class="qmade"><summary>What it is made of</summary>'
+            f"<p><code>{_e(eq)}</code></p><ul>"
+            f"<li><b>R</b> = {_e(_qnum(r))}: rows flagged, 1 \u2212 \u220f(1 \u2212 w\u00b7s) "
+            "over the findings about rows.</li>"
+            f"<li><b>C</b> = {_e(_qnum(c))}: cells flagged, the mean over the "
+            f"{_e(fmt.count(k) if k is not None else '?')} columns this pillar examined of each "
+            "column\u2019s 1 \u2212 \u220f(1 \u2212 w\u00b7s).</li>"
+            f"<li><b>E</b> = {_e(_qnum(e))}: entities flagged, as R.</li></ul>"
+            "<p>s is a finding\u2019s share, w its check\u2019s weight (1 for a value that "
+            "cannot be valid or a row that breaks a rule, 0.5 for one that is suspicious or "
+            "inconsistent and may be valid, 0 for what is stated and not scored).</p>"
+            "</details>")
+
+
+def _scorecard(p: _Page, q: Quality) -> str:
+    out = ['<ol class="qcard" aria-label="Scores by pillar">']
+    for qp in q.pillars:
+        pid = _pillar_id(qp.name)
+        title = _e(qp.title or qp.name)
+        low = qp.name == q.lowest and qp.score is not None and qp.score < 100
+        if qp.score is None:
+            word = "not applicable" if qp.status == "not_applicable" else "not measured"
+            out.append(
+                f'<li class="qp na"><p class="qhead"><a href="#{pid}" class="qt">{title}</a>'
+                f'<span class="qs">n/a</span></p><span class="qbar"></span>'
+                f'<p class="qq">{_e(qp.question)}</p><p class="qn">{_e(word.capitalize())}: '
+                f"{_e(qp.reason)}</p></li>")
+            continue
+        score = max(0, min(100, int(qp.score)))
+        n = qp.n_findings
+        what = (fmt.plural(n, "finding") if n else "nothing flagged")
+        tag = ' <span class="tag plain">lowest</span>' if low else ""
+        out.append(
+            f'<li class="qp"><p class="qhead"><a href="#{pid}" class="qt">{title}</a>'
+            f'<span class="qs">{score}</span></p>'
+            f'<span class="qbar" role="img" aria-label="{score} of 100">'
+            f'<span style="width:{score}%"></span></span>'
+            f'<p class="qq">{_e(qp.question)}</p><p class="qn">{_e(what)}{tag}</p>'
+            f"{_made_of(qp)}</li>")
+    out.append("</ol>")
+    return "".join(out)
+
+
+def _finding_li(p: _Page, f: QualityFinding) -> str:
+    share = _f(f.share)
+    meter = (f'<span class="meter" aria-hidden="true"><span style="width:'
+             f'{_pct_width(min(1.0, share))}"></span></span>' if share is not None
+             else '<span class="meter few" aria-hidden="true"></span>')
+    seen = " \u00b7 measured on the rows the fit learned from" if f.rows == "fit" else ""
+    meta = (f"{_e(f.label or f.check)} \u00b7 weight {_e(fmt.number(f.weight))} \u00b7 "
+            f"{_e(fmt.number(f.points, 2))} points{seen}" if f.weight > 0 else
+            f"{_e(f.label or f.check)} \u00b7 stated, not scored")
+    return (f'<li>{meter}<span><span class="qtext">{_qtext(p, f.text)}</span>'
+            f'<span class="qmeta">{meta}</span></span></li>')
+
+
+def _quality(p: _Page) -> str:
+    q = p.view.quality
+    head = '<section id="quality" aria-labelledby="quality-h"><h2 id="quality-h">Data quality</h2>'
+    if q is None:
+        return (head + '<p class="intro">This fingerprint holds no data quality analysis: it '
+                "is stored only under the <code>research</code> policy (under "
+                "<code>standard</code> and <code>strict</code> it stays with the data: "
+                "<code>ectype quality DATA</code>), and not when fitted with "
+                "<code>quality=\"off\"</code> or by an engine that did not make one.</p>"
+                "</section>")
+    if q.error:
+        return (head + f'<p class="notice serious">The analysis could not be completed when the '
+                f"fingerprint was fitted: {_e(q.error)}</p></section>")
+    out = [head, f'<p class="intro">{_e(_QUALITY_INTRO)}</p>']
+    out.append(_scorecard(p, q))
+    rows = q.rows
+    fit = q.rows_fit
+    seen = ""
+    if rows is not None and fit is not None and fit < rows:
+        seen = (f" The relations between columns (consistency) were measured on the "
+                f"{fmt.count(fit)} rows the fit learned from, a sample of the {fmt.count(rows)}.")
+    out.append(f'<p class="small intro">{_QUALITY_RULE}{_e(seen)}</p>')
+    by_pillar: dict[str, list[QualityFinding]] = {}
+    for f in q.findings:
+        by_pillar.setdefault(f.pillar, []).append(f)
+    checks: dict[str, list[QualityCheck]] = {}
+    for c in q.checks:
+        checks.setdefault(c.pillar, []).append(c)
+    for qp in q.pillars:
+        pid = _pillar_id(qp.name)
+        score = ("not applicable" if qp.status == "not_applicable" else "not measured"
+                 ) if qp.score is None else f"{int(qp.score)}"
+        out.append(f'<h3 id="{pid}" class="qh">{_e(qp.title or qp.name)} '
+                   f'<span class="num">{_e(score)}</span></h3>')
+        if qp.score is None:
+            out.append(f'<p class="small">{_e(qp.reason)}</p>')
+            # (a stated finding, such as a tendency, can exist where nothing is scored)
+            stated_only = by_pillar.get(qp.name, [])
+            if stated_only:
+                out.append(f'<details class="more"><summary>Stated, not scored '
+                           f'({len(stated_only)})</summary><ol class="qf">'
+                           + "".join(_finding_li(p, f) for f in stated_only) + "</ol></details>")
+            continue
+        fs = by_pillar.get(qp.name, [])
+        scored = [f for f in fs if f.weight > 0]
+        stated = [f for f in fs if f.weight <= 0]
+        if scored:
+            out.append('<ol class="qf">')
+            out.extend(_finding_li(p, f) for f in scored[:QUALITY_VISIBLE])
+            out.append("</ol>")
+            if len(scored) > QUALITY_VISIBLE:
+                rest = scored[QUALITY_VISIBLE:]
+                out.append(f'<details class="more"><summary>{fmt.plural(len(rest), "more finding")}'
+                           '</summary><ol class="qf">' + "".join(_finding_li(p, f) for f in rest)
+                           + "</ol></details>")
+        else:
+            out.append('<p class="small">No check of this pillar flagged anything.</p>')
+        if stated:
+            out.append(f'<details class="more"><summary>Stated, not scored ({len(stated)})'
+                       '</summary><ol class="qf">' + "".join(_finding_li(p, f) for f in stated)
+                       + "</ol></details>")
+        cs = checks.get(qp.name, [])
+        if cs:
+            items = []
+            for c in cs:
+                status = ("ran" if c.status == "ran" else
+                          "not applicable" if c.status == "not_applicable" else "did not run")
+                why = f": {_e(c.reason)}" if c.reason and c.status != "ran" else ""
+                items.append(f"<li><b>{_e(c.label or c.check)}</b> ({_e(status)}{why}). "
+                             f'<span class="with">{_e(c.about)}</span></li>')
+            out.append(f'<details class="more"><summary>The {len(cs)} checks of '
+                       f"{_e((qp.title or qp.name).lower())}</summary><ul class=\"rules\">"
+                       + "".join(items) + "</ul></details>")
+    if q.not_listed:
+        out.append(f'<p class="small">{fmt.plural(q.not_listed, "finding")} that flag the least '
+                   "are not listed; the scores are computed from the listed ones.</p>")
+    if q.cannot:
+        out.append(f'<p class="small">{_e(q.cannot)}</p>')
+    out.append("</section>")
+    return "".join(out)
+
+
+def _card_quality(p: _Page, name: str, compact: bool) -> str:
+    q = p.view.quality
+    if q is None or compact:
+        return ""
+    mine = [f for f in q.findings if f.weight > 0 and name in f.columns
+            and f.check not in CARD_QUALITY_SILENT]
+    if not mine:
+        return ""
+    mine.sort(key=lambda f: -f.points)
+    out = []
+    for f in mine[:CARD_QUALITY]:
+        out.append(f'<p class="flagline qline"><a class="lvl" href="#{_pillar_id(f.pillar)}">'
+                   f"{_e((f.pillar or 'quality').capitalize())}</a> "
+                   f"{_qtext(p, f.text, linked=False)}</p>")
+    if len(mine) > CARD_QUALITY:
+        out.append(f'<p class="small"><a href="#quality">{fmt.plural(len(mine) - CARD_QUALITY, "more quality finding")}</a>'
+                   " about this column.</p>")
+    return "".join(out)
+
+
 # -- overview ---------------------------------------------------------------------------------
 
 
@@ -388,6 +613,14 @@ def _overview(p: _Page, heading: str, notices: Sequence[str]) -> str:
             out.append(f"<div><dt>{label}</dt><dd{c}>{_e(value)}</dd></div>")
         out.append("</dl>")
 
+    q = v.quality
+    if q is not None and not q.error and q.pillars:
+        scored = [x for x in q.pillars if x.score is not None]
+        if scored:
+            low = min(scored, key=lambda x: x.score or 0)
+            out.append(f'<p class="small qlink">Data quality: six pillar scores from 0 to 100, the '
+                       f"lowest {_e(low.title or low.name)} at {int(low.score or 0)}. "
+                       '<a href="#quality">See the scores and what they are made of</a>.</p>')
     if v.columns:
         out.append(_guard(lambda: _strip(p), "column strip"))
 
@@ -697,6 +930,7 @@ def _card(p: _Page, k: int, c: ColumnView, compact: bool) -> str:
         more = fmt.plural(rest, "more alert")
         verb = "names" if rest == 1 else "name"
         out.append(f'<p class="small"><a href="#alerts">{more}</a> {verb} this column.</p>')
+    out.append(_guard(lambda: _card_quality(p, name, compact), "quality line"))
     for u in c.unread or []:
         out.append(f'<p class="small">Not described here: {_e(u.what or "an entry")} '
                    f"(<code>{_e(u.where)}</code>).</p>")
@@ -1763,6 +1997,7 @@ def render(view: ReportView, *, detail: str = "full", alerts: Sequence[Alert] | 
 
     sections = [
         _guard(lambda: _overview(p, heading, notices), "overview"),
+        _guard(lambda: _quality(p), "section"),
         _guard(lambda: _columns(p), "section"),
         _guard(lambda: _relationships(p), "section"),
         _guard(lambda: _structure(p), "section"),

@@ -601,6 +601,11 @@ def summary(view: ReportView, alerts: Sequence[Alert]) -> str:
     if st:
         lines.append("Structure: " + ", ".join(st))
 
+    q = view.quality
+    if q is not None and q.pillars:
+        bits = [f"{x.title or x.name} {x.score if x.score is not None else 'n/a'}"
+                for x in q.pillars]
+        lines.append("Data quality: " + ", ".join(bits))
     acts = [a for a in alerts if a.severity == "act"]
     notes = [a for a in alerts if a.severity != "act"]
     if acts or notes:

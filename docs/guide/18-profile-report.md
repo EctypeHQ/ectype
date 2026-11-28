@@ -94,12 +94,22 @@ The sections come in this order, and a rail on the left links to each.
   found ("a table of 400 rows and 7 columns: …"), the alerts worth acting on are listed first,
   and a strip with one cell per column shows how full each column is and which ones the model
   leaves out.
+- **Data quality.** A scorecard of six pillars (completeness, uniqueness, validity,
+  consistency, timeliness, plausibility), each scored from 0 to 100 by the share of the table
+  its checks flag, with a thin bar, the question it answers and, one tap away, *What it is made
+  of*: the formula with this table's numbers. Below it, each pillar's findings, most points
+  first, each in a sentence with its share and count, the check, its weight and the columns
+  (linked to their cards), then the findings that are stated and not scored and the list of
+  the pillar's checks with any that did not run and why. A pillar with nothing to check says
+  "not applicable". The section is drawn from the analysis stored in the fingerprint, which
+  a fit under `research` writes; a fingerprint without one says so. See
+  [Data quality](21-data-quality.md).
 - **Columns.** One card per column, in table order. A chart rebuilt from the model fitted to
   the column: a histogram for numbers and dates (point masses such as an exact 0 drawn apart
   from the bars, a triangle at the median), bars for categories with the pooled rare values as
   one bar. Next to it the key figures (empty cells, distinct values, quantiles, the most common
   value), how the column is produced (modeled, computed, a regenerated key, stand-in tokens,
-  left out) and the engine's own notes. The card of a timestamp also says what its time of
+  left out) and the engine's own notes, and up to two data quality findings about the column. The card of a timestamp also says what its time of
   day keeps (the step its values are on, rounding to quarter hours and the like, midnight for
   a date stored as a timestamp) and draws its rows per hour of the day. A filter box narrows
   the cards by name.
@@ -248,7 +258,9 @@ generate from it, fit it with `ectype profile` and report on the `.dfp`.
 ## Compare two fingerprints
 
 Give `ectype report` two fingerprints and it writes a comparison page instead: the first is
-the reference, the second is compared with it. Here the second is a later batch of orders,
+the reference, the second is compared with it. The page also sets the two tables' data quality scores side
+by side and lists the quality findings that appeared in the second and the ones that went
+away. Here the second is a later batch of orders,
 with higher prices and a different mix of regions:
 
 ```python

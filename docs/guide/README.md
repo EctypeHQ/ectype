@@ -51,6 +51,7 @@ Code blocks on one page build on each other: run them in order in one Python ses
 | [18 Profile report](18-profile-report.md) | one HTML page that describes a table, built from its fingerprint |
 | [19 Using Ectype from an AI agent](19-agents-and-mcp.md) | calling the library or CLI from an agent's shell; the `ectype-mcp` server, with its seven tools and safety model |
 | [20 Versions and compatibility](20-versions-and-compatibility.md) | package and format versions, what a newer or older engine does with a fingerprint, reproducibility across versions |
+| [21 Data quality](21-data-quality.md) | six pillars of data quality scored from 0 to 100 at every fit, what each check flags, the formula, what is stored |
 
 ## Conventions
 

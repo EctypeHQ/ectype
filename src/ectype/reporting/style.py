@@ -254,6 +254,44 @@ table.two tbody th{font-weight:500;color:var(--ink-2)}
 """
 
 
+# -- data quality (ADR-0027) ----------------------------------------------------------------------
+# The scorecard: six tiles, the number in ink and a thin purple bar on the track. No colour
+# carries a verdict (no red, amber, green): the bar is the score, nothing else; a pillar that
+# does not apply has an empty, dashed track and says why in words.
+CSS += """
+.qcard{list-style:none;margin:6px 0 14px;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;max-width:920px}
+.qp{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 14px 10px;min-width:0}
+.qhead{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin:0 0 6px}
+.qt{font-weight:650;color:var(--ink);text-decoration:none}
+.qt:hover{text-decoration:underline}
+.qs{font-size:1.9rem;line-height:1;font-weight:700;letter-spacing:-.02em;font-variant-numeric:tabular-nums;color:var(--ink)}
+.qp.na .qs{font-size:1.05rem;font-weight:600;color:var(--ink-3)}
+.qbar{display:block;height:6px;border-radius:3px;background:var(--track);overflow:hidden;margin:0 0 8px}
+.qbar span{display:block;height:100%;background:var(--purple);border-radius:3px}
+.qp.na .qbar{background:transparent;border:1px dashed var(--ink-3);height:6px}
+.qq{margin:0;font-size:.84rem;color:var(--ink-2)}
+.qn{margin:4px 0 0;font-size:.8rem;color:var(--ink-3)}
+.qmade{margin:8px 0 0;font-size:.8rem;color:var(--ink-2);border-top:1px solid var(--line);padding-top:6px}
+.qmade summary{cursor:pointer;color:var(--ink-3)}
+.qmade p{margin:6px 0}.qmade ul{margin:4px 0;padding-left:16px}
+.qmade code{font-size:.78rem}
+h3.qh{margin:26px 0 8px;display:flex;gap:10px;align-items:baseline}
+h3.qh .num{font-weight:600}
+.qf{list-style:none;margin:0 0 8px;padding:0;max-width:86ch}
+.qf li{display:grid;grid-template-columns:64px minmax(0,1fr);gap:12px;align-items:start;padding:7px 0;border-bottom:1px solid var(--line)}
+.qf .meter{margin-top:.6em}
+.qf .meter span{background:var(--purple)}
+.qf .meter.few{background:repeating-linear-gradient(90deg,var(--track) 0 3px,transparent 3px 6px)}
+.qtext{display:block}
+.qmeta{display:block;font-size:.8rem;color:var(--ink-3)}
+.qline .lvl{text-decoration:none}
+p.qlink{margin:0 0 14px}
+@media (max-width:860px){.qcard{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.qs{font-size:1.5rem}.qp{padding:10px 10px 8px}.qf li{grid-template-columns:40px minmax(0,1fr);gap:8px}}
+@media (max-width:340px){.qcard{grid-template-columns:minmax(0,1fr)}}
+@media print{.qp{break-inside:avoid}}
+"""
+
+
 #: progressive enhancement only: the column filter and opening ``<details>`` for printing
 SCRIPT: str = (
     "(function(){var d=document,f=d.querySelector('form.filter');"

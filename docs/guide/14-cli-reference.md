@@ -38,6 +38,7 @@ Add `--debug` (to any command) for the full traceback.
 | [`author`](#author) | Build a fingerprint from a JSON spec with no source data. |
 | [`schema`](#schema) | Print the manifest JSON Schema, or write it with `-o`. |
 | [`relational`](#relational) | Multi-table fingerprints (`.dfpr`). |
+| [`quality`](#quality) | Print the data quality analysis of a table (or of a `research` fingerprint); with `--details`, write a local page of examples read from the table. |
 | [`report`](#report) | Write a one-page HTML profile of a fingerprint (or of a table fitted first), or a comparison page of two fingerprints. |
 
 ## Global options
@@ -51,6 +52,7 @@ positional arguments:
   COMMAND
     profile    fit a fingerprint to a table
     inspect    show a fingerprint's manifest
+    quality    data quality analysis of a table, by pillar
     constraints
                list suggested/confirmed constraints; confirm suggestions
     generate   generate synthetic rows
@@ -77,7 +79,7 @@ exit codes: 0 ok, 1 a check failed, 2 usage error or missing input, 3 any other 
 
 ## profile
 
-Fit a fingerprint to a table and write a `.dfp`. Reads `.parquet`, `.csv`, `.arrow` and the other formats `read_table` accepts. `--override` sets a column's logical type and/or role (`store=categorical`, `comment=:excluded`, `zip=categorical:feature`); `name=:pseudonym` replaces a column's values by stand-in tokens and `name=:feature` keeps the real values of a column the profiler pseudonymised (see [Personal-looking columns](04-profiling.md#personal-looking-columns)). `--constraint` adds a hard constraint; `--derived` a computed column. `--structure` chooses which relationships are modeled directly, so that they hold by construction: with `auto` (the default) and `confirmed`, a constraint that orders two columns (`start <= end`) or states an identity (`total == qty * price`) is, and `auto` also takes the near-certain suggestions, computes columns that are a function of another column and keeps the weekly pattern of dates (see [Weekly patterns of dates](04-profiling.md#weekly-patterns-of-dates)); every other constraint, and every constraint with `off`, is enforced by rejection. `--effort` chooses how much fitting time to spend when you would rather not name a model (`fast`: the Gaussian copula; `balanced`, the default: the chain copula, with its tree search limited on very wide or tall tables; `best`: the chain copula in full); `--joint` names the joint model yourself and wins over `--effort`; `--joint-option` passes an option to the model's fit (see [Joint models](04-profiling.md#joint-models)). `--temporal time=COL[,entity=COL]` (or `--temporal auto`) fits a temporal section as well (see [Time series](10-time-series.md)); without it the profiler looks for a panel or series and prints what it suggests, and `--no-temporal-suggestions` turns that off (see [Suggested panels](10-time-series.md#suggested-panels)). Prints a summary, the joint model that was fitted and why (and what was limited to keep the fit short, if anything was), the number of suggested constraints and any disclosure warnings. See [Profiling](04-profiling.md) and [Structural relationships](04-profiling.md#structural-relationships). `name=:reference` models a repeating key by how many rows share it and generates fresh keys (see [Reference keys](04-profiling.md#reference-keys)). `--entity` declares an [entity group](04-profiling.md#entity-groups): `--entity branch=branch_town,branch_manager`. `--rare-stand-ins pool` writes the rows of a pseudonymised column that hold a rare value as `__other__` instead of fresh stand-ins (see [Personal-looking columns](04-profiling.md#personal-looking-columns)). `--email-domains providers` keeps the public mail providers of an identifier column of e-mail addresses, with their shares; by default (`replace`) nothing about its domains is stored (see [Privacy](12-privacy.md)). `--no-copies` models a column that is a copy of another on most rows as two columns (see [Copies and near-copies](04-profiling.md#copies-and-near-copies)).
+Fit a fingerprint to a table and write a `.dfp`. Reads `.parquet`, `.csv`, `.arrow` and the other formats `read_table` accepts. `--override` sets a column's logical type and/or role (`store=categorical`, `comment=:excluded`, `zip=categorical:feature`); `name=:pseudonym` replaces a column's values by stand-in tokens and `name=:feature` keeps the real values of a column the profiler pseudonymised (see [Personal-looking columns](04-profiling.md#personal-looking-columns)). `--constraint` adds a hard constraint; `--derived` a computed column. `--structure` chooses which relationships are modeled directly, so that they hold by construction: with `auto` (the default) and `confirmed`, a constraint that orders two columns (`start <= end`) or states an identity (`total == qty * price`) is, and `auto` also takes the near-certain suggestions, computes columns that are a function of another column and keeps the weekly pattern of dates (see [Weekly patterns of dates](04-profiling.md#weekly-patterns-of-dates)); every other constraint, and every constraint with `off`, is enforced by rejection. `--effort` chooses how much fitting time to spend when you would rather not name a model (`fast`: the Gaussian copula; `balanced`, the default: the chain copula, with its tree search limited on very wide or tall tables; `best`: the chain copula in full); `--joint` names the joint model yourself and wins over `--effort`; `--joint-option` passes an option to the model's fit (see [Joint models](04-profiling.md#joint-models)). `--temporal time=COL[,entity=COL]` (or `--temporal auto`) fits a temporal section as well (see [Time series](10-time-series.md)); without it the profiler looks for a panel or series and prints what it suggests, and `--no-temporal-suggestions` turns that off (see [Suggested panels](10-time-series.md#suggested-panels)). Prints a summary, the joint model that was fitted and why (and what was limited to keep the fit short, if anything was), the number of suggested constraints and any disclosure warnings. See [Profiling](04-profiling.md) and [Structural relationships](04-profiling.md#structural-relationships). `name=:reference` models a repeating key by how many rows share it and generates fresh keys (see [Reference keys](04-profiling.md#reference-keys)). `--entity` declares an [entity group](04-profiling.md#entity-groups): `--entity branch=branch_town,branch_manager`. `--rare-stand-ins pool` writes the rows of a pseudonymised column that hold a rare value as `__other__` instead of fresh stand-ins (see [Personal-looking columns](04-profiling.md#personal-looking-columns)). `--email-domains providers` keeps the public mail providers of an identifier column of e-mail addresses, with their shares; by default (`replace`) nothing about its domains is stored (see [Privacy](12-privacy.md)). `--no-copies` models a column that is a copy of another on most rows as two columns (see [Copies and near-copies](04-profiling.md#copies-and-near-copies)). The fit also analyses the data quality of the table and the summary ends with the six pillar scores and the three most important findings; under `standard` and `strict` the analysis stays with the data (shown here and by `ectype quality DATA`, never written to the fingerprint), under `research` it is stored; `--no-quality` skips the analysis (see [Data quality](21-data-quality.md)).
 
 ```text
 usage: ectype profile [-h] [--debug] -o OUTPUT [--policy {strict,standard,research}]
@@ -89,7 +91,7 @@ usage: ectype profile [-h] [--debug] -o OUTPUT [--policy {strict,standard,resear
                       [--joint {chain_copula,gaussian_copula,forest_copula,gaussian_mixture_copula,vine_copula,auto,independent}]
                       [--joint-option KEY=VALUE] [--structure {auto,confirmed,off}]
                       [--rare-stand-ins {expand,pool}] [--email-domains {replace,providers}]
-                      [--progress | --no-progress]
+                      [--progress | --no-progress] [--quality | --no-quality]
                       input
 
 positional arguments:
@@ -163,6 +165,10 @@ options:
                         show the expected fit time and the step the fit is in, on standard error,
                         when the fit is expected to take more than 10 seconds (default: only when
                         standard error is a terminal)
+  --quality, --no-quality
+                        analyse the data quality of the table (six pillars scored from 0 to 100,
+                        shown at every fit; stored in the fingerprint under research only;
+                        default: on); --no-quality skips it
 ```
 
 **Progress and quiet operation.** A fit that the engine expects to take more than 10 seconds
@@ -192,7 +198,7 @@ note.
 
 ## inspect
 
-Print a fingerprint: a human summary (default), or the manifest as YAML or JSON. Sealed target values are never printed, only their counts, families and seal hash. When the fingerprint models relationships directly, the summary lists them under `Transforms:` (target, kind, the base or inputs, and the rule), and the column table shows a computed column's effective model, such as `start + delta (gamma)` or `qty * price`.
+Print a fingerprint: a human summary (default), or the manifest as YAML or JSON. Sealed target values are never printed, only their counts, families and seal hash. The summary ends with the whole data quality analysis of a `research` fingerprint, or a line saying the file holds none (see [Data quality](21-data-quality.md)); with `--format json` or `yaml` the analysis is under the key `quality`, next to the manifest. When the fingerprint models relationships directly, the summary lists them under `Transforms:` (target, kind, the base or inputs, and the rule), and the column table shows a computed column's effective model, such as `start + delta (gamma)` or `qty * price`.
 
 ```text
 usage: ectype inspect [-h] [--debug] [--format {yaml,json,summary}] fingerprint
@@ -509,6 +515,43 @@ options:
   --debug            show full tracebacks on errors
   --table NAME=PATH
   --json JSON
+```
+
+## quality
+
+Print the data quality analysis of a table: the six pillar scores with the inputs of each
+(`R`, `C`, `E`, `K`), every finding most important first, and the checks that did not run and
+why. INPUT is a table, fitted in memory first (`--policy` applies), or a `.dfp`: under
+`standard` and `strict` the analysis stays with the data, so only a `research` fingerprint
+holds one. `--json OUT.json` also writes the analysis. `--details OUT.html` reads the table again
+(give it as INPUT, with `--fingerprint FP.dfp`) and writes a local page of example rows and
+values for each finding; that page holds values from the data, says so at the top, and is not
+for sharing. Nothing of it enters the fingerprint. See [Data quality](21-data-quality.md).
+
+```text
+usage: ectype quality [-h] [--debug] [--fingerprint FP.dfp] [--details OUT.html]
+                      [--json OUT.json] [--policy {strict,standard,research}]
+                      INPUT
+
+Print the data quality analysis of a table: six pillars (completeness, uniqueness, validity,
+consistency, timeliness, plausibility), each scored from 0 to 100 from the shares its checks
+flag, and the findings, most important first. Under standard and strict the analysis stays with
+the data (give the table as INPUT); under research it is stored in the fingerprint, and a .dfp
+shows it. With --details, read the table again and write a local page of example rows for each
+finding: it holds values from the data and is not for sharing.
+
+positional arguments:
+  INPUT                 a fingerprint (.dfp), or a table (.csv, .parquet, ...) to analyse
+
+options:
+  -h, --help            show this help message and exit
+  --debug               show full tracebacks on errors
+  --fingerprint FP.dfp  with a table as INPUT: the fingerprint fitted to it (default: fit one in
+                        memory)
+  --details OUT.html    write a local page of examples for each finding (needs the table)
+  --json OUT.json       also write the analysis as JSON here
+  --policy {strict,standard,research}
+                        disclosure policy of the fit, for a table without --fingerprint
 ```
 
 ## report

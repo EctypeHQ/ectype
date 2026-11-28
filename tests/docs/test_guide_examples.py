@@ -182,13 +182,14 @@ EXPECTED_PAGES = {
     "18-profile-report.md",
     "19-agents-and-mcp.md",
     "20-versions-and-compatibility.md",
+    "21-data-quality.md",
 }
 
 
 def test_guide_has_pages():
     names = {p.name for p in PAGES}
     assert names == EXPECTED_PAGES, sorted(names ^ EXPECTED_PAGES)
-    assert len(PAGES) == 21
+    assert len(PAGES) == 22
 
 
 @pytest.mark.parametrize("page", PAGES, ids=[p.name for p in PAGES])

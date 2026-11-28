@@ -203,6 +203,41 @@ with every output shown.
 
 </td>
 </tr>
+<tr>
+<td colspan="2" valign="top">
+
+### 🩺 Data quality, scored at every fit
+- Every fit checks the table it learns from and scores six pillars from 0 to 100:
+  completeness, uniqueness, validity, consistency, timeliness and plausibility.
+- The checks build on what the engine learns while it models a table (orderings, totals,
+  keys, panels) and add missing-value words and sentinels, duplicates, text in number
+  columns, unreadable dates, gaps in time coverage and more. Each score is a stated
+  formula, shown with its inputs.
+- Under `standard` and `strict` the analysis stays with the data: shown at every fit and
+  by `ectype quality DATA`, never written to the fingerprint. Under `research` it is stored,
+  so `ectype report` shows it without the data.
+
+```text
+$ ectype profile orders.csv -o orders.dfp
+  Data quality (scores from 0 to 100; what each check flags, not whether values are true):
+    Completeness   99  1 finding
+    Uniqueness    100  0 findings
+    Validity      100  0 findings
+    Consistency    99  1 finding
+    Timeliness    100  0 findings
+    Plausibility  100  0 findings
+    Most important:
+      - The ordering `ordered <= shipped` is broken on 12 of 2,000 rows (0.60%).
+      - `region` holds a missing-value word (N/A) on 50 of 2,000 rows (2.5%).
+      (computed from the data; under the standard policy it is not stored in the
+      fingerprint. See it again with ectype quality orders.csv, example rows with
+      --details OUT.html)
+```
+
+[Data quality in the guide](docs/guide/21-data-quality.md) has every check and the formula.
+
+</td>
+</tr>
 </table>
 
 ## What people use it for
@@ -314,6 +349,8 @@ Python API reference. A test executes every example in the guide.
   library and the CLI from its shell, and
   [`ectype-mcp`](https://github.com/EctypeHQ/ectype-mcp), the MCP server, a separate
   package (tested with Claude Code)
+- [Data quality](docs/guide/21-data-quality.md): the six pillars, what each check flags and
+  how a score is computed
 - [Versions and compatibility](docs/guide/20-versions-and-compatibility.md): what a newer or
   older engine does with your fingerprints, and how version numbers move
 - [Design document](docs/design.md): concepts, architecture and research plan
@@ -323,7 +360,7 @@ Python API reference. A test executes every example in the guide.
 
 ## Status
 
-Version 0.2.0, covered by 3,384 automated tests, including one that
+Version 0.3.0, covered by 3,498 automated tests, including one that
 runs every example in the user guide. The fingerprint format is `0.5.0`, versioned separately
 from the package: a newer engine reads every fingerprint written by an older one of the same
 major format version, and the repository keeps a saved fingerprint of each released format

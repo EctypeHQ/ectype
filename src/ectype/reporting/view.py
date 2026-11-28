@@ -512,6 +512,85 @@ class Privacy:
     other_facts: list[Fact] = field(default_factory=list)     # policy fields not known above
 
 
+# -- data quality (ADR-0027) ------------------------------------------------------------------
+
+
+@dataclass
+class QualityFinding:
+    """One finding of the data quality analysis, as the fingerprint stores it. ``count`` is
+    ``None`` when the policy stores it as "fewer than ``below``"; ``share`` is then ``None``
+    too. ``text`` is the engine's sentence (column names in backticks). ``weight`` 0 marks a
+    finding that is stated and not scored."""
+
+    pillar: str = ""
+    check: str = ""
+    label: str = ""
+    basis: str = ""                           # "cells", "rows", "periods", "entities", ...
+    weight: float = 0.0
+    columns: list[str] = field(default_factory=list)
+    count: int | None = None
+    below: int | None = None
+    of: int | None = None
+    share: float | None = None
+    points: float = 0.0
+    text: str = ""
+    rows: str = "all"                         # "all" or "fit": the rows the check saw
+
+
+@dataclass
+class QualityCheck:
+    """A named check: its pillar, what it flags, whether it ran (``"ran"``,
+    ``"not_applicable"``, ``"not_run"``) and why not."""
+
+    check: str = ""
+    pillar: str = ""
+    label: str = ""
+    about: str = ""
+    basis: str = ""
+    weight: float = 0.0
+    status: str = ""
+    reason: str = ""
+    rows: str = "all"
+
+
+@dataclass
+class QualityPillar:
+    """One pillar: ``score`` 0 to 100, or ``None`` with ``status`` ``"not_applicable"`` or
+    ``"not_measured"`` and the ``reason``. ``R``, ``C``, ``E``, ``K`` are the inputs of the
+    score (rows, cells, entities flagged; columns examined)."""
+
+    name: str = ""
+    title: str = ""
+    question: str = ""
+    status: str = ""
+    score: int | None = None
+    reason: str = ""
+    R: float | None = None
+    C: float | None = None
+    E: float | None = None
+    K: int | None = None
+    n_findings: int = 0
+    n_stated: int = 0
+
+
+@dataclass
+class Quality:
+    """The data quality analysis of the source table (``None`` on the view when the
+    fingerprint holds none). ``findings`` are in the order the engine stored them: by pillar,
+    most points first."""
+
+    pillars: list[QualityPillar] = field(default_factory=list)
+    findings: list[QualityFinding] = field(default_factory=list)
+    checks: list[QualityCheck] = field(default_factory=list)
+    rows: int | None = None
+    rows_fit: int | None = None
+    min_count: int | None = None
+    lowest: str = ""                          # name of the lowest scored pillar
+    not_listed: int = 0
+    cannot: str = ""                          # what no analysis of a table can see
+    error: str = ""                           # the analysis failed at fit time: why
+
+
 # -- the whole report -------------------------------------------------------------------------
 
 
@@ -550,6 +629,8 @@ class ReportView:
     unread: list[Unread] = field(default_factory=list)
     #: temporal / population / relational sections that are present, by name
     extra_sections: list[str] = field(default_factory=list)
+    #: the data quality analysis of the source table (ADR-0027), when the fingerprint has one
+    quality: Quality | None = None
 
     def column(self, name: str) -> ColumnView | None:
         for c in self.columns:
@@ -635,6 +716,7 @@ __all__ = [
     "AXES", "HANDLINGS", "VIEW_VERSION", "Atom", "ColumnGroup", "ColumnView", "Computed",
     "Constraint", "DriftColumn", "DriftPair", "DriftView", "EntityAttribute", "EntityGroup",
     "Fact", "Histogram", "Level", "Levels", "Matrix", "NotApplied", "Ordering", "Overview",
-    "Pair", "PersonalColumn", "PooledColumn", "Privacy", "ReferenceKey", "Relationships",
+    "Pair", "PersonalColumn", "PooledColumn", "Privacy", "Quality", "QualityCheck",
+    "QualityFinding", "QualityPillar", "ReferenceKey", "Relationships",
     "ReportView", "Structure", "SumRule", "TimeOfDay", "Unread", "WeeklyPattern",
 ]

@@ -164,7 +164,7 @@ Validation PASSED  fingerprint ce45b36a45c0  policy=standard  rows=5000
   calibration  43/43 statistics within tolerance (100.0%); used in tuning, so not part of the result
   sealed       40/40 statistics within tolerance (100.0%); never used in tuning: these decide the result
                0 fail beyond sampling noise (sensitivity standard: false-discovery rate 0.05)
-  calibration minus sealed: +0.0 points (a large gap: fitted to the tuning targets, not the data)
+  calibration minus sealed: +0.0 points (a large positive gap means fitted to the tuning targets, not the data)
 ```
 
 On the command line, the same spec as a JSON file:

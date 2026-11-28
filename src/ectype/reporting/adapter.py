@@ -130,6 +130,7 @@ KNOWN_KEYS: dict[str, frozenset[str]] = {
         "ratios",            # not shown: each ratio is in model.sums, on its column's card
         "budget",            # not shown: the row limit of the fit (ADR-0024); `ectype profile`
                              # and `ectype inspect` print its notes
+        "quality",           # read_quality (ADR-0027), when written to the manifest
         # written by mutate and merge; the page says how the fingerprint was made (lineage)
         # and does not show their detail
         "targets_source", "merge_dropped_constraints", "merge_scoped_constraints",
@@ -138,6 +139,7 @@ KNOWN_KEYS: dict[str, frozenset[str]] = {
         "associations", "excluded_columns", "pseudonymised_columns",
         "joint",                                         # read_joint_diagnostics
         "marginal_selection",                            # not shown
+        "quality",                                       # read_quality (ADR-0027)
         "scenario"}),                                    # mutate's own report: not shown
 }
 
@@ -438,6 +440,7 @@ class _Builder:
         self.guard("relationships", self.read_relationships)
         self.guard("structure", self.read_structure)
         self.guard("privacy", self.read_privacy)
+        self.guard("quality", self.read_quality)
 
     def index(self) -> None:
         m = self.m
@@ -1704,6 +1707,57 @@ class _Builder:
                                                    reason=_text(_get(rec, "reason"))))
 
     # -- privacy ------------------------------------------------------------------------------
+    def read_quality(self) -> None:
+        """The data quality record (ADR-0027): in the container's diagnostics, or in the
+        manifest's. Every field is read with a default; an unknown pillar or check is shown
+        by its stored name."""
+        rec = _get(self.cdiag, "quality")
+        if not isinstance(rec, Mapping):
+            rec = _get(self.mdiag, "quality")
+        if not isinstance(rec, Mapping):
+            return
+        q = v.Quality(rows=_int(_get(rec, "rows")),
+                      rows_fit=_int(_get(_d(_get(rec, "rows_checked")), "fit")),
+                      min_count=_int(_get(rec, "min_count")),
+                      not_listed=_int(_get(rec, "findings_not_listed")) or 0,
+                      cannot=_text(_get(rec, "cannot")), error=_text(_get(rec, "error")))
+        for p in _l(_get(rec, "pillars")):
+            if not isinstance(p, Mapping):
+                continue
+            q.pillars.append(v.QualityPillar(
+                name=_s(_get(p, "pillar")), title=_s(_get(p, "title")),
+                question=_text(_get(p, "question")), status=_s(_get(p, "status")),
+                score=_int(_get(p, "score")), reason=_text(_get(p, "reason")),
+                R=_num(_get(p, "R")), C=_num(_get(p, "C")), E=_num(_get(p, "E")),
+                K=_int(_get(p, "K")), n_findings=_int(_get(p, "findings")) or 0,
+                n_stated=_int(_get(p, "stated")) or 0))
+        labels: dict[str, str] = {}
+        for c in _l(_get(rec, "checks")):
+            if not isinstance(c, Mapping) or not _s(_get(c, "check")):
+                continue
+            chk = v.QualityCheck(
+                check=_s(_get(c, "check")), pillar=_s(_get(c, "pillar")),
+                label=_text(_get(c, "label")), about=_text(_get(c, "about")),
+                basis=_s(_get(c, "basis")), weight=_num(_get(c, "weight")) or 0.0,
+                status=_s(_get(c, "status")), reason=_text(_get(c, "reason")),
+                rows=_s(_get(c, "rows"), "all"))
+            labels[chk.check] = chk.label
+            q.checks.append(chk)
+        for f in _l(_get(rec, "findings")):
+            if not isinstance(f, Mapping):
+                continue
+            check = _s(_get(f, "check"))
+            q.findings.append(v.QualityFinding(
+                pillar=_s(_get(f, "pillar")), check=check, label=labels.get(check, check),
+                basis=_s(_get(f, "basis")), weight=_num(_get(f, "weight")) or 0.0,
+                columns=_strs(_get(f, "columns")), count=_int(_get(f, "count")),
+                below=_int(_get(f, "below")), of=_int(_get(f, "of")),
+                share=_num(_get(f, "share")), points=_num(_get(f, "points")) or 0.0,
+                text=_text(_get(f, "text")), rows=_s(_get(f, "rows"), "all")))
+        low = _d(_get(rec, "lowest"))
+        q.lowest = _s(_get(low, "pillar"))
+        self.view.quality = q
+
     def read_privacy(self) -> None:
         pv = self.view.privacy
         pol = self.policy

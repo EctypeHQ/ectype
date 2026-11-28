@@ -511,8 +511,8 @@ class ValidationReport(ReportShell):
                 lines.append(f"  {'':<12} {len(self.sealed_failures)} {self._verdict_rule()}")
         gap = self.fidelity_gap["pass_rate_gap"]
         if gap is not None:
-            lines.append(f"  calibration minus sealed: {100 * gap:+.1f} points (a large gap: "
-                         "fitted to the tuning targets, not the data)")
+            lines.append(f"  calibration minus sealed: {100 * gap:+.1f} points (a large positive gap "
+                         "means fitted to the tuning targets, not the data)")
         worst = [(s.name, r) for s in self.sections.values() for r in s.worst(3)
                  if not r.passed]
         if worst:

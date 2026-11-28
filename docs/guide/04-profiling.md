@@ -46,6 +46,7 @@ orders = pl.DataFrame({
 | `name` | `"dataset"` | Dataset name recorded in the manifest, shown by `ectype inspect` and in reports. The default is `"dataset"` also when the table is given as a file path: a file name can carry a client or project name, so it is stored only when you pass it. `ectype.fit` takes it too; `ectype profile` takes `--name` and, without it, prints the file's name as a suggestion. |
 | `row_limit` | `"default"`: by `effort` | The most rows the statistics are learned from: 200,000 for `"fast"`, 500,000 for `"balanced"`, every row for `"best"`; `None` uses every row. See [Large tables](#large-tables). |
 | `progress` | `None` | A callable that receives each step of the fit and the expected fit time (`ectype.budget.FitProgress`). See [Large tables](#large-tables). |
+| `quality` | `"auto"` | `"auto"` analyses the data quality of the table while it is fitted (six pillars scored from 0 to 100, shown at the fit and stored in the fingerprint under `research`); `"off"` skips it. See [Data quality](21-data-quality.md). |
 | `max_pairs` | `200` | Cap on the number of column pairs that get bivariate targets. |
 | `suggest_constraints` | `True` | Infer candidate constraints (never binding until confirmed). |
 | `temporal` | `None` | `"auto"`, `{"time_col": ..., "entity_col": ..., "value_cols": [...]}` or a suggestion from `fp.temporal_suggestions`. See [Time series](10-time-series.md). |
@@ -1666,7 +1667,7 @@ ectype inspect orders.dfp --format yaml
 ```text
 Fingerprint: orders
   format version : 0.5.0
-  engine version : 0.2.0
+  engine version : 0.3.0
   created        : …
   source         : 1000 rows x 8 columns
   policy         : standard
