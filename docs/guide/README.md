@@ -49,7 +49,7 @@ Code blocks on one page build on each other: run them in order in one Python ses
 | [16 File format](16-file-format.md) | what is inside a `.dfp` and how it is loaded |
 | [17 Troubleshooting](17-troubleshooting.md) | FAQ and known limitations |
 | [18 Profile report](18-profile-report.md) | one HTML page that describes a table, built from its fingerprint |
-| [19 Using Ectype from an AI agent](19-agents-and-mcp.md) | calling the library or CLI from an agent's shell; the `ectype-mcp` server, coming next, with its seven tools and safety model |
+| [19 Using Ectype from an AI agent](19-agents-and-mcp.md) | calling the library or CLI from an agent's shell; the `ectype-mcp` server, with its seven tools and safety model |
 | [20 Versions and compatibility](20-versions-and-compatibility.md) | package and format versions, what a newer or older engine does with a fingerprint, reproducibility across versions |
 
 ## Conventions

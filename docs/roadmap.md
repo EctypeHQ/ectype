@@ -38,6 +38,10 @@ What Ectype does today, what is coming next, and where it is heading. Updated wi
 - **Scenarios:** mutate, merge and interpolate; authoring a fingerprint from a specification.
 - **Scale:** DuckDB sources, out-of-core profiling sketches, and parallel generation that is
   byte-identical to sequential.
+- **For AI agents:** [`ectype-mcp`](https://github.com/EctypeHQ/ectype-mcp), an MCP server in
+  a separate package, so an agent can create a table from a spec, profile a real one, generate
+  more rows and check the result itself. Tested with Claude Code; see
+  [Using Ectype from an AI agent](guide/19-agents-and-mcp.md).
 
 Measured results against established synthesizers are in the
 [benchmark report](results/compete.md). Privacy measured with outside tools (Anonymeter and NIST
@@ -45,9 +49,6 @@ SDNist) is in [privacy reference points](results/privacy-reference.md).
 
 ## Next
 
-- **An MCP server,** `ectype-mcp`, released as a separate package, so AI agents can create a
-  table from a spec, profile a real one, generate more rows and check the result themselves.
-  Tested with Claude Code; see [Using Ectype from an AI agent](guide/19-agents-and-mcp.md).
 - **Panels detected automatically,** with time series and keys offered as suggestions.
 - **A second public benchmark** on government, health and finance tables.
 

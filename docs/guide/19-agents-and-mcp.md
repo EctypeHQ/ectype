@@ -12,17 +12,16 @@ NumPy script, runs it and checks nothing. Ectype gives the agent a better path:
 - **Same seed, same file.** The same spec, row count and seed give the same rows.
 - **Local.** Authoring, generation and validation run on the machine, with no network.
 
-An agent with a shell calls the library or the CLI directly, today: see
+An agent with a shell calls the library or the CLI directly: see
 [Calling the library or the CLI directly](#calling-the-library-or-the-cli-directly). The MCP
-server `ectype-mcp`, coming next as a separate package, will put the same steps behind seven
-tools.
+server `ectype-mcp`, a separate package, puts the same steps behind seven tools.
 
 ## The MCP server
 
-`ectype-mcp` is an MCP (Model Context Protocol) server built on this engine, coming next. An
-MCP client hands its tools to the model, and the model calls them like functions. It is a
-separate package that ships after the engine, and will install with `pip install ectype-mcp`.
-This section describes it as it will ship.
+[`ectype-mcp`](https://github.com/EctypeHQ/ectype-mcp) is an MCP (Model Context Protocol)
+server built on this engine. An MCP client hands its tools to the model, and the model calls
+them like functions. It is a separate package: install it with `pip install ectype-mcp`.
+This section describes version 0.1.0; its own README is the full reference.
 
 ### The seven tools
 
@@ -231,7 +230,8 @@ A spec can state:
 ## Where the limits are
 
 What the engine does not model is listed once, in
-[Known limitations](17-troubleshooting.md#known-limitations). The `ectype-mcp` package will
-ship with its own guide for models, including the spec features its tools accept.
+[Known limitations](17-troubleshooting.md#known-limitations). The `ectype-mcp` package has
+[its own guide for models](https://github.com/EctypeHQ/ectype-mcp/blob/main/docs/for-agents.md),
+including the spec features its tools accept.
 
 Next: [Versions and compatibility](20-versions-and-compatibility.md).

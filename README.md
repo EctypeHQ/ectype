@@ -311,8 +311,9 @@ walkthrough to time series, multi-table data, privacy, drift checks in CI and th
 Python API reference. A test executes every example in the guide.
 
 - [Using Ectype from an AI agent](docs/guide/19-agents-and-mcp.md): how an agent calls the
-  library and the CLI from its shell, and `ectype-mcp`, the MCP server coming next as a
-  separate package (tested with Claude Code)
+  library and the CLI from its shell, and
+  [`ectype-mcp`](https://github.com/EctypeHQ/ectype-mcp), the MCP server, a separate
+  package (tested with Claude Code)
 - [Versions and compatibility](docs/guide/20-versions-and-compatibility.md): what a newer or
   older engine does with your fingerprints, and how version numbers move
 - [Design document](docs/design.md): concepts, architecture and research plan
