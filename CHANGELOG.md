@@ -11,7 +11,7 @@ same rows as 0.2.0, and the benchmark results published for 0.2.0 stand. The fin
 format stays 0.5.0, and 0.2.0 reads files written by 0.3.0.
 
 ### Data quality, by pillar
-- **A data quality analysis of the source table, in the fingerprint and on the report page**
+- **A data quality analysis of the source table at every fit**
   ([ADR-0027](docs/adr/0027-data-quality.md)). Every fit now checks the table it learns from
   and scores six pillars from 0 to 100: completeness, uniqueness, validity, consistency,
   timeliness and plausibility. The checks reuse what the engine already finds while it models
