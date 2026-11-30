@@ -2,13 +2,13 @@
 
 ## 0.3.1 (2026-11-30)
 
-Version 0.3.1 repairs two faults in what a fingerprint stores. In the first, a column with
+Version 0.3.1 repairs three faults in what a fingerprint stores. In the first, a column with
 fewer filled cells than the policy's minimum was stored and generated from those cells. In
 the second, for text columns of keys, the letter-and-digit layout of one key was stored as
-the column's shape. Apart from these repairs the models are those of 0.3.0. A fingerprint
-written by 0.3.1 records the new engine version, so its hash differs from that of a 0.3.0
-fit of the same table. The fingerprint format stays 0.5.0: files written by 0.3.0 and by
-0.3.1 load in either version.
+the column's shape. In the third, one stored number of a panel varied between fits. Apart
+from these repairs the models are those of 0.3.0. A fingerprint written by 0.3.1 records
+the new engine version, so its hash differs from that of a 0.3.0 fit of the same table. The
+fingerprint format stays 0.5.0: files written by 0.3.0 and by 0.3.1 load in either version.
 
 ### Privacy: a column with fewer filled cells than the minimum
 - **What happened.** From 0.1.0 to 0.3.0, under `standard` and `strict`, a column that was
@@ -118,6 +118,22 @@ fit of the same table. The fingerprint format stays 0.5.0: files written by 0.3.
   generated in the formats that enough source keys share, and a note states the share of
   keys whose format too few keys held (0.1% for one key in 1,000). That key's layout is not
   stored, and no generated key has it.
+
+### Fixed
+- **What happened.** In 0.2.0 and 0.3.0, when polars ran on four or more threads (by default
+  it runs one per processor), the stored spread of a panel's out-of-range share (the `sd` of
+  each `panel.range` target) varied between fits of the same table, and so did the
+  fingerprint's hash. On one to three threads it did not.
+- **What 0.3.1 does.** The value is now the same on every fit. In our measurements on four
+  panels at 1 to 20 threads, every fit stored the value that 0.3.0 stores on one to three
+  threads. In our measurements, two fits with different values generated the same rows with
+  one seed, and `ectype validate` and `ectype compare` gave the same verdicts for both files;
+  only that target's tolerance in the validation report differed.
+- **What to do.** If you compare the fingerprint hashes of panel fits, fit again with 0.3.1.
+  `ectype validate` reads this value as the tolerance of the panel's out-of-range check, so
+  a validation report made against a fingerprint that 0.2.0 or 0.3.0 fitted on four or
+  more threads can show another tolerance for that check than a report made against a new
+  fit. Nothing else.
 
 ## 0.3.0 (2026-11-28)
 

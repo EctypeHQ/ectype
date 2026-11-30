@@ -360,7 +360,7 @@ Python API reference. A test executes every example in the guide.
 
 ## Status
 
-Version 0.3.1, covered by 3,826 automated tests, including one that
+Version 0.3.1, covered by 3,828 automated tests, including one that
 runs every example in the user guide. The fingerprint format is `0.5.0`, versioned separately
 from the package: a newer engine reads every fingerprint written by an older one of the same
 major format version, and the repository keeps a saved fingerprint of each released format

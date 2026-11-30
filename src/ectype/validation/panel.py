@@ -175,7 +175,7 @@ def panel_targets(model: Any, schemas: dict[str, Any], policy: DisclosurePolicyS
             p = float(np.mean(out["o"].to_numpy())) if out.height else 0.0
             # rows of one entity go together: the spread of the share over a bootstrap of
             # entities, not the binomial one
-            per = out.group_by(e).agg(s=pl.col("o").sum(), n=pl.len())
+            per = out.group_by(e, maintain_order=True).agg(s=pl.col("o").sum(), n=pl.len())
             rb = stream(seed, "validate", "panel", "range", c)
             ss = per["s"].to_numpy().astype(np.float64)
             nn = per["n"].to_numpy().astype(np.float64)
