@@ -326,8 +326,12 @@ def test_uuid_string_identifier():
     col = _one(pl.Series("token", v))
     assert col.role == Role.IDENTIFIER
     assert col.logical_type == LogicalType.STRING
-    assert col.pattern is not None and len(col.pattern) == 36
-    assert col.pattern.count("-") == 4
+    # every UUID has a letter/digit shape of its own: no shape of fewer than the policy's
+    # minimum of rows is stored (tests/statistical/test_shape_layout.py); research as before
+    assert col.pattern is None
+    old = _one(pl.Series("token", v), policy="research")
+    assert old.pattern is not None and len(old.pattern) == 36
+    assert old.pattern.count("-") == 4
 
 
 def test_small_identifier_needs_min_rows():

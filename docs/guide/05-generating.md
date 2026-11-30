@@ -200,7 +200,7 @@ print(gen.last_manifest.to_json())
     "polars": "2.2.0",
     …
   },
-  "engine_version": "0.3.0",
+  "engine_version": "0.3.1",
   "fingerprint_hash": "…",
   …
 }

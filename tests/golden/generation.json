@@ -8,8 +8,8 @@
     "pydantic": "2.14.4",
     "scipy": "1.18.1"
   },
-  "engine_version": "0.3.0",
-  "fingerprint_hash": "06c51191f76da0b5bf85fd6fbb534ec84eef4533899ce6580925c3f6938af374",
+  "engine_version": "0.3.1",
+  "fingerprint_hash": "4f9f67017e5bb24a05b1b0245d970a14df75675d995895aa3b0a789d5d38aed7",
   "n": 500,
   "parquet_sha256": "bbb58dba10588d8a03edff6f63fb383e2b7c29c8c470e9865f3331a76fa696f9",
   "seed": 7

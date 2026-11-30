@@ -370,7 +370,7 @@ The `.dfp` format version this engine writes.
 ### `__version__`
 
 ```text
-__version__ = '0.3.0'
+__version__ = '0.3.1'
 ```
 
 The package version.

@@ -91,6 +91,15 @@ Each column gets a logical type, a role and a confidence for the inference:
   [Reference keys](#reference-keys)), `constant`, `derived` (computed) and `excluded` (left
   out of the output).
 
+Under `standard` and `strict`, a few filled cells do not shape a column. The policy's minimum is
+10 rows under `standard` and 20 under `strict`. A column with empty cells and fewer filled cells
+than the minimum is empty in the fingerprint and in the generated rows. So is a column whose one
+value fewer rows than the minimum hold, and, under a row limit, a column with fewer filled cells
+than the minimum among the rows the fit reads. A few numbers beside one missing-value text
+(`"-"`, `"n/a"`, `""` and the like) are fitted as that text. The fit names such columns in a
+warning. A full column of different values in a table of fewer rows than the minimum is still
+fitted from a rounded summary of its rows. `research` keeps every value.
+
 The profiler got one thing wrong here: `store` holds numeric codes that are really labels.
 `revenue` keeps the role `feature`, but it is not modeled on its own: the profiler found that it
 is the product of two other columns and computes it from them (see
@@ -1667,7 +1676,7 @@ ectype inspect orders.dfp --format yaml
 ```text
 Fingerprint: orders
   format version : 0.5.0
-  engine version : 0.3.0
+  engine version : 0.3.1
   created        : …
   source         : 1000 rows x 8 columns
   policy         : standard

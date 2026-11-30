@@ -806,14 +806,32 @@ def _integer_id_evidence(nonnull: pl.Series, finite: np.ndarray, k: int, hint: b
     return evidence
 
 
-def _most_common_shape(sample: pl.Series) -> tuple[str | None, float]:
+def _most_common_shape(sample: pl.Series, policy: DisclosurePolicySpec | None = None
+                       ) -> tuple[str | None, float]:
+    """The most common shape of the values (letters as ``A``, digits as ``9``) and its share.
+    Under a policy with a count minimum ``m`` above 1 (the larger of ``min_category_support``
+    and ``rare_cell_min``), a shape is stored only if at least ``m`` rows have it: the shape
+    of fewer rows is the layout of their values (UUID keys: every key has a shape of its
+    own). Shapes then rank by the multiple of ``m`` at or below their count, ties by the
+    shape, so that fewer than ``m`` rows never order two. Under ``research`` (``m = 1``) the
+    most common shape, as before."""
     vals = sample.drop_nulls()
     if vals.len() == 0:
         return None, 0.0
     shapes = (vals.str.slice(0, PATTERN_MAX_LENGTH)
               .str.replace_all(r"\p{L}", "A").str.replace_all(r"[0-9]", "9"))
-    vc = shapes.value_counts(name="__n").sort(["__n", shapes.name], descending=[True, False])
+    m = 1 if policy is None else max(1, int(policy.min_category_support),
+                                     int(policy.rare_cell_min))
+    if m <= 1:
+        vc = shapes.value_counts(name="__n").sort(["__n", shapes.name],
+                                                  descending=[True, False])
+        top = vc.row(0)
+        return str(top[0]), float(top[1] / vals.len())
+    vc = shapes.value_counts(name="__n").sort([pl.col("__n") // m, pl.col(shapes.name)],
+                                              descending=[True, False])
     top = vc.row(0)
+    if int(top[1]) < m:
+        return None, 0.0
     return str(top[0]), float(top[1] / vals.len())
 
 
@@ -1052,7 +1070,7 @@ def _string(s: pl.Series, sample: pl.Series, base: dict[str, Any], k: int, nn: i
         if numeric_col is not None:
             return numeric_col.model_copy(update={"notes": [*notes, *numeric_col.notes]})
 
-    pattern, share = _most_common_shape(smp)
+    pattern, share = _most_common_shape(smp, policy)
     if id_like:
         conf = _margin(ratio, id_threshold, 1.0 - id_threshold) if ratio < 1.0 else 1.0
         why = "name hint, " if hint else ""
@@ -1072,7 +1090,9 @@ def _string(s: pl.Series, sample: pl.Series, base: dict[str, Any], k: int, nn: i
     return ColumnSchema(**base, logical_type=LogicalType.STRING, role=Role.EXCLUDED,
                         pattern=pattern, confidence=conf,
                         notes=[*notes, _STRUCTURED_NOTE,
-                               f"most common shape covers {share:.0%} of sampled values"])
+                               f"most common shape covers {share:.0%} of sampled values"
+                               if pattern is not None else
+                               "no shape is common to the policy's minimum of rows"])
 
 
 # ---------------------------------------------------------------------------------------------

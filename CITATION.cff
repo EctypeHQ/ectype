@@ -7,7 +7,7 @@ authors:
 license: Apache-2.0
 repository-code: "https://github.com/EctypeHQ/ectype"
 url: "https://ectypehq.com"
-version: 0.3.0
+version: 0.3.1
 keywords:
   - synthetic data
   - tabular data

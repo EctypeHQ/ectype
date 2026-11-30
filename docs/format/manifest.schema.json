@@ -1136,7 +1136,7 @@
           "type": "string"
         },
         "engine_version": {
-          "default": "0.3.0",
+          "default": "0.3.1",
           "title": "Engine Version",
           "type": "string"
         },

@@ -1,5 +1,124 @@
 # Changelog
 
+## 0.3.1 (2026-11-30)
+
+Version 0.3.1 repairs two faults in what a fingerprint stores. In the first, a column with
+fewer filled cells than the policy's minimum was stored and generated from those cells. In
+the second, for text columns of keys, the letter-and-digit layout of one key was stored as
+the column's shape. Apart from these repairs the models are those of 0.3.0. A fingerprint
+written by 0.3.1 records the new engine version, so its hash differs from that of a 0.3.0
+fit of the same table. The fingerprint format stays 0.5.0: files written by 0.3.0 and by
+0.3.1 load in either version.
+
+### Privacy: a column with fewer filled cells than the minimum
+- **What happened.** From 0.1.0 to 0.3.0, under `standard` and `strict`, a column that was
+  empty but for a few rows was fitted from those rows. "A few" means fewer than the policy's
+  minimum: 10 rows under `standard`, 20 under `strict`. When the filled rows held one value,
+  the column became a constant. That value was stored as it was and written into every
+  generated row, whether it was a number, a text or a date, even when a single row held it.
+  When the rows held several values, the column's range and summary were stored from them:
+  numbers rounded to the policy's significant digits, dates as they are. In our measurements
+  on 0.3.0 with one row fewer than the minimum, each row holding another value, 112 to 415 of
+  20,000 generated rows carried one of those numbers (at the policy's rounding) or dates. No
+  generated row carried one of the texts or timestamps, and with two filled rows no generated
+  row was filled at all. Two other routes led to the same result:
+  - a column of numbers written as text, with missing-value texts (`""`, `"n/a"`, `"-"` and
+    the like) in every other row. Where those texts were spelled in many ways, the numbers
+    were stored (measured on 0.1.0, 0.1.1, 0.2.0 and 0.3.0). Where one such text filled every
+    other row, the numbers were not stored. The fingerprint kept how many different numbers
+    there were, and some generated rows held the stand-in label `__other__` in their place
+    (measured on the same four versions);
+  - a fit under a row limit (an option since 0.2.0), when the rows it read held only a few
+    of a column's cells. The value of a single such cell was stored as the column's summary
+    (measured on 0.2.0 and 0.3.0). In 0.3.0 with `joint="independent"` or
+    `"gaussian_copula"`, 194 to 212 of 20,000 generated rows carried it at three generation
+    seeds; with the default model none did in our runs. In 0.3.0 the fit failed when the rows
+    read held none of the column's cells.
+- **What 0.3.1 does.** Under `standard` and `strict`, four kinds of column are now fitted
+  without the values of those few cells:
+  - a column that has empty cells and fewer filled cells than the minimum is fitted as empty;
+  - a column whose only value is held by fewer rows than the minimum is fitted as empty, also
+    in a table of fewer rows than the minimum;
+  - under a row limit, a column with fewer filled cells than the minimum among the rows the
+    fit reads is fitted as empty, and the rows are read as for the same table with that column
+    empty (a larger `row_limit`, or `effort="best"`, reads every row);
+  - numbers written as text are counted after the missing-value texts are read as empty. A
+    column of a few numbers beside one missing-value text, which the engine reads as
+    categories, is fitted as a column of that text only.
+
+  In our tests, each such fingerprint, every stored member included, is that of the same
+  table with the column empty (or holding the missing-value text only), and the generated
+  rows are those of that table. A fit that empties or replaces a column says so in a warning
+  that names the column and the minimum; the warning is not stored. `research` keeps every
+  value and fits as before.
+- **What to do.** Fit again with 0.3.1, and replace the fingerprints and the generated files
+  of tables that have such a column. A fingerprint written by 0.3.0 still loads in 0.3.1 and
+  generates the same rows as before: those rows may hold the values.
+- **Where the fix ends.**
+  - A column with at least the minimum of filled cells is fitted as in 0.3.0, including one
+    with between the minimum and twice the minimum. Its stored range and summary are computed
+    from those cells and rounded to the policy's significant digits, and the dates of a range
+    are stored as they are.
+  - In a table with fewer rows than the minimum, a full column of different values is fitted
+    as in 0.3.0, from a rounded summary of its rows. For a table of two rows, that means both
+    values rounded to the policy's digits, and dates as they are.
+  - A few numbers beside two or more spellings of missing-value texts are still read as
+    categories when the column has fewer than 50 different texts, as in 0.3.0. No number is
+    stored. The fingerprint still shows how many different numbers there were, and some
+    generated rows hold `__other__` in their place.
+  - Texts that are not numbers are not read this way. Dates written as text beside a
+    missing-value text form a column of labels, as in 0.3.0: the missing-value text is one
+    label among them, and labels held by fewer rows than the minimum are pooled into
+    `__other__`. None of the pooled labels is stored or generated. The fingerprint still
+    shows how many different labels were pooled.
+  - Where the missing-value texts are spelled in many ways, the column is fitted as empty. Its
+    fingerprint then shows that the column was emptied: it differs from that of a column of
+    those texts only.
+  - A column of linked tables follows the rule in each table's own fingerprint.
+- **Changed behaviour.** Under `standard` and `strict`, a column of a small table that holds
+  one value on every row is no longer generated as that value: fewer rows than the minimum
+  hold it. Under a row limit, a column with fewer than the minimum of filled cells among the
+  rows read is now generated empty. Before, it was fitted from those few cells, or the fit
+  failed when there were none. A column of one missing-value text and a few numbers is now
+  generated as that text only. Before, some generated rows held `__other__`. A fit that
+  declares such a column a pseudonym, a reference key or a feature (by `overrides`), or an
+  attribute of an entity group (`entities=`), now fails as it does for the same column
+  without values, after the warning that names the column; in 0.3.0 most such fits ran and
+  used those cells. The error keeps its message and adds the condition ("Column 'v' holds a
+  value in fewer than 10 rows ... If the fit fails for that reason, remove the declaration for
+  column 'v', or fit under the 'research' policy"), as it does for a declared coordinate pair
+  and for an entity or value column of `temporal=`. A column
+  declared an identifier of numbers or dates is fitted as empty and, as an empty column, cannot
+  be generated; the warning says so. To fit the table, drop the declaration for that column,
+  or fit under `research`.
+
+### Privacy: the layout of one key stored as a column's shape
+- **What happened.** From 0.1.0 to 0.3.0, under `standard` and `strict`, a text column of
+  keys or codes stored the most common shape of its values (letters as `A`, digits as `9`,
+  for example `AA-9999`) as the column's `pattern`, however few rows had that shape. When
+  every key has a layout of its own, as UUIDs do, the stored pattern was the layout of one
+  source key: which of its characters are letters and which are digits. The same happened
+  when fewer keys than the policy's minimum shared a layout. The report page showed the
+  stored pattern as the column's shape. Generated rows did not use it: in our measurements
+  no generated key had the stored layout.
+- **What 0.3.1 does.** A shape is stored only when at least the policy's minimum of rows
+  have it: 10 rows under `standard`, 20 under `strict`. A column of keys that each have a
+  layout of their own stores no shape. A shape that many keys share, such as `AA-9999` for
+  all of them, is stored as before; where two shapes are about equally common, the one
+  stored can differ from the one 0.3.0 stored. Generated rows do not change: in our
+  measurements 0.3.1 generated the same rows as 0.3.0 for the same table, policy and seed.
+  `research` stores the most common shape as before.
+- **What to do.** Fit again with 0.3.1, and replace the fingerprints of tables that have
+  such a key column. Files generated from them need not be replaced. A fingerprint written
+  by 0.3.0 still loads in 0.3.1 and keeps its stored pattern until the table is fitted again.
+- **Where the repair ends.** It concerns the stored shape of text columns only. How keys are
+  generated is unchanged: as before, fresh keys that follow the formats many source keys
+  share, or fresh UUIDs. The choice between the two is still made from the column's first 50
+  values, so a single key of another layout among them changes it: the keys are then
+  generated in the formats that enough source keys share, and a note states the share of
+  keys whose format too few keys held (0.1% for one key in 1,000). That key's layout is not
+  stored, and no generated key has it.
+
 ## 0.3.0 (2026-11-28)
 
 Version 0.3 checks the table a fingerprint is learned from. Every fit scores the source

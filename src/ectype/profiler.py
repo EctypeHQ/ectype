@@ -26,6 +26,7 @@ import hashlib
 import importlib.metadata as md
 import os
 import time
+import warnings
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -226,6 +227,135 @@ class _Steps:
                                   elapsed=time.perf_counter() - self.t0,
                                   estimate=self.estimate, rows=self.rows,
                                   columns=self.columns, fit_rows=self.fit_rows))
+
+
+def lone_columns(df: pl.DataFrame, policy: DisclosurePolicySpec,
+                 columns: Iterable[ColumnSchema] | None = None, *,
+                 sample: pl.DataFrame | None = None) -> list[str]:
+    """The columns to be fitted as empty under the policy's minimum ``m`` (the larger of
+    ``min_category_support`` and ``rare_cell_min``: 10 under ``standard``, 20 under
+    ``strict``; none under ``research``, where ``m = 1``): those that hold a value in between
+    1 and ``m - 1`` rows and either have an empty cell (a nearly empty column) or hold one
+    value only (a value becomes a column's constant only if at least ``m`` rows hold it).
+    Every other column, the full columns of varied values of a table with fewer than ``m``
+    rows among them, is fitted as before.
+
+    One rule, read at the three places ``Profiler.fit`` asks it:
+
+    * without ``columns``: the cells of ``df`` as they are (the door);
+    * with ``columns`` (the structure profiled from ``df``): the text columns it reads as
+      numbers written as text, by their numbers once parsed (their other cells are the
+      engine's missing-value tokens);
+    * with ``columns`` and ``sample`` (the rows a limited fit reads): the ``feature`` columns,
+      whose models are fitted from the sample, by their cells among the sampled rows, and also
+      those with no filled cell there while ``df`` (every row) has some. A constant, an
+      identifier, an excluded, pseudonym or reference column is learned from every row (or
+      holds no source value) and is not asked."""
+    m = max(1, int(policy.min_category_support), int(policy.rare_cell_min))
+    if m <= 1:
+        return []
+
+    def lone(s: pl.Series) -> bool:
+        n, filled = s.len(), s.len() - s.null_count()
+        # (the stricter form, `return 0 < filled < m`, also empties the full columns of
+        # varied values of a table with fewer than m rows)
+        return 0 < filled < m and (filled < n or s.drop_nulls().n_unique() == 1)
+
+    if columns is None:
+        return [s.name for s in df.iter_columns() if lone(s)]
+    if sample is not None:
+        return [c.name for c in columns if c.role == Role.FEATURE and c.name in sample.columns
+                and df[c.name].null_count() < df.height
+                and (sample[c.name].null_count() == sample.height or lone(sample[c.name]))]
+    from ectype.io.values import numeric_rule
+    from ectype.profiling.structural import NUMERIC_PATTERNS, parse_numeric_strings
+    return [c.name for c in columns
+            if numeric_rule(c.pattern) in NUMERIC_PATTERNS and df[c.name].dtype == pl.String
+            and lone(parse_numeric_strings(df[c.name], c.pattern))]
+
+
+def _emptied(df: pl.DataFrame, names: list[str]) -> pl.DataFrame:
+    """``df`` with the columns ``names`` entirely empty, their types kept."""
+    return df.with_columns(df[c].clear(df.height) for c in names) if names else df
+
+
+def _numbers_to_placeholder(df: pl.DataFrame, policy: DisclosurePolicySpec,
+                            columns: Iterable[ColumnSchema]) -> pl.DataFrame:
+    """``df`` with the numbers of every text column read as categories that holds one of the
+    engine's missing-value texts (``NUMERIC_NA_TOKENS``, one spelling) and numbers written as
+    text in fewer than ``m`` rows (of a table of at least ``m`` rows) replaced by that text:
+    the column of the placeholder only. It warns once, naming the columns and ``m``."""
+    from ectype.profiling.structural import (
+        NUMERIC_NA_TOKENS,
+        NUMERIC_PARSE_PERCENT,
+        parse_numeric_strings,
+    )
+    m = max(1, int(policy.min_category_support), int(policy.rare_cell_min))
+    found: dict[str, str] = {}
+    for c in columns if 1 < m <= df.height else []:
+        s = df[c.name].drop_nulls()
+        if c.logical_type != LogicalType.CATEGORICAL or s.dtype != pl.String:
+            continue
+        na = s.str.strip_chars().str.to_lowercase().is_in(list(NUMERIC_NA_TOKENS))
+        rest, token = s.filter(~na), s.filter(na).unique()
+        if token.len() == 1 and 0 < rest.len() < m and \
+                parse_numeric_strings(rest, NUMERIC_PARSE_PERCENT).null_count() == 0:
+            found[c.name] = token[0]
+    if not found:
+        return df
+    warnings.warn(f"column(s) {', '.join(map(repr, found))} hold numbers in fewer than {m} rows "
+                  f"beside one missing-value text, the minimum of the {policy.profile!r} policy: "
+                  f"the numbers are left out of the fingerprint and the columns are generated as "
+                  f"that text (the 'research' policy keeps every value)", UserWarning,
+                  stacklevel=4)
+    return df.with_columns(pl.when(pl.col(c).is_null()).then(None).otherwise(pl.lit(t))
+                           .alias(c) for c, t in found.items())
+
+
+def _warn_lone_columns(names: list[str], width: int, policy: DisclosurePolicySpec,
+                       stacklevel: int, sampled: list[str] | None = None,
+                       fit_rows: int = 0, note: str = "") -> None:
+    """The one warning of a fit that empties columns: their names and the minimum (and, for
+    columns emptied because of the row limit, the rows the fit reads and how to read more),
+    never a count of filled cells or a value (to whoever fits; nothing of it is stored)."""
+    m = max(1, int(policy.min_category_support), int(policy.rare_cell_min))
+    sampled = sampled or []
+    every = len(names) + len(sampled) == width
+    parts = []
+    if names:
+        parts.append("every column of the table holds" if every and not sampled
+                     else f"column(s) {', '.join(repr(c) for c in names)} hold")
+        parts[-1] += f" a value in fewer than {m} rows"
+    if sampled:
+        parts.append(f"column(s) {', '.join(repr(c) for c in sampled)} hold a value in fewer "
+                     f"than {m} of the {fit_rows:,} rows the fit reads (the row limit)")
+    warnings.warn("; ".join(parts) + f", the minimum of the {policy.profile!r} policy: their "
+                  f"values are left out of the fingerprint and the columns are generated empty"
+                  + (", so the generated table has only empty columns" if every else "")
+                  + " (the 'research' policy keeps every value"
+                  + ("; a larger row_limit, or effort='best', which reads every row, keeps the "
+                     "columns the row limit empties" if sampled else "") + ")" + note,
+                  UserWarning, stacklevel=stacklevel + 1)
+
+
+def withhold_lone_values(df: pl.DataFrame, policy: DisclosurePolicySpec) -> pl.DataFrame:
+    """``df`` with every column that :func:`lone_columns` names (a value in fewer rows than
+    the policy's minimum ``m``, beside empty cells or as the column's only value) made
+    entirely empty, its type kept. ``Profiler.fit`` does
+    this before anything reads the table, so no stage (column types, constants, marginals,
+    targets, the joint model, diagnostics, notes, the data quality analysis) sees those few
+    values: the fingerprint is that of the table with the column empty; it does it once more
+    after the column types, for numbers written as text beside missing-value tokens. A column
+    with no value at all or with at least ``m`` is left as it is, and under ``research``
+    (``m = 1``) the frame itself is returned.
+
+    When it empties a column it warns once (a ``UserWarning``, to whoever fits; nothing of it
+    is stored), naming the columns and ``m``, never a count of filled cells or a value."""
+    names = lone_columns(df, policy)
+    if not names:
+        return df
+    _warn_lone_columns(names, df.width, policy, stacklevel=2)
+    return _emptied(df, names)
 
 
 def _joint_diagnostics(requested: str, kind: str, model: Any, options: Mapping[str, Any],
@@ -576,7 +706,52 @@ class Profiler:
         }
 
     # ---------------------------------------------------------------------------------------
+    def _declared(self) -> set[str]:
+        """The columns a declaration of this profiler names (``overrides``, ``derived``,
+        ``coordinates``, ``temporal``, ``entities``)."""
+        named = {*self.overrides, *self.derived, *self.entities,
+                 *(a for attrs in self.entities.values() for a in attrs)}
+        if not isinstance(self.coordinates, str):
+            named.update(c for pair in self.coordinates for c in pair)
+        if isinstance(self.temporal, Mapping):
+            named.update(str(self.temporal[k]) for k in ("time_col", "entity_col")
+                         if self.temporal.get(k))
+            named.update(str(c) for c in self.temporal.get("value_cols") or [])
+        return named
+
     def fit(self, data: Any) -> Fingerprint:
+        self._withheld: list[str] = []
+        self._sampled: list[str] = []
+        try:
+            return self._fit(data)
+        except (ProfilingError, ValueError, TypeError) as exc:
+            # a failure after the fit warned about withheld columns that a declaration names:
+            # the message as it was, then that condition (the fit cannot know the cause)
+            named = [c for c in [*self._withheld, *self._sampled] if c in self._declared()]
+            if not named:
+                raise
+            m = max(1, int(self.policy.min_category_support), int(self.policy.rare_cell_min))
+            cols = ", ".join(map(repr, named))
+            one = len(named) == 1
+            old = str(exc)
+            fitted = ("it is fitted as an empty column" if one
+                      else "they are fitted as empty columns")
+            try:
+                err = type(exc)(
+                    f"{old}{'' if old.endswith('.') else '.'} Column{'' if one else 's'} "
+                    f"{cols} hold{'s' if one else ''} a value in fewer than {m} rows, the "
+                    f"minimum of the {self.policy.profile!r} policy: "
+                    f"{'its' if one else 'their'} values are withheld and {fitted}"
+                    f", and a declaration names {'it' if one else 'them'}. If the fit fails "
+                    f"for that reason, remove the declaration for column{'' if one else 's'} "
+                    f"{cols}, or fit under the 'research' policy, which keeps every value")
+            except Exception:  # noqa: BLE001 (a type that takes more than a message)
+                err = None
+            if err is None:
+                raise
+            raise err from exc
+
+    def _fit(self, data: Any) -> Fingerprint:
         from ectype.budget import estimate_seconds, sample_rows
         from ectype.budget import plan as plan_budget
         from ectype.fingerprint import expressions
@@ -614,6 +789,11 @@ class Profiler:
         if floats:
             df = df.with_columns(pl.col(floats).fill_nan(None))
         policy = self.policy
+        # a column with fewer filled cells than the policy's minimum (beside empty cells, or one
+        # value only) is fitted as empty: its few values are withheld here, before anything
+        # below reads the table
+        withheld = lone_columns(df, policy)
+        df = _emptied(df, withheld)
         # the source frame as read, for the data quality analysis (ADR-0027): every row, before
         # pseudonyms, reference keys and parsed numbers; only counts are kept from it
         source = df
@@ -634,6 +814,21 @@ class Profiler:
         # (the temporal pipeline has entity keys of its own: no reference keys by default)
         columns = profile_structure(df, policy=policy, overrides=overrides or None,
                                     references=not self.temporal)
+        # Numbers written as text whose other cells are missing-value tokens: a column that
+        # holds fewer numbers than the minimum is emptied too, and the types profiled once more
+        # (each column's type is read from its own cells only: no other column changes)
+        texts = lone_columns(df, policy, columns)
+        if texts:
+            withheld += texts
+            df = source = _emptied(df, texts)
+            columns = profile_structure(df, policy=policy, overrides=overrides or None,
+                                        references=not self.temporal)
+        # Numbers beside one missing-value text in a column read as categories: fewer numbers
+        # than the minimum take that text, and the types are profiled once more
+        if (placed := _numbers_to_placeholder(df, policy, columns)) is not df:
+            df = source = placed
+            columns = profile_structure(df, policy=policy, overrides=overrides or None,
+                                        references=not self.temporal)
         # Panels and series (ADR-0020): looked for on the source frame (a key that is later
         # pseudonymised or rewritten as a reference still names the entity); only column
         # names, counts and test statistics are kept, and only as suggestions.
@@ -641,6 +836,7 @@ class Profiler:
         if self.suggest_temporal and not self.temporal:
             from ectype.temporal.suggest import suggest_temporal
             temporal_found = suggest_temporal(df, columns, policy, seed=self.seed)
+        suggested_on = columns      # (the types the suggestions were looked for with)
         # Pseudonym columns (ADR-0010): their labels become stand-in tokens here, before
         # anything is fitted, so no later stage sees (or can store) a source label.
         from ectype.profiling.pseudonym import pseudonymise
@@ -672,9 +868,50 @@ class Profiler:
         # Identifiers and constants are learned from every row (a regenerated identifier must
         # never equal a source value); every statistic below from the budget's rows.
         full = df
+        sampled: list[str] = []
         if budget.limited:
             step("sampling rows")
             df = sample_rows(df, budget.fit_rows, self.seed)
+            # the rule once more, on the rows the models are fitted from: a feature column with
+            # too few filled cells among them is emptied (in the sample, in every row and in
+            # the source frame) and its type profiled again as that of an empty column (each
+            # column's type is read from its own cells only). The sample is then drawn again
+            # from the emptied rows, as for the table with those columns empty from the start
+            # (the order of the sampled rows is a hash of their values, the emptied cells
+            # among them), until no further column is emptied.
+            again: dict[str, ColumnSchema] = {}
+            while more := lone_columns(full, policy, columns, sample=df):
+                sampled += more
+                full, source = (_emptied(f, more) for f in (full, source))
+                df = sample_rows(full, budget.fit_rows, self.seed)
+                again.update({c.name: c for c in profile_structure(
+                    full.select(more), policy=policy,
+                    overrides={c: v for c, v in overrides.items() if c in more} or None,
+                    references=not self.temporal)})
+                columns = [again.get(c.name, c) for c in columns]
+            if sampled:
+                by_name = {c.name: c for c in columns}
+                # the series and panels were looked for on every row, with these columns
+                # still filled: looked for again, on the source frame as emptied
+                if temporal_found is not None:
+                    from ectype.temporal.suggest import suggest_temporal
+                    temporal_found = suggest_temporal(
+                        source, [again.get(c.name, c) for c in suggested_on], policy,
+                        seed=self.seed)
+        if withheld or sampled:
+            # a declaration that now applies to an emptied column is named in the warning
+            declared = [c for c in [*withheld, *sampled] if c in self._declared()]
+            ids = [c for c in declared if self.overrides.get(c, {}).get("role") == "identifier"
+                   and (source[c].dtype.is_float() or source[c].dtype.is_temporal())]
+            note = "".join(
+                f". The declaration for column {c!r} now applies to an empty column"
+                + (", and an identifier of numbers or dates cannot be generated from it: "
+                   "remove the declaration or fit under the 'research' policy"
+                   if c in ids else "") for c in declared)
+            _warn_lone_columns(withheld, full.width, policy, stacklevel=3, sampled=sampled,
+                               fit_rows=df.height, note=note)
+            # (from here on a failure may concern these columns: fit's message says so)
+            self._withheld, self._sampled = list(withheld), list(sampled)
         step("structure")
 
         # Coordinate pairs (ADR-0017): latitude and longitude are modelled as one place, a

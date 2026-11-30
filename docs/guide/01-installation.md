@@ -55,7 +55,7 @@ ectype --version
 ```
 
 ```text
-ectype 0.3.0 (format 0.5.0)
+ectype 0.3.1 (format 0.5.0)
 ```
 
 Then run a short round trip in Python. It fits a fingerprint, generates rows from it and checks
@@ -76,7 +76,7 @@ print(out.shape, ectype.validate(fp, out).passed)
 ```
 
 ```text
-0.3.0 0.5.0
+0.3.1 0.5.0
 (1000, 2) True
 ```
 
