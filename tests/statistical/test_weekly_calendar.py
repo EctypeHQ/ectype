@@ -262,6 +262,7 @@ def test_dates_with_a_weekly_profile_get_a_calendar(fitted):
 
 def test_what_is_stored_stands_for_enough_rows(fitted, table):
     from ectype.fingerprint.disclosure import coarsen
+    from ectype.models.marginals import lattice_voters
 
     _, _, fp, _, _ = fitted
     _, train, _ = table
@@ -269,6 +270,9 @@ def test_what_is_stored_stands_for_enough_rows(fitted, table):
     for c in fp.manifest.model.calendars:
         d = _days(train, c.column)
         d = d[np.isfinite(d)].astype(np.int64)
+        # the m - 1 most extreme values on each side enter by rank only and abstain from the
+        # profile (ADR-0031): it is read on the voters
+        d = lattice_voters(d.astype(np.float64), policy).astype(np.int64)
         counts = np.bincount(d % 7, minlength=7)
         assert np.all(counts >= policy.min_category_support)    # (on this table)
         shares = np.array([coarsen(float(k) / d.size, policy) for k in counts])

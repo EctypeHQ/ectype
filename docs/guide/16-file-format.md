@@ -248,8 +248,13 @@ produced a fingerprint, sign the file, or keep it where only trusted people can 
 ## Identity
 
 `fp.content_hash()` hashes the canonical manifest (excluding the creation timestamp), every
-array and both target sets. Two fingerprints with the same content hash generate the same rows
-for the same seed and chunk size. Every generation manifest records it.
+array and both target sets. The manifest holds the library versions the fit recorded
+(`provenance.dependencies`), so two fits of one table with other NumPy and SciPy versions have
+different content hashes even where every stored array is equal. Two fingerprints with the
+same content hash generate the same rows for the same seed and chunk size on one platform with
+the same dependency versions and thread count (see
+[Concepts](03-concepts.md#the-reproducibility-contract)). Every generation manifest records
+it.
 
 ## Relational fingerprints
 

@@ -86,7 +86,8 @@ signup_date_lt_last_order_date ordering medium signup_date < last_order_date
 ```
 
 Generation needs only the `.dfp` file, not the source data. You get exactly the number of rows
-you ask for, and the same seed gives the same rows.
+you ask for, and the same seed gives the same rows on one platform with the same versions and
+thread count (see [Concepts](03-concepts.md#the-reproducibility-contract)).
 
 ```python
 gen = ectype.Generator.from_fingerprint("customers.dfp")

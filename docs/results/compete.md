@@ -139,6 +139,7 @@ Remote rows ran unthrottled with no cap, in parallel lanes. In the first pass, C
 - `synthcity-ddpm`: synthcity 0.2.12 ddpm plugin (Python 3.12.16)
 - `real-train`: train split, unchanged (Python 3.12.16)
 - evaluation: sdmetrics 0.33.1, lightgbm 4.7.0, scikit-learn 1.9.1, numpy 2.5.5, pandas 2.3.3, polars 2.2.0 (recorded in the 270 scored rows of `remote5`); the 358 scored rows of `remote` do not record the versions of the scoring libraries (rows record them from the final pass on); `benchmarks/compete/uv.lock` pins sdmetrics 0.33.1, lightgbm 4.7.0, scikit-learn 1.9.1, numpy 2.5.5, pandas 2.3.3, polars 2.2.0. Report built with Python 3.12.2.
+- The synthcity environment (`benchmarks/compete/envs/synthcity/`) that made the `arf` and `synthcity-ddpm` rows is not in the repository. From a clone, `synthcity-ddpm` (TabDDPM) is unavailable and `arf` runs through arfpy directly instead of the synthcity plugin; every other method's libraries are pinned in `benchmarks/compete/uv.lock`.
 
 **Datasets.** All public, fetched and sha256-verified by `benchmarks/fetch.py` (`benchmarks/datasets.toml` holds sources, licences and citations). Six of the nine are the benchmark suite of the TabSyn paper (Zhang et al., ICLR 2024: Adult, Default, Shoppers, Magic, Beijing, News). Our splits, preprocessing and metrics differ from that paper, so the numbers are not directly comparable with it.
 

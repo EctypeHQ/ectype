@@ -39,7 +39,15 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from ectype.fingerprint.disclosure import coarsen, resolve_policy
+from ectype.fingerprint.disclosure import (
+    allowed_strays,
+    coarsen,
+    count_without,
+    distinct_kept,
+    few,
+    resolve_policy,
+    stored_count,
+)
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec, SumSpec
 from ectype.io.values import column_to_values
 from ectype.profiling import tolerance
@@ -119,8 +127,20 @@ def plan_ratios(df: pl.DataFrame, columns: Sequence[ColumnSchema],
     vals: dict[str, np.ndarray] = {}
     for c in cands:
         v = np.asarray(column_to_values(df.get_column(c.name), c), dtype=np.float64)
+        with np.errstate(invalid="ignore"):
+            neg = np.isfinite(v) & (v < 0)
+        if neg.any():
+            # fewer than m negative values beside at least m that are not are none for a
+            # ratio (ADR-0031, R1): left out of the search and of the member tests here,
+            # and of the ratio's own column (sums.sums_forward)
+            n_neg = int(neg.sum())
+            if not few(n_neg, pol) or few(int(np.isfinite(v).sum()) - n_neg, pol):
+                continue
+            v = np.where(neg, np.nan, v)
         fin = v[np.isfinite(v)]
-        if fin.size < MIN_ROWS or fin.min() < 0 or np.unique(fin[:20_000]).size < MIN_DISTINCT:
+        # rows and distinct values with m - 1 rows taken away (R3)
+        held = np.unique(fin[:20_000], return_counts=True)[1]
+        if count_without(fin.size, pol) < MIN_ROWS or distinct_kept(held, pol) < MIN_DISTINCT:
             continue
         vals[c.name] = v
     names = list(vals)
@@ -139,7 +159,7 @@ def plan_ratios(df: pl.DataFrame, columns: Sequence[ColumnSchema],
             if t == b:
                 continue
             ok = np.isfinite(xb) & np.isfinite(X[:, t]) & (xb > 0)
-            if ok.sum() < MIN_ROWS:
+            if count_without(int(ok.sum()), pol) < MIN_ROWS:
                 continue
             med = float(np.median(X[ok, t] / xb[ok]))
             if lo <= med <= hi:
@@ -153,7 +173,8 @@ def plan_ratios(df: pl.DataFrame, columns: Sequence[ColumnSchema],
         s: list[float] = []
         for t in members:
             ok = np.isfinite(xb) & np.isfinite(X[:, t]) & (xb > 0) & (X[:, t] > 0)
-            s.append(float(np.std(np.log(X[ok, t] / xb[ok]))) if ok.sum() >= MIN_ROWS
+            s.append(float(np.std(np.log(X[ok, t] / xb[ok])))
+                     if count_without(int(ok.sum()), pol) >= MIN_ROWS
                      else np.inf)
         spread[b] = float(np.median(s)) if s else np.inf
     specs: list[SumSpec] = []
@@ -169,7 +190,8 @@ def plan_ratios(df: pl.DataFrame, columns: Sequence[ColumnSchema],
         kept: list[tuple[int, str | None]] = []
         refused: list[tuple[int, str | None]] = []
         for t in members:
-            why = _member(vals[names[b]], vals[names[t]], seed, names[t], gap_dependence)
+            why = _member(vals[names[b]], vals[names[t]], seed, names[t], gap_dependence,
+                          pol)
             (refused if why else kept).append((t, why))
         if len(kept) < MIN_FAMILY:
             continue
@@ -187,23 +209,36 @@ def plan_ratios(df: pl.DataFrame, columns: Sequence[ColumnSchema],
     return specs, diag
 
 
+def _rows_text(count: int, total: int, policy: DisclosurePolicySpec) -> str:
+    """A number of rows as a reason may quote it (ADR-0031, R6): a stored count, and "fewer
+    than m" for 0 to ``m - 1`` (one text for none and for a few). Under ``research`` the
+    count. (The wording of ``profiling.coordinates``.)"""
+    from ectype.profiling.coordinates import _rows_text as text
+
+    return text(count, total, policy)
+
+
 def _member(base: np.ndarray, part: np.ndarray, seed: int, name: str,
-            gap_dependence: Any) -> str | None:
+            gap_dependence: Any, policy: DisclosurePolicySpec | None = None) -> str | None:
     """Why ``part`` is not modelled as ``base * ratio`` (None: it is), on every row."""
+    pol = resolve_policy(policy)
     pres_b, pres_t = np.isfinite(base), np.isfinite(part)
     both = pres_b & pres_t
     n = int(both.sum())
-    # nulls: the part is empty where the base is (a ratio of an empty base is unknown)
+    # nulls: the part is empty where the base is (a ratio of an empty base is unknown); the
+    # allowance is never below m - 1 rows (ADR-0031, R1)
     mismatch = int((pres_t & ~pres_b).sum())
-    if mismatch > tolerance.STRAY * max(n, 1):
-        return f"present without its base on {mismatch} row(s)"
+    if mismatch > max(tolerance.STRAY * max(n, 1), allowed_strays(0, 0.0, pol)):
+        return (f"present without its base on "
+                f"{_rows_text(mismatch, int(pres_t.sum()), pol)} row(s)")
     zero = both & (base == 0)
     lost = int((zero & (part != 0)).sum())
     verdict = tolerance.judge(lost, n)
     if not verdict.holds:
-        return f"not zero where the base is zero on {lost} of {n} row(s)"
+        return (f"not zero where the base is zero on {_rows_text(lost, n, pol)} of "
+                f"{stored_count(n, base.size, pol)} row(s)")
     pos = both & (base > 0) & (part > 0)
-    if pos.sum() < MIN_ROWS:
+    if count_without(int(pos.sum()), pol) < MIN_ROWS:
         return "too few rows on which both are positive"
     rng = stream(seed, "ratios", "dependence", name)
     dep = gap_dependence(np.log(base[pos]), np.log(part[pos]), 1, clamp=False, rng=rng)

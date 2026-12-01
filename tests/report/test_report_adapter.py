@@ -85,7 +85,10 @@ def test_the_feature_table_has_every_feature(gauss):
     kinds = {k: s.kind for k, s in model.marginals.items()}
     assert kinds["discount"] == "mixed"
     assert {"normal", "gamma"} & set(kinds.values())
-    assert "product" in m.disclosure_diagnostics.pooled_categories
+    # eight rare products: their count is below the policy minimum, so it is stored as none
+    # (ADR-0031); their 24 rows are pooled into __other__ all the same
+    assert "product" not in m.disclosure_diagnostics.pooled_categories
+    assert "__other__" in gauss.arrays.get(model.marginals["product"].arrays["labels"]).tolist()
     assert sum(c.null_fraction > 0 for c in m.columns) >= 3
 
 

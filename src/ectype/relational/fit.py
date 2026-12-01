@@ -213,7 +213,11 @@ def child_means(parent_keys: pl.Series, child: pl.DataFrame, fk: str,
     frame = pl.DataFrame({"__key": child.get_column(fk), **{f"__v{i}": v for i, v in
                                                            enumerate(vals.values())}})
     frame = frame.with_columns(pl.col(f"__v{i}").fill_nan(None) for i in range(len(vals)))
-    agg = frame.group_by("__key").agg(pl.col(f"__v{i}").mean() for i in range(len(vals)))
+    # (the sum over the count of filled cells, not polars' grouped mean: that takes one of
+    # several summation orders from call to call, at any thread count, and two parents whose
+    # means are equal on paper then differ in the last bit, which moves a rank)
+    agg = frame.group_by("__key").agg(pl.col(f"__v{i}").sum() / pl.col(f"__v{i}").count()
+                                      for i in range(len(vals)))
     keys = pl.DataFrame({"__key": parent_keys.cast(agg.schema["__key"], strict=False)})
     joined = keys.join(agg, on="__key", how="left", maintain_order="left")
     for i, c in enumerate(vals):

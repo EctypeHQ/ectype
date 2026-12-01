@@ -113,7 +113,12 @@ def test_every_leaf_describes_at_least_leaf_min_rows(mixture_z, profile):
     leaf_min = leaf_min_for(policy)
     assert leaf_min == max(policy.min_category_support, 5)
     m = ForestCopula.fit(mixture_z, ["a", "b", "c"], policy=policy, rng=stream(2, profile))
-    counts = _leaf_counts(m, mixture_z)
+    # the leaves are fitted on the scores with the m - 1 most extreme of each column brought in
+    # by rank (ADR-0031): those are the rows they describe
+    from ectype.fingerprint.disclosure import rank_only
+    fitted = np.column_stack([rank_only(mixture_z[:, j], policy)
+                              for j in range(mixture_z.shape[1])])
+    counts = _leaf_counts(m, fitted)
     assert counts.min() >= leaf_min
     assert counts.sum() == m.n_trees * len(mixture_z)
     np.testing.assert_allclose(m.coverage, counts / len(mixture_z), rtol=2.0 ** -STORE_BITS)

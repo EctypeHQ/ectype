@@ -44,7 +44,14 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from ectype.fingerprint.disclosure import resolve_policy
+from ectype.fingerprint.disclosure import (
+    count_minimum,
+    count_without,
+    distinct_without,
+    resolve_policy,
+    stored_count,
+    stored_rate,
+)
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec, ModelSpec
 from ectype.generation.identifiers import (
     _FEISTEL_ROUNDS,
@@ -97,9 +104,15 @@ _STAND_IN_BASES = ("example.com", "example.net", "example.org")
 _EMAIL = r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$"
 
 
-def _round_up(value: int, digits: int = 2) -> int:
-    """The smallest integer with at most ``digits`` significant digits above ``value``."""
+def _round_up(value: int, digits: int = 2, policy: DisclosurePolicySpec | None = None) -> int:
+    """The smallest integer with at most ``digits`` significant digits above ``value``; with
+    a policy whose count minimum is above 1, the smallest power of ten above it (ADR-0031)."""
     v = max(int(value), 0) + 1
+    if policy is not None and count_minimum(policy) > 1:
+        p = 1
+        while p < v:
+            p *= 10
+        return p
     scale = 10 ** max(len(str(v)) - digits, 0)
     return int(math.ceil(v / scale) * scale)
 
@@ -138,12 +151,54 @@ def _kind(cls: str) -> str:
     return "digit" if cls == "digit" else "letter" if cls in ("upper", "lower") else "mixed"
 
 
-def _runs_of(values: list[str]) -> list[dict[str, Any]]:
+def _char_kind(c: str) -> str:
+    if not (c.isalnum() and c.isascii()):
+        return "other"
+    return "digit" if c.isdigit() else "upper" if c.isupper() else "lower"
+
+
+def _position_chars(column: np.ndarray, m: int) -> set[str]:
+    """The characters a position of a format is made of, from the code points of its values
+    there (ADR-0031): a kind of character (digits, upper-case or lower-case letters) held by
+    fewer than ``m`` values is none for the format (R2), unless no kind has ``m``; a position
+    on which all but fewer than ``m`` values agree, and at least ``m`` do, is that character
+    (R1). With ``m = 1`` every character that occurs."""
+    codes, counts = np.unique(column, return_counts=True)
+    chars = [chr(int(c)) for c in codes]
+    if m <= 1:
+        return set(chars)
+    by_kind: dict[str, int] = {}
+    for c, n in zip(chars, counts):
+        by_kind[_char_kind(c)] = by_kind.get(_char_kind(c), 0) + int(n)
+    kinds = {k for k, n in by_kind.items() if n >= m}
+    if kinds:
+        keep = [i for i, c in enumerate(chars) if _char_kind(c) in kinds]
+        chars, counts = [chars[i] for i in keep], counts[keep]
+    if len({_char_kind(c) for c in chars}) > 1:
+        # digits and letters: the narrowest mixed class that all but fewer than m values fit
+        # (a letter beyond a-f at a hex position, held by fewer than m values, is none: R2)
+        for name in ("hex", "HEX", "alnum_upper", "alnum_lower"):
+            inside = np.array([c in CLASSES[name] for c in chars])
+            if int(counts[inside].sum()) >= m and int(counts[~inside].sum()) < m:
+                chars, counts = [c for c, i in zip(chars, inside) if i], counts[inside]
+                break
+    top = int(np.argmax(counts))
+    if int(column.size) - int(counts[top]) < m <= int(counts[top]):
+        return {chars[top]}
+    return set(chars)
+
+
+def _runs_of(values: list[str], policy: DisclosurePolicySpec | None = None
+             ) -> list[dict[str, Any]]:
     """Runs of one format's values (all of one skeleton): literals where every value agrees
-    on a whole run, classes elsewhere."""
+    on a whole run, classes elsewhere. With a policy, a kind of character at a position held
+    by fewer values than its minimum is none, and a position on which all but fewer than the
+    minimum agree is a literal (ADR-0031, R1 and R2): those few values are outside the format,
+    and generated values never take their characters."""
     length = len(values[0])
     codes = np.array(values, dtype=f"U{length}").view(np.uint32).reshape(len(values), length)
-    columns = [{chr(int(c)) for c in np.unique(codes[:, p])} for p in range(length)]
+    m = 1 if policy is None else count_minimum(policy)
+    columns = [_position_chars(codes[:, p], m) for p in range(length)]
     runs: list[dict[str, Any]] = []
     p = 0
     while p < length:
@@ -305,17 +360,26 @@ def learn_formats(values: Any, policy: DisclosurePolicySpec, n_rows: int,
         if size < support or size < FORMAT_MIN_SHARE * total:
             break
         vals = frame.filter(pl.col("skel") == skel)["v"].to_list()
-        runs = _runs_of(vals)
+        runs = _runs_of(vals, policy)
         layout = Layout(run_alphabets(runs))
         if layout.full < 2:
             continue                            # every value the same: not an identifier
         fmt: dict[str, Any] | None = None
         if layout.full < 2**60 and not layout.extra:
-            _, num, _ = layout.encode(vals)
+            fits, num, _ = layout.encode(vals)
+            # (the values the format writes; the few outside it are never generated)
+            num = num[fits] if fits.any() else num
             lo, hi = int(num.min()), int(num.max())
-            room = layout.full - _round_up(hi)
-            if hi - lo + 1 <= DENSE_SPAN_FACTOR * len(vals) and room >= n_rows:
-                fmt = {"runs": runs, "mode": "sequence", "start": _round_up(hi)}
+            # dense or not is judged on the values by rank (the m - 1 most extreme on each
+            # side count by rank only, ADR-0031); the start lies above every value
+            ranked = np.sort(np.asarray(num, dtype=np.float64))
+            m = count_minimum(policy)
+            r_lo, r_hi = ((int(ranked[m - 1]), int(ranked[-m])) if 1 < m and 2 * m - 1 <= ranked.size
+                          else (lo, hi))
+            start = _round_up(hi, policy=policy)
+            room = layout.full - start
+            if r_hi - r_lo + 1 <= DENSE_SPAN_FACTOR * len(vals) and room >= n_rows:
+                fmt = {"runs": runs, "mode": "sequence", "start": start}
         widened = 0
         if fmt is None:
             if every is None:
@@ -401,18 +465,30 @@ def email_spec(values: Any, policy: DisclosurePolicySpec, n_rows: int,
     ranked = (valid.group_by("skel").agg(pl.len().alias("n"), pl.col("low").n_unique()
                                          .alias("d"))
               .sort(["n", "skel"], descending=[True, False]))
+    # (skeleton, rows, rows tested, distinct local parts tested), in the order forms are taken
+    rows = [(str(sk), int(n), int(n), int(d)) for sk, n, d in ranked.iter_rows()]
+    m_min = count_minimum(policy)
+    if m_min > 1:
+        # ADR-0031 (R3): the share and the distinct local parts must hold with m - 1 rows
+        # taken away, and forms are ordered by the multiple of the minimum at or below their
+        # rows (ties by the skeleton): fewer than the minimum of rows keep, drop or order none
+        sizes = dict(valid.group_by(["skel", "low"]).len().group_by("skel")
+                     .agg(pl.col("len")).iter_rows())
+        rows = sorted(((sk, n, count_without(n, policy),
+                        distinct_without(np.asarray(sizes[sk], dtype=np.int64), policy))
+                       for sk, n, _, _ in rows), key=lambda r: (-(r[1] // m_min), r[0]))
     # the candidate forms (the loop below stops at the first below the thresholds), with their
     # distinct local parts gathered in one pass
-    eligible = ranked.filter((pl.col("d") >= support)
-                             & (pl.col("n") >= EMAIL_FORM_MIN_SHARE * total))
-    groups = dict(valid.filter(pl.col("skel").is_in(eligible["skel"].implode()))
+    eligible = [sk for sk, _, nt, dt in rows
+                if dt >= support and nt >= EMAIL_FORM_MIN_SHARE * total]
+    groups = dict(valid.filter(pl.col("skel").is_in(eligible))
                   .group_by("skel").agg(pl.col("low").unique().sort()).iter_rows())
     forms: list[dict[str, Any]] = []
     counts: list[int] = []
-    for skel, n, d in ranked.iter_rows():
+    for skel, n, n_test, d in rows:
         if len(forms) >= EMAIL_FORM_MAX:
             break
-        if d < support or n < EMAIL_FORM_MIN_SHARE * total:
+        if d < support or n_test < EMAIL_FORM_MIN_SHARE * total:
             break
         runs = _skeleton_runs(skel)
         layout = Layout(run_alphabets(runs))
@@ -427,7 +503,8 @@ def email_spec(values: Any, policy: DisclosurePolicySpec, n_rows: int,
         if layout.extra:
             f["extra_key"] = extra_key
         forms.append(f)
-        counts.append(n)
+        # the weights follow the stored counts of the forms' rows (ADR-0031, R6)
+        counts.append(n if m_min <= 1 else stored_count(n, total, policy))
     if not forms:
         return None, ""
     for f, w in zip(forms, _weights(counts)):
@@ -439,9 +516,11 @@ def email_spec(values: Any, policy: DisclosurePolicySpec, n_rows: int,
     replace_all = domain_rule == "replace"
     kept = [] if replace_all else sorted((d for d in dcount if d in PUBLIC_MAIL_PROVIDERS
                                           and ddistinct[d] >= support),
-                                         key=lambda d: (-dcount[d], d))
+                                         key=lambda d: (-(dcount[d] // support), d))
+    # (by the multiple of the minimum at or below a domain's rows, ties by the domain:
+    # fewer than the minimum of rows never order two domains, ADR-0031)
     frequent = sorted((d for d in dcount if d not in kept and ddistinct[d] >= support),
-                      key=lambda d: (-dcount[d], d))
+                      key=lambda d: (-(dcount[d] // support), d))
     rest = total - sum(dcount[d] for d in kept) - sum(dcount[d] for d in frequent)
     base = next((b for b in _STAND_IN_BASES
                  if not any(d == b or d.endswith("." + b) for d in dcount)), None)
@@ -456,6 +535,12 @@ def email_spec(values: Any, policy: DisclosurePolicySpec, n_rows: int,
         if word not in words:
             words.add(word)
             stand_ins.append(f"{word}.{base}")
+    if m_min > 1:
+        # the weights and the pool follow the stored counts of the rows (ADR-0031, R6: the
+        # exact shares and the pool's count moved with each address)
+        dcount = {d: (stored_count(c, total, policy) if d in kept or d in frequent else c)
+                  for d, c in dcount.items()}
+        rest = stored_count(rest, total, policy)
     shares = [dcount[d] / total for d in kept] + [dcount[d] / total for d in frequent]
     rounded = [round(s, _WEIGHT_DIGITS) for s in shares]
     email: dict[str, Any] = {
@@ -472,12 +557,12 @@ def email_spec(values: Any, policy: DisclosurePolicySpec, n_rows: int,
                 f"syllables, never a source local part); every domain replaced by {base} "
                 f"(email_domains='replace': nothing about the source's domains is stored)")
         return email, note
-    if rest > 0:
+    if rest >= support:                      # a smaller pool is not stored (ADR-0031)
         m = max(1, support - 1)
         email["pool"] = {"weight": round(rest / total, _WEIGHT_DIGITS) or 0.001,
                          "count": _round_sig(rest / size_law_mean(m)), "max_size": m,
                          "base": base}
-    replaced = 1.0 - sum(dcount[d] for d in kept) / total
+    replaced = stored_rate(1.0 - sum(dcount[d] for d in kept) / total, int(total), policy)
     note = (f"e-mail addresses generated in {len(forms)} local-part form(s) learned from "
             f"their run lengths ({email['case']} case; letters are pronounceable syllables, "
             f"never a source local part); domains kept: "
@@ -501,6 +586,11 @@ def identifier_spec(s: pl.Series, col: ColumnSchema,
     text = s.drop_nulls().cast(pl.String)
     n_rows = text.len()
     median = text.str.len_chars().median() if n_rows else None
+    if n_rows and count_minimum(pol) > 1:
+        # the room a format needs, its search floor and its stored limit follow the stored
+        # count of the filled rows, not the exact one (ADR-0031: the limit was 20 times the
+        # filled rows and gave the number of empty cells back)
+        n_rows = stored_count(n_rows, s.len(), pol) or n_rows
     params: dict[str, Any] = {"length": int(median) if median is not None else 12}  # type: ignore[arg-type]
     rng = stream(seed, "identifier", col.name, "format")
     if n_rows and float(text.str.contains(_EMAIL).mean() or 0.0) >= EMAIL_MIN_SHARE:  # type: ignore[arg-type]
@@ -529,7 +619,8 @@ def identifier_spec(s: pl.Series, col: ColumnSchema,
     params["formats"] = formats
     note = (f"identifier generated in {len(formats)} format(s) learned from its values: "
             + "; ".join(described)
-            + (f"; {rest:.1%} of the values had a format held by too few values and are "
-               f"generated in these" if rest > 0 else "")
+            + (f"; {stored_rate(rest, n_rows, pol):.1%} of the values had a format held by "
+               f"too few values and are generated in these"
+               if stored_rate(rest, n_rows, pol) > 0 else "")
             + "; no generated value equals a source value")
     return ModelSpec(kind="string_token", params=params), [note]

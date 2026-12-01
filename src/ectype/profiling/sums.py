@@ -110,7 +110,17 @@ import numpy as np
 import polars as pl
 
 from ectype.errors import FingerprintError
-from ectype.fingerprint.disclosure import coarsen, resolve_policy
+from ectype.fingerprint.disclosure import (
+    allowed_strays,
+    coarsen,
+    count_minimum,
+    count_without,
+    distinct_kept,
+    few,
+    rank_only,
+    resolve_policy,
+    stored_count,
+)
 from ectype.fingerprint.expressions import Binary, Call, Column, Literal, Node, Unary, parse
 from ectype.fingerprint.schema import (
     ColumnSchema,
@@ -630,6 +640,10 @@ def sums_forward(df: pl.DataFrame, sums: Sequence[SumSpec],
             known = np.isfinite(t) & (t > 0)
             with np.errstate(invalid="ignore", divide="ignore"):
                 r = np.where(known, np.clip(p / np.where(known, t, 1.0), 0.0, None), np.nan)
+                # a negative part has no ratio, as an empty one has none: a detected family
+                # holds only fewer than m such rows, which are none for it (ADR-0031, R1;
+                # ratios.plan_ratios)
+                r = np.where(p < 0, np.nan, r)
             unknown[latent] = ~known
             new.append(pl.Series(latent, r, dtype=pl.Float64).fill_nan(None))
             continue
@@ -854,6 +868,10 @@ class _Table:
         skip = set(exclude)
         self.schemas = {c.name: c for c in columns}
         self.context = _tolerance.Context(df, columns, policy)
+        #: (ADR-0031) under a minimum above 1 the rows a sum leaves incomplete and the empty
+        #: cells that make a column ``blank`` are stored counts: fewer than it decide nothing
+        self.policy = policy
+        self.minimum = count_minimum(resolve_policy(policy)) if policy is not None else 1
         self.names = [c.name for c in columns
                       if c.name in df.columns and c.name not in skip
                       and not c.name.startswith("__") and c.role == Role.FEATURE
@@ -869,12 +887,38 @@ class _Table:
         present = np.maximum((~self.null).sum(axis=0), 1)
         #: mean absolute value, an empty cell counted as zero: totals are visited in this order
         self.size = np.abs(self.X).mean(axis=0) if self.n else np.zeros(p)
-        self.nonneg = (self.X < 0).sum(axis=0) <= _tolerance.STRAY * present
+        self.policy = policy
+        #: the rows any allowance of the search leaves standing: never fewer than m - 1
+        #: (ADR-0031, R1)
+        self.strays = allowed_strays(0, 0.0, policy)
+        negative = (self.X < 0).sum(axis=0)
+        # fewer than m negative values beside at least m others refuse nothing (R1); with
+        # fewer than m others the test is as it was (the support side)
+        self.nonneg = (negative <= _tolerance.STRAY * present) | np.array(
+            [negative[j] <= self.strays and not few(int(present[j] - negative[j]), policy)
+             for j in range(p)], dtype=bool)
         zeros = ((self.X == 0) & ~self.null).sum(axis=0)
         #: a column with empty cells and no zero: an empty cell may stand for zero
-        self.blank = (self.null.sum(axis=0) > 0) & (zeros == 0)
-        self.distinct = np.array([np.unique(self.V[~self.null[:, j], j]).size
-                                  for j in range(p)], dtype=int)
+        nulls = self.null.sum(axis=0)
+        #: the rows holding an empty cell of a column with fewer empty cells than the minimum
+        #: (none as a stored count): left out of the search's rows, as such cells are left out
+        #: of every step that judges rows (ADR-0031); none under a minimum of 1
+        self.withheld = np.zeros(self.n, dtype=bool)
+        if self.minimum > 1:
+            assert self.policy is not None
+            stored = np.array([stored_count(int(v), self.n, self.policy) for v in nulls])
+            for k in np.flatnonzero((nulls > 0) & (stored == 0)):
+                self.withheld |= self.null[:, k]
+            nulls = stored
+        #: fewer than m explicit zeros beside at least m empty cells are none (ADR-0031, R2;
+        #: detectors B's place 5, with the trunk's stored count of the empty cells)
+        self.blank = (nulls > 0) & ((zeros == 0) | np.array(
+            [few(int(zeros[j]), policy) and not few(int(nulls[j]), policy)
+             for j in range(p)], dtype=bool))
+        # distinct values with m - 1 rows taken away (R3)
+        self.distinct = np.array(
+            [distinct_kept(np.unique(self.V[~self.null[:, j], j], return_counts=True)[1],
+                           policy) for j in range(p)], dtype=int)
         self.integer = np.array([bool(self.schemas[c].integer_valued) for c in self.names])
         self.decimals: list[int | None] = [
             0 if self.schemas[c].integer_valued else self.schemas[c].decimals
@@ -923,7 +967,10 @@ class _Table:
                     null[:, i] = False
             scope = ~self.null[:, cols].all(axis=1)
             complete = ~null.any(axis=1) & scope
-            incomplete = float((scope & ~complete).sum() / max(int(scope.sum()), 1))
+            n_scope, n_incomplete = int(scope.sum()), int((scope & ~complete).sum())
+            incomplete = float(n_incomplete / max(n_scope, 1))
+            # the rows with a column missing: the larger of the share and m - 1 rows (R1)
+            few_incomplete = n_incomplete <= max(MAX_NULL_MISMATCH * n_scope, self.strays)
             P = self.X[:, list(parts)]
             t = self.X[:, total] if total is not None else np.full(self.n, float(constant or 0))
             resid = t - P @ np.asarray(signs, dtype=np.float64)
@@ -931,9 +978,11 @@ class _Table:
             support = int(active.sum())
             size = np.abs(t) + np.abs(P).sum(axis=1)
             exact = np.abs(resid) <= _REL * size
-            limit = int(math.floor(MAX_VIOLATION * support))
+            limit = max(int(math.floor(MAX_VIOLATION * support)), self.strays)   # R1
             out: dict[str, Any] = {
                 "support": support, "incomplete": incomplete, "limit": limit,
+                "incomplete_rows": n_incomplete, "scope_rows": n_scope,
+                "few_incomplete": few_incomplete,
                 "zero_as_null": blank, "rounding": "exact", "tolerance": 0.0,
                 "violations": int((active & ~exact).sum())}
             holds = exact
@@ -946,12 +995,19 @@ class _Table:
                                violations=int((active & ~near).sum()))
                     holds = near
             out["negative"] = int((active & holds & ((P < 0).any(axis=1) | (t < 0))).sum())
-            fits = support >= MIN_SUPPORT and incomplete <= MAX_NULL_MISMATCH
+            # the rows the sum is fitted on (ADR-0031, R1): it holds on them, no member is
+            # missing, and no member has a negative value its column's allowance leaves
+            # standing; the rest are none. Used only under a minimum above 1
+            stray = (self.X[:, cols] < 0) & self.nonneg[cols][None, :]
+            out["fitted_rows"] = active & holds & ~stray.any(axis=1)
+            # the support with m - 1 rows taken away (R3)
+            fits = count_without(support, self.policy) >= MIN_SUPPORT and few_incomplete
             broken = active & ~holds
             verdict = _tolerance.judge(
                 out["violations"], support,
                 self.isolation(broken, active, cols) if fits and rng is not None else None)
             out["verdict"] = verdict
+            out["violations"] = verdict.exceptions          # fewer than the minimum: none
             out["accepted"] = fits and verdict.holds
             if out["accepted"] and rng is not None:
                 # the coincidence guard: shuffle the total (or the most variable part)
@@ -967,7 +1023,7 @@ class _Table:
                 out["accepted"] = out["shuffled_hold"] <= MAX_SHUFFLED_HOLD
             if out["accepted"] or not best:
                 best = out
-            if out["accepted"] or incomplete <= MAX_NULL_MISMATCH:
+            if out["accepted"] or few_incomplete:
                 break
         return best
 
@@ -987,6 +1043,8 @@ class _Search:
         self.budget = budget
         self.nodes = MAX_NODES
         self.kept: np.ndarray | None = None
+        #: sampled rows any allowance leaves standing: never fewer than m - 1 (ADR-0031, R1)
+        self.strays = table.strays
 
     def fit(self, y: np.ndarray, cand: Sequence[int]) -> np.ndarray | None:
         """Least-squares coefficients of ``y`` on the candidates when ``y`` is in their span
@@ -1016,7 +1074,8 @@ class _Search:
         out = []
         for c in cand:
             x = self.A[:, c]
-            if np.mean((x < -self.tol) | (x > y + self.tol)) <= 0.01:
+            outside = (x < -self.tol) | (x > y + self.tol)
+            if np.mean(outside) <= 0.01 or int(outside.sum()) <= self.strays:
                 out.append(c)
         return out
 
@@ -1166,7 +1225,8 @@ class _Planner:
         st = rel.stats
         out: dict[str, Any] = {
             "sum": self.describe(rel), "source": rel.source, "parts": len(rel.parts),
-            "support": int(st.get("support", 0)),
+            # rows checked: a stored count over the table's rows (ADR-0031)
+            "support": stored_count(int(st.get("support", 0)), self.table.n, self.policy),
             "violation_rate": coarsen(st.get("violations", 0) / max(st.get("support", 0), 1),
                                       self.policy)}
         verdict = st.get("verdict")
@@ -1188,6 +1248,15 @@ class _Planner:
         if "target_ks" in st:
             out["target_ks"] = coarsen(float(st["target_ks"]), self.policy)
         return out
+
+    def _incomplete_share(self, st: dict[str, Any]) -> float:
+        """The share of rows with a column missing as a reason may quote it (ADR-0031, R6):
+        formed from stored counts."""
+        scope = int(st.get("scope_rows", 0))
+        if scope <= 0:
+            return float(st.get("incomplete", 0.0))
+        rows = stored_count(int(st.get("incomplete_rows", 0)), scope, self.policy)
+        return rows / scope
 
     def can_split(self, rel: _Relation) -> str | None:
         """Why ``rel`` cannot be a split (``None`` when it can)."""
@@ -1260,10 +1329,10 @@ class _Planner:
         name = table.names[t] if t is not None else f"={constant:g}"
         rng = self.stream(self.seed, "sums", "rows", name)
         if t is not None:
-            rows = np.flatnonzero(~table.null[:, t] & (table.X[:, t] != 0))
+            rows = np.flatnonzero(~table.null[:, t] & (table.X[:, t] != 0) & ~table.withheld)
         else:
-            rows = np.arange(table.n)
-        if rows.size < MIN_SUPPORT:
+            rows = np.flatnonzero(~table.withheld)
+        if count_without(int(rows.size), self.policy) < MIN_SUPPORT:
             return None
         if rows.size > SEARCH_ROWS:
             rows = np.sort(rng.choice(rows, size=SEARCH_ROWS, replace=False))
@@ -1327,9 +1396,9 @@ class _Planner:
                     st.get("violations", 0) <= _tolerance.NEAR_MISS * st.get("support", 0):
                 why = (f"holds on a shuffled total in {st['shuffled_hold']:.0%} of the rows"
                        if st.get("shuffled_hold", 0) > MAX_SHUFFLED_HOLD else
-                       f"{st.get('incomplete', 0):.1%} of the rows have a column missing"
-                       if st.get("incomplete", 0) > MAX_NULL_MISMATCH else
-                       verdict.reason("break it") if verdict is not None
+                       f"{self._incomplete_share(st):.1%} of the rows have a column missing"
+                       if not st.get("few_incomplete", True) else
+                       verdict.reason("break it", self.policy) if verdict is not None
                        and not verdict.holds else
                        f"{len(rel.parts)} parts (at most {MAX_PARTS})")
                 key = self.canonical(rel)
@@ -1342,7 +1411,8 @@ class _Planner:
     def eligible_total(self, t: int) -> bool:
         table = self.table
         return bool(table.distinct[t] >= MIN_TOTAL_DISTINCT
-                    and int((~table.null[:, t]).sum()) >= MIN_SUPPORT)
+                    and count_without(int((~table.null[:, t]).sum()), self.policy)
+                    >= MIN_SUPPORT)
 
     def free(self, t: int) -> list[int]:
         """Columns a split of ``t`` may compute: nothing computes them yet, and ``t`` is not
@@ -1620,7 +1690,10 @@ class _Planner:
             if values.size > SEARCH_ROWS:
                 values = rng.choice(values, size=SEARCH_ROWS, replace=False)
             _, counts = np.unique(values, return_counts=True)
-            shares.append(float(counts[counts >= 2].sum() / max(values.size, 1)))
+            # a stored share: formed from the stored count of the rows of repeated values
+            # (ADR-0031, R6), which fewer than m rows of a value of their own do not move
+            held = stored_count(int(counts[counts >= 2].sum()), int(values.size), self.policy)
+            shares.append(float(held / max(values.size, 1)))
         rel.stats["repeated"] = float(np.median(shares))
         return "split" if rel.stats["repeated"] >= MIN_REPEATED else "scale"
 
@@ -1653,8 +1726,15 @@ class _Planner:
                 tot = t.X[:, rel.total] if rel.total is not None else np.full(
                     t.n, float(rel.constant or 0))
                 ok = np.isfinite(tot) & (tot > 0)
+                fitted = rel.stats.get("fitted_rows")
+                if t.strays > 0 and fitted is not None and (ok & fitted).any():
+                    # the rows that are none for the sum are left out of its fallback (R1)
+                    ok &= fitted
                 with np.errstate(invalid="ignore", divide="ignore"):
-                    mean = (t.X[np.ix_(ok, np.asarray(rel.parts, dtype=np.intp))] / tot[ok, None]).mean(axis=0) \
+                    shares = t.X[np.ix_(ok, np.asarray(rel.parts, dtype=np.intp))] / tot[ok, None]
+                    # each part's share by rank only at its extremes (ADR-0031)
+                    mean = np.array([rank_only(shares[:, j], self.policy).mean()
+                                     for j in range(shares.shape[1])]) \
                         if ok.any() else np.ones(len(parts))
                 fallback = [max(coarsen(float(x), self.policy), 0.0) for x in mean]
         else:

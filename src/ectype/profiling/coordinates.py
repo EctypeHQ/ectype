@@ -55,7 +55,16 @@ import polars as pl
 
 from ectype.errors import FingerprintError, ProfilingError
 from ectype.fingerprint.core import ArrayStore
-from ectype.fingerprint.disclosure import coarsen, resolve_policy
+from ectype.fingerprint.disclosure import (
+    coarsen,
+    count_minimum,
+    count_without,
+    distinct_kept,
+    few,
+    rank_only,
+    resolve_policy,
+    stored_count,
+)
 from ectype.fingerprint.schema import (
     ColumnSchema,
     CoordinateSpec,
@@ -201,12 +210,49 @@ def _values(df: pl.DataFrame, name: str) -> np.ndarray:
     return np.asarray(s.cast(pl.Float64).fill_null(np.nan).to_numpy(), dtype=np.float64)
 
 
+def _rows_text(count: int, total: int, policy: DisclosurePolicySpec) -> str:
+    """A number of rows (or of distinct locations) as a reason may quote it (ADR-0031, R6): a
+    stored count, and "fewer than m" for 0 to ``m - 1`` (a stored text is the same for no row
+    and for fewer than m). Under ``research`` the count."""
+    m = count_minimum(policy)
+    if m > 1 and count < m:
+        return f"fewer than {m}"
+    return str(stored_count(int(count), int(max(total, count)), policy))
+
+
+def _out_of_range(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Rows of a geographic pair beyond ±90 (first half) or ±180 (second half)."""
+    with np.errstate(invalid="ignore"):
+        return (np.abs(a) > 90.0) | (np.abs(b) > 180.0)
+
+
+def broken_rows(a: np.ndarray, b: np.ndarray, kind: str,
+                policy: DisclosurePolicySpec | None) -> np.ndarray:
+    """The rows that are none for the pair (ADR-0031, R1): one half missing without the other,
+    or, for a geographic pair, a half beyond its range, when fewer than the policy's count
+    minimum of rows are so and at least that minimum of rows have both halves in range (the
+    support side). They are left out of the pair's fit and have no place (the pair does not
+    reproduce them). Otherwise, and under a minimum of 1, no row (the pair is refused, or
+    holds on every row)."""
+    na, nb = np.isnan(a), np.isnan(b)
+    bad = na != nb
+    if kind == "geographic":
+        bad |= ~(na | nb) & _out_of_range(a, b)
+    good = int((~(na | nb) & ~bad).sum())
+    if not bad.any() or not few(int(bad.sum()), policy) or few(good, policy):
+        return np.zeros(a.size, dtype=bool)
+    return bad
+
+
 def pair_problem(df: pl.DataFrame, first: ColumnSchema | None, second: ColumnSchema | None,
                  kind: str, policy: DisclosurePolicySpec) -> str | None:
     """Why ``(first, second)`` cannot be modelled as a pair (``None`` when it can). Checked
     on every row: both columns numeric features, missing on exactly the same rows, not
     constant, enough distinct locations; for a geographic pair the first within ±90 and the
-    second within ±180 on every row."""
+    second within ±180 on every row. Fewer than the policy's count minimum of rows that break
+    the pair are none for it (``broken_rows``); the row and location minimums hold with
+    ``m - 1`` rows taken away (ADR-0031, R1 and R3), and the counts a reason quotes are stored
+    counts (R6)."""
     for c in (first, second):
         if c is None:
             return "not a source column"
@@ -216,16 +262,31 @@ def pair_problem(df: pl.DataFrame, first: ColumnSchema | None, second: ColumnSch
             return f"{c.name!r} is not numeric ({c.logical_type.value})"
     assert first is not None and second is not None
     a, b = _values(df, first.name), _values(df, second.name)
+    bad = broken_rows(a, b, kind, policy)
+    a, b = np.where(bad, np.nan, a), np.where(bad, np.nan, b)
     na, nb = np.isnan(a), np.isnan(b)
+    total = int(a.size)
+    need = 4 * min_rows_for(policy)
+    good = int((~(na | nb)).sum())
+    if count_minimum(policy) > 1 and few(good, policy):
+        # fewer than the minimum of rows with both halves: one reason for none and for a few,
+        # whatever the other rows hold (R6; under research the checks below, in their order)
+        return (f"{_rows_text(good, total, policy)} row(s) with both halves; a pair needs "
+                f"{need} (four cells)")
     if (na != nb).any():
-        return (f"one half is missing without the other on {int((na != nb).sum())} row(s) "
-                f"({int((na & ~nb).sum())} without {first.name!r}, "
-                f"{int((nb & ~na).sum())} without {second.name!r})")
+        return (f"one half is missing without the other on "
+                f"{_rows_text(int((na != nb).sum()), total, policy)} row(s) "
+                f"({_rows_text(int((na & ~nb).sum()), total, policy)} without "
+                f"{first.name!r}, {_rows_text(int((nb & ~na).sum()), total, policy)} without "
+                f"{second.name!r})")
     ok = ~na
     if not ok.any():
         return "no row has both halves"
     for c, v in ((first, a[ok]), (second, b[ok])):
-        if float(v.min()) == float(v.max()):
+        # constant but for fewer than the minimum of rows beside at least the minimum on one
+        # value (R1; under a minimum of 1, every row on one value)
+        held = int(np.unique(v, return_counts=True)[1].max())  # type: ignore[call-overload]
+        if held == v.size or (few(v.size - held, policy) and not few(held, policy)):
             return f"{c.name!r} is constant"
     if kind == "geographic":
         if np.abs(a[ok]).max() > 90.0:
@@ -236,12 +297,14 @@ def pair_problem(df: pl.DataFrame, first: ColumnSchema | None, second: ColumnSch
         if np.abs(b[ok]).max() > 180.0:
             return f"{second.name!r} has values beyond ±180, so it is not a longitude"
     n = int(ok.sum())
-    need = 4 * min_rows_for(policy)
-    if n < need:
-        return f"{n} row(s) with both halves; a pair needs {need} (four cells)"
-    distinct = int(np.unique(np.stack([a[ok], b[ok]], axis=1), axis=0).shape[0])
+    if count_without(n, policy) < need:
+        return f"{_rows_text(n, total, policy)} row(s) with both halves; a pair needs {need} " \
+               f"(four cells)"
+    _, sizes = np.unique(np.stack([a[ok], b[ok]], axis=1), axis=0, return_counts=True)
+    distinct = distinct_kept(sizes, policy)
     if distinct < MIN_DISTINCT:
-        return f"{distinct} distinct location(s); a pair needs {MIN_DISTINCT}"
+        return f"{_rows_text(distinct, n, policy)} distinct location(s); a pair needs " \
+               f"{MIN_DISTINCT}"
     return None
 
 
@@ -271,7 +334,7 @@ def detect_pairs(df: pl.DataFrame, columns: Sequence[ColumnSchema],
             if a == b or a in seen or b in seen:
                 raise ProfilingError(f"coordinates: column(s) of ({a!r}, {b!r}) appear in "
                                      f"more than one pair")
-            kind = "geographic" if _plausible_degrees(df, by_name, a, b) else "projected"
+            kind = "geographic" if _plausible_degrees(df, by_name, a, b, pol) else "projected"
             why = pair_problem(df, by_name.get(a), by_name.get(b), "projected", pol)
             if why is None and (a in skip or b in skip):
                 why = "a column of the pair is declared derived or is a reference key"
@@ -298,12 +361,20 @@ def detect_pairs(df: pl.DataFrame, columns: Sequence[ColumnSchema],
 
 
 def _plausible_degrees(df: pl.DataFrame, by_name: Mapping[str, ColumnSchema], a: str,
-                       b: str) -> bool:
+                       b: str, policy: DisclosurePolicySpec | None = None) -> bool:
+    """Whether a declared pair is in degrees: every row with both halves within ±90 / ±180,
+    but for fewer than the policy's count minimum of rows beside at least that minimum within
+    (ADR-0031, R1: those rows are none for the pair, ``broken_rows``)."""
     if a not in df.columns or b not in df.columns:
         return False
     va, vb = _values(df, a), _values(df, b)
     ok = ~(np.isnan(va) | np.isnan(vb))
-    return bool(ok.any() and np.abs(va[ok]).max() <= 90.0 and np.abs(vb[ok]).max() <= 180.0)
+    if not ok.any():
+        return False
+    beyond = _out_of_range(va[ok], vb[ok])
+    if not beyond.any():
+        return True
+    return few(int(beyond.sum()), policy) and not few(int((~beyond).sum()), policy)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -544,6 +615,31 @@ class Cells:
         return out
 
 
+def _without_far_points(p: np.ndarray, pol: DisclosurePolicySpec) -> np.ndarray:
+    """``p`` with the points beyond the order statistics that keep the policy's count minimum
+    of points at or beyond them, on either axis, given the place of another point instead (each
+    other point equally likely, a seeded stream; ADR-0031). The box the cells cover is the
+    range of the points rounded outward, so fewer than the minimum of far points would set it
+    (and say roughly where they are); they decide nothing now. Under a minimum of 1 nothing
+    changes."""
+    m = count_minimum(pol)
+    n = p.shape[0]
+    if m <= 1 or n < 2 * m + 1:
+        return p
+    far = np.zeros(n, dtype=bool)
+    for a in (0, 1):
+        s = np.sort(p[:, a])
+        far |= (p[:, a] < s[m - 1]) | (p[:, a] > s[n - m])
+    if not far.any() or far.all():
+        return p
+    from ectype.rng import stream
+
+    out = p.copy()
+    pick = stream(0, "far points").choice(np.flatnonzero(~far), size=int(far.sum()))
+    out[far] = p[pick]
+    return out
+
+
 def fit_cells(p: np.ndarray, kind: str, policy: DisclosurePolicySpec,
               decimals: Sequence[int | None] = (None, None)) -> tuple[Cells, dict[str, Any]]:
     """The cells of the points ``p`` (``(n, 2)``, finite) under ``policy`` (module doc)."""
@@ -551,6 +647,8 @@ def fit_cells(p: np.ndarray, kind: str, policy: DisclosurePolicySpec,
     n = p.shape[0]
     min_rows = min_rows_for(pol)
     cell_min = cell_min_for(pol)
+    rule = count_minimum(pol) > 1          # research (a minimum of 1) fits as released
+    p = _without_far_points(p, pol)
     bounds = np.array([_outer(float(p[:, a].min()), float(p[:, a].max())) for a in (0, 1)])
     if kind == "geographic":
         bounds[0] = np.clip(bounds[0], -90.0, 90.0)
@@ -571,7 +669,11 @@ def fit_cells(p: np.ndarray, kind: str, policy: DisclosurePolicySpec,
         split = None
         if idx.size >= 2 * min_rows and len(leaves) + len(stack) + 2 <= MAX_CELLS:
             pts = p[idx]
-            spread = (pts.max(axis=0) - pts.min(axis=0)) * scale
+            # the node's extent on each axis with its m - 1 most extreme points on each
+            # side by rank only (ADR-0031, R5): fewer than the minimum of points never
+            # decide across which side a node is cut
+            spread = np.array([float(np.ptp(rank_only(pts[:, a], pol)))
+                               for a in (0, 1)]) * scale
             for a in np.argsort(-spread, kind="stable"):
                 if spread[a] <= 0:
                     continue
@@ -607,7 +709,7 @@ def fit_cells(p: np.ndarray, kind: str, policy: DisclosurePolicySpec,
                     for d in decimals])
     for j, idx in enumerate(leaves):
         x = p[idx]
-        keep = _core(x, cell_min)
+        keep = _core(x, cell_min, pol)
         trimmed += int(x.shape[0] - keep.sum())
         x = x[keep]
         # the location most of the core shares, when at least cell_min rows share it: kept as
@@ -617,13 +719,21 @@ def fit_cells(p: np.ndarray, kind: str, policy: DisclosurePolicySpec,
         if counts[top] >= max(1, math.ceil(cell_min * POINT_MASS_FACTOR)):
             atom_share[j] = counts[top] / x.shape[0]
             atom[j] = locs[top]
-            rest = x[np.asarray(inverse).ravel() != top]
-            if rest.shape[0] >= cell_min:
-                x = rest
+            on = np.asarray(inverse).ravel() == top
+            if int((~on).sum()) >= cell_min:
+                x = x[~on]
             else:
+                # fewer than cell_min rows beside the point: they are dropped (ADR-0031), and
+                # the cell stores what it stores when no row lies beside the point; under a
+                # minimum of 1 (research) the released cell, all its rows
                 atom_share[j] = 1.0
+                if rule:
+                    x = x[on]
         mu = x.mean(axis=0)
-        cov = np.cov(x.T, ddof=1) if x.shape[0] > 1 else np.zeros((2, 2))
+        # (points that all share one place have no spread: exactly 0, not rounding noise;
+        # under a minimum of 1 the released np.cov, signed zeros included)
+        cov = (np.cov(x.T, ddof=1) if x.shape[0] > 1
+               and (not rule or np.ptp(x, axis=0).max() > 0) else np.zeros((2, 2)))
         cov = cov * SMOOTHING + np.diag(deq)
         s = np.sqrt(np.maximum(np.diag(cov), 0.0))
         share[j] = idx.size / n
@@ -653,17 +763,22 @@ def fit_cells(p: np.ndarray, kind: str, policy: DisclosurePolicySpec,
     return cells, diag
 
 
-def _core(x: np.ndarray, cell_min: int) -> np.ndarray:
+def _core(x: np.ndarray, cell_min: int,
+          policy: DisclosurePolicySpec | None = None) -> np.ndarray:
     """Rows of a cell that take part in its density: all but those beyond
     ``TRIM_DISTANCE`` robust standard deviations of the median, farthest first, keeping at
-    least ``cell_min``."""
+    least ``cell_min``. With a policy, the standard deviation in the scale is that of the
+    values with the ``m - 1`` most extreme per side by rank only (ADR-0031, R5): fewer than the
+    minimum of far rows in a cell never widen the scale that trims the others."""
     n = x.shape[0]
     keep = np.ones(n, dtype=bool)
     if n <= cell_min:
         return keep
     med = np.median(x, axis=0)
     mad = 1.4826 * np.median(np.abs(x - med), axis=0)
-    s = np.maximum(mad, 0.5 * x.std(axis=0))
+    sd = (x.std(axis=0) if policy is None
+          else np.array([rank_only(x[:, a], policy).std() for a in range(x.shape[1])]))
+    s = np.maximum(mad, 0.5 * sd)
     live = s > 0
     if not live.any():
         return keep
@@ -698,12 +813,24 @@ def load_tables(specs: Sequence[CoordinateSpec], store: ArrayStore) -> list[Coor
 def fit_pair(df: pl.DataFrame, first: ColumnSchema, second: ColumnSchema, kind: str,
              source: str, policy: DisclosurePolicySpec, store: ArrayStore
              ) -> tuple[CoordinateTable, dict[str, Any]]:
-    """Fit the cells of one pair and write their arrays to ``store``."""
+    """Fit the cells of one pair and write their arrays to ``store``. The rows without both
+    halves, and those of a geographic pair beyond its range (fewer than the policy's count
+    minimum, ``broken_rows``), are left out."""
     a, b = _values(df, first.name), _values(df, second.name)
     ok = ~(np.isnan(a) | np.isnan(b))
+    if kind == "geographic":
+        ok &= ~_out_of_range(a, b)
     p = np.stack([a[ok], b[ok]], axis=1)
     dec = [_decimals(first), _decimals(second)]
     cells, diag = fit_cells(p, kind, policy, dec)
+    if count_minimum(policy) > 1:
+        # the counts of rows the diagnostics hold are stored counts (ADR-0031): the points
+        # against the table's rows (rows of one half only, fewer than the minimum, are none),
+        # the cells' sizes and the trimmed rows against the stored points
+        rows = stored_count(p.shape[0], df.height, policy)
+        diag = {**diag, "rows": rows,
+                **{key: stored_count(diag[key], rows, policy)
+                   for key in ("smallest_cell", "median_cell", "trimmed_rows")}}
     latent = place_name(first.name)
     spec = CoordinateSpec(latitude=first.name, longitude=second.name, latent=latent, kind=kind,
                           source=source, decimals=dec,
@@ -729,7 +856,8 @@ def note(diag: Mapping[str, Any], other: str, policy: DisclosurePolicySpec) -> s
 
 def forward(df: pl.DataFrame, tables: Sequence[CoordinateTable], rng: np.random.Generator
             ) -> pl.DataFrame:
-    """``df`` with each pair replaced by its place (null where the pair is)."""
+    """``df`` with each pair replaced by its place (null where the pair is, and where a row is
+    none for the pair: one half missing, or beyond the range of a geographic pair)."""
     out = df
     for t in tables:
         s = t.spec
@@ -737,6 +865,9 @@ def forward(df: pl.DataFrame, tables: Sequence[CoordinateTable], rng: np.random.
             continue
         a, b = _values(out, s.latitude), _values(out, s.longitude)
         ok = ~(np.isnan(a) | np.isnan(b))
+        if s.kind == "geographic":
+            # (rows beyond the range are none for the pair, ADR-0031: they have no place)
+            ok &= ~_out_of_range(a, b)
         place = np.full(a.size, np.nan)
         if ok.any():
             place[ok] = t.cells.places(np.stack([a[ok], b[ok]], axis=1), rng)
@@ -838,7 +969,8 @@ class CoordinatePlan:
         if not gone:
             return self
         diag = dict(self.diagnostics)
-        names = {(t.spec.latitude, t.spec.longitude) for t in gone}
+        # (in the plan's order: a set of names is iterated in an order drawn in each process)
+        names = list(dict.fromkeys((t.spec.latitude, t.spec.longitude) for t in gone))
         diag["applied"] = [r for r in diag["applied"] if tuple(r["columns"]) not in names]
         diag["not_selected"] = [*diag["not_selected"],
                                 *({"columns": list(n), "reason": reason} for n in names)]

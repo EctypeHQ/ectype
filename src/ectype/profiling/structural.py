@@ -124,7 +124,17 @@ import polars as pl
 from pydantic import ValidationError
 
 from ectype.errors import ProfilingError
-from ectype.fingerprint.disclosure import clip_bounds, resolve_policy
+from ectype.fingerprint.disclosure import (
+    clip_bounds,
+    count_minimum,
+    distinct_kept,
+    few,
+    holds_on_all_but_few,
+    rank_only,
+    resolve_policy,
+    stored_count,
+    stored_rate,
+)
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec
 from ectype.io.values import (
     DATE_NUMBER_PATTERN,
@@ -142,6 +152,10 @@ from ectype.types import LogicalType, Role
 
 __all__ = [
     "profile_structure",
+    "EMPTY_PREFIX",
+    "empty_name",
+    "empty_schema",
+    "constant_empty_columns",
     "shape_signature",
     "CATEGORICAL_MAX_LEVELS",
     "STRING_CATEGORICAL_MIN_LEVELS",
@@ -162,6 +176,7 @@ __all__ = [
     "NUMERIC_PATTERNS",
     "NUMERIC_NA_TOKENS",
     "parse_numeric_strings",
+    "whole_values",
     "DATE_NUMBER_PATTERN",
     "is_date_number",
     "date_number_days",
@@ -308,9 +323,15 @@ def profile_structure(df: pl.DataFrame, *, policy: str | DisclosurePolicySpec | 
     out: list[ColumnSchema] = []
     for name in columns:
         spec = overrides.get(name, {})
+        # a float column whose values are whole but for fewer rows than the minimum is
+        # profiled as the whole numbers those rows are made (ADR-0031, ``whole_values``)
+        s = df.get_column(name)
+        whole = _whole_floats(s, pol) if s.dtype.is_float() else s
+        sample = sample_df.get_column(name) if whole is s else (
+            whole if n <= SAMPLE_ROWS else whole[idx])
         # an override of the role or the type is a statement about the column: the
         # reference-key default does not apply to it
-        col = _profile_column(df.get_column(name), sample_df.get_column(name), pol,
+        col = _profile_column(whole, sample, pol,
                               references=references and "role" not in spec
                               and "logical_type" not in spec)
         if name in overrides:
@@ -373,18 +394,25 @@ def _temporal_values(s: pl.Series) -> tuple[np.ndarray, str]:
     return s.cast(pl.Int64).cast(pl.Float64).to_numpy(), "us"
 
 
-def _detect_decimals(values: np.ndarray) -> int | None:
+def _detect_decimals(values: np.ndarray, policy: DisclosurePolicySpec | None = None
+                     ) -> int | None:
+    """Fewest decimals that the values are written with. With a policy, fewer rows than its
+    count minimum written with more decimals do not decide it (ADR-0031); with a minimum above
+    1 every distinct value is read (a systematic pick of them would move with one value more
+    or less and could carry the rows off the decimals across the minimum)."""
     v = np.asarray(values, dtype=float)
     v = v[np.isfinite(v)]
     if v.size == 0:
         return None
-    v = np.unique(v)
-    if v.size > DECIMALS_SAMPLE:
-        v = v[np.linspace(0, v.size - 1, DECIMALS_SAMPLE).round().astype(np.int64)]
+    v, c = np.unique(v, return_counts=True)
+    if v.size > DECIMALS_SAMPLE and (policy is None or count_minimum(policy) <= 1):
+        pick = np.linspace(0, v.size - 1, DECIMALS_SAMPLE).round().astype(np.int64)
+        v, c = v[pick], c[pick]
     for d in range(DECIMALS_MAX + 1):
         scaled = v * (10.0 ** d)
         resid = np.abs(scaled - np.round(scaled))
-        if np.all(resid <= DECIMALS_ABS_TOL + DECIMALS_REL_TOL * np.abs(scaled)):
+        off = resid > DECIMALS_ABS_TOL + DECIMALS_REL_TOL * np.abs(scaled)
+        if few(int(c[off].sum()), policy):
             return d
     return None
 
@@ -432,19 +460,50 @@ def _profile_column(s: pl.Series, sample: pl.Series, policy: DisclosurePolicySpe
 
     k = int(s.drop_nulls().n_unique())
     base["n_unique"] = _coarse_n_unique(k, policy)
+    # the distinct values left when m - 1 rows are taken away, the rarest first: what a
+    # threshold on the number of distinct values reads (ADR-0031, R3 and R4)
+    n_kept = distinct_kept(_counts(s), policy)
 
-    if k == 1:
+    if k == 1 and not (few(nn, policy) and count_minimum(policy) > 1):
+        # (a value held by fewer rows than the minimum is no constant: R1, the support side;
+        # a table of fewer than m rows with no empty cell, ADR-0031)
         return _constant(s, base, dtype, policy)
+    if 1 < k <= CATEGORICAL_MAX_LEVELS and policy.min_category_support > 1:
+        # one value and fewer rows than the policy's count minimum on all the others: those
+        # are none (ADR-0031), and the column is the constant it is without them, when that
+        # value holds at least the minimum itself (R1, the support side: a constant of fewer
+        # rows would store and generate their value)
+        m = max(int(policy.min_category_support), int(policy.rare_cell_min))
+        # the helper names are the engine's own (a column may be named "__n__")
+        vc = s.drop_nulls().rename("v").value_counts(sort=True, name="n")
+        top, held = vc[0, 0], int(vc[0, 1])
+        # the constant's value must itself be held by at least m rows: a value of fewer
+        # rows (m values of one row each, a tie, a lead below m) is never stored
+        if held >= m and int(vc["n"].sum()) - held < m:
+            return _constant(s.filter(s.is_null() | (s == top)), base, dtype, policy)
+        # two values and fewer rows than the minimum on all the others: a boolean is decided
+        # on the two (ADR-0031: a row coded 2 among 0/1, or one "maybe", decides nothing)
+        kept = vc.filter(pl.col("n") >= m)
+        if (k > 2 and kept.height == 2 and int(vc["n"].sum()) - int(kept["n"].sum()) < m
+                and _boolean_pair(kept[:, 0].to_list())):
+            pair = kept[:, 0].to_list()
+            if is_numeric or is_bool:
+                return ColumnSchema(**base, logical_type=LogicalType.BOOLEAN,
+                                    notes=["0/1 coded boolean"])
+            if is_string:
+                return ColumnSchema(**base, logical_type=LogicalType.BOOLEAN,
+                                    bool_labels=_bool_labels(pair, policy, _value_counts(s)),
+                                    notes=["string coded boolean"])
     if is_bool:
         return ColumnSchema(**base, logical_type=LogicalType.BOOLEAN)
     if is_temporal:
         return _datetime(s, base, policy)
     if is_numeric:
-        col = _numeric(s, sample, base, k, nn, policy)
+        col = _numeric(s, sample, base, k, nn, policy, kept=n_kept)
     else:
-        col = _string(s, sample, base, k, nn, policy)
+        col = _string(s, sample, base, k, nn, policy, kept=n_kept)
     col = _personal_default(col, s, sample, k, policy)
-    return _reference_default(col, s, k, nn, policy) if references else col
+    return _reference_default(col, s, k, nn, policy, kept=n_kept) if references else col
 
 
 # ---------------------------------------------------------------------------------------------
@@ -482,7 +541,8 @@ def _as_reference(col: ColumnSchema, s: pl.Series, note: str) -> ColumnSchema:
 
 
 def _reference_default(col: ColumnSchema, s: pl.Series, k: int, nn: int,
-                       policy: DisclosurePolicySpec) -> ColumnSchema:
+                       policy: DisclosurePolicySpec, *, kept: int | None = None
+                       ) -> ColumnSchema:
     """Apply the reference-key default to a profiled column (see the module docstring)."""
     numeric = s.dtype.is_numeric()
     if numeric:
@@ -497,17 +557,22 @@ def _reference_default(col: ColumnSchema, s: pl.Series, k: int, nn: int,
             return col
     else:
         return col
-    if nn < IDENTIFIER_MIN_ROWS or k <= REFERENCE_MIN_LEVELS or k >= nn:
+    # (more than REFERENCE_MIN_LEVELS keys with m - 1 rows taken away; unique when fewer than
+    # m rows are in excess; negative when at least m rows are: ADR-0031, R1 and R3)
+    if (nn < IDENTIFIER_MIN_ROWS or (k if kept is None else kept) <= REFERENCE_MIN_LEVELS
+            or few(nn - k, policy)):
         return col
     token = _reference_name(col.name)
     if token is None:
         return col
-    if numeric and float(cast(float, s.min())) < 0:
+    neg = int((s.drop_nulls() < 0).sum())
+    if numeric and not (neg == 0 or (few(neg, policy) and not few(nn - neg, policy))):
         return col
     # (what a categorical would keep under the policy; never less than the standard minimum,
     # or a policy that keeps every value would see levels everywhere)
     support = max(int(policy.min_category_support), REFERENCE_MIN_SUPPORT)
-    share = repeat_share(s, policy.model_copy(update={"min_category_support": support}))
+    share = stored_rate(repeat_share(s, policy.model_copy(
+        update={"min_category_support": support})), int(s.drop_nulls().len()), policy)
     if share >= REFERENCE_MAX_REPEAT_SHARE:
         return col
     what = (f"looks like a reference key (column name token '{token}'; its values repeat, but "
@@ -518,7 +583,7 @@ def _reference_default(col: ColumnSchema, s: pl.Series, k: int, nn: int,
                         f"(override role to 'reference' to model its repeat structure and "
                         f"generate fresh keys)"]})
     nonnull = (s.fill_nan(None) if s.dtype.is_float() else s).drop_nulls()
-    if numeric and not _reference_room(s.dtype, nonnull):
+    if numeric and not _reference_room(s.dtype, nonnull, policy, s.len()):
         return col.model_copy(update={"notes": [
             *col.notes, f"{what}; left as detected: its dtype {s.dtype} has no room for fresh "
                         f"keys above the source's (cast it to Int64 and it becomes a "
@@ -528,10 +593,12 @@ def _reference_default(col: ColumnSchema, s: pl.Series, k: int, nn: int,
                                  f"model the values themselves)")
 
 
-def _reference_room(dtype: pl.DataType, nonnull: pl.Series) -> bool:
+def _reference_room(dtype: pl.DataType, nonnull: pl.Series,
+                    policy: DisclosurePolicySpec | None = None,
+                    n_rows: int | None = None) -> bool:
     from ectype.profiling.reference import has_room
 
-    return has_room(dtype, nonnull)
+    return has_room(dtype, nonnull, policy, n_rows)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -595,7 +662,7 @@ def _personal_default(col: ColumnSchema, s: pl.Series, sample: pl.Series, k: int
     if col.role == Role.FEATURE and col.logical_type == LogicalType.CATEGORICAL:
         return _as_pseudonym(col, s, f"{what}; role 'pseudonym' by default under the "
                                      f"{policy.profile} policy ({_OPT_OUT})")
-    share = repeat_share(s, policy)
+    share = stored_rate(repeat_share(s, policy), int(s.drop_nulls().len()), policy)
     support = int(policy.min_category_support)
     if share >= PSEUDONYM_MIN_REPEAT_SHARE:
         otherwise = ("excluded as text" if col.role == Role.EXCLUDED
@@ -643,8 +710,59 @@ def _constant(s: pl.Series, base: dict[str, Any], dtype: pl.DataType,
         v, unit = _temporal_values(s)
         extra.update(_datetime_meta(s.dtype, unit))
         extra["min_value"], extra["max_value"] = _bounds(v, policy)
+    note = "single distinct non-null value"
+    m = max(int(policy.min_category_support), int(policy.rare_cell_min))
+    if m > 1:
+        # the same words whether no row or fewer than the minimum hold another value: a
+        # column whose other values hold fewer rows than the minimum is this constant
+        # (ADR-0031, third form), and the note must not tell the two apart
+        note = (f"single distinct non-null value, or other values held by fewer than {m} "
+                f"rows together, which count as none (ADR-0031)")
     return ColumnSchema(**base, **extra, logical_type=lt, role=Role.CONSTANT,
-                        notes=["single distinct non-null value"])
+                        notes=[note])
+
+
+#: the hidden column of the joint model that holds a constant's empty-cell indicator
+#: (ADR-0031): ``"__empty__<column>"``, true where the constant's cell is empty
+EMPTY_PREFIX = "__empty__"
+
+
+def empty_name(column: str) -> str:
+    """The name of the hidden indicator of the empty cells of the constant ``column``."""
+    return f"{EMPTY_PREFIX}{column}"
+
+
+def empty_schema(column: str) -> ColumnSchema:
+    """The schema of the hidden indicator of the constant ``column`` (rebuilt from the name
+    alone, as the compiled plan does): a boolean feature of the joint model, never output."""
+    return ColumnSchema(name=empty_name(column), physical_dtype="Boolean",
+                        logical_type=LogicalType.BOOLEAN, role=Role.FEATURE,
+                        notes=[f"hidden indicator of the empty cells of the constant "
+                               f"{column!r} (ADR-0031)"])
+
+
+def constant_empty_columns(df: pl.DataFrame, columns: list[ColumnSchema],
+                           policy: DisclosurePolicySpec) -> list[str]:
+    """The constant columns whose empty-cell indicator is a feature of the joint model
+    (ADR-0031), as for any nullable column: a constant whose empty rows and filled rows in
+    ``df`` (every row of the table) both number at least the policy's minimum. Fewer on a
+    side: nothing is stored of its empty cells (with fewer empty cells the value is written in
+    every row; with fewer filled cells the column is fitted empty and its value is not
+    stored). Under a minimum of 1 (``research``) none: as released."""
+    m = count_minimum(policy)
+    if m <= 1:
+        return []
+    out: list[str] = []
+    for c in columns:
+        if c.role != Role.CONSTANT or c.name not in df.columns:
+            continue
+        s = df.get_column(c.name)
+        if s.dtype.is_float():
+            s = s.fill_nan(None)
+        empty = int(s.null_count())
+        if empty >= m and s.len() - empty >= m:
+            out.append(c.name)
+    return out
 
 
 def _datetime_meta(dtype: pl.DataType, unit: str) -> dict[str, Any]:
@@ -674,7 +792,7 @@ def _boolean_pair(values: list[Any]) -> bool:
 
 
 def _numeric(s: pl.Series, sample: pl.Series, base: dict[str, Any], k: int, nn: int,
-             policy: DisclosurePolicySpec) -> ColumnSchema:
+             policy: DisclosurePolicySpec, *, kept: int | None = None) -> ColumnSchema:
     nonnull = s.drop_nulls()
     if k == 2 and _boolean_pair(nonnull.unique().to_list()):
         return ColumnSchema(**base, logical_type=LogicalType.BOOLEAN,
@@ -682,8 +800,14 @@ def _numeric(s: pl.Series, sample: pl.Series, base: dict[str, Any], k: int, nn: 
 
     v = _numeric_values(s)
     finite = v[np.isfinite(v)]
-    integral = _is_integer_dtype(s.dtype) or bool(np.all(finite == np.round(finite)))
-    if integral and is_date_number(finite):
+    # whole numbers but for fewer rows than the minimum: whole, when at least the minimum of
+    # rows are whole (ADR-0031, R1 with its support side; where neither side holds the
+    # minimum, the raw decision: whole only if every value is)
+    off = int(np.count_nonzero(finite != np.round(finite)))
+    integral = _is_integer_dtype(s.dtype) or off == 0 or (
+        holds_on_all_but_few(finite != np.round(finite), policy)
+        and not few(finite.size - off, policy))
+    if integral and is_date_number(finite, policy):
         days = date_number_days(finite)
         lo, hi = _bounds(days, policy)
         return ColumnSchema(**base, logical_type=LogicalType.DATETIME, min_value=lo,
@@ -692,16 +816,22 @@ def _numeric(s: pl.Series, sample: pl.Series, base: dict[str, Any], k: int, nn: 
     lo, hi = _bounds(v, policy)
 
     if not integral:
-        decimals = _detect_decimals(_numeric_values(sample))
+        # on the whole column under a minimum above 1 (ADR-0031: fewer than m rows written
+        # with more decimals decide nothing); under research on the row sample, as released
+        decimals = _detect_decimals(
+            _numeric_values(s if count_minimum(policy) > 1 else sample), policy)
         return ColumnSchema(**base, logical_type=LogicalType.CONTINUOUS, decimals=decimals,
                             min_value=lo, max_value=hi)
 
     notes: list[str] = []
-    ratio = k / nn
+    # the rows that repeat a value enter as a stored count (ADR-0031): fewer than the minimum
+    # are none, more a multiple of it
+    ratio = (nn - stored_count(nn - k, nn, policy)) / nn
     hint = _name_hint(str(s.name))
     threshold = IDENTIFIER_HINT_UNIQUE_RATIO if hint else IDENTIFIER_MIN_UNIQUE_RATIO
     if nn >= IDENTIFIER_MIN_ROWS and ratio >= threshold:
-        evidence = _integer_id_evidence(nonnull, finite, k, hint)
+        evidence = _integer_id_evidence(nonnull, finite, k, hint, s.len(), policy,
+                                        kept=kept)
         # monotonicity alone is not evidence: a measurement exported sorted by value is
         # monotone too. It only supports a name hint or a dense range.
         if evidence and evidence != ["monotone sequence"]:
@@ -713,22 +843,27 @@ def _numeric(s: pl.Series, sample: pl.Series, base: dict[str, Any], k: int, nn: 
         notes.append("nearly unique integer without identifier evidence; "
                      "override role to 'identifier' if it is a key")
 
-    if k <= CATEGORICAL_MAX_LEVELS:
+    # (the distinct values with m - 1 rows taken away, ADR-0031, R4)
+    kk = k if kept is None else kept
+    # the stored confidence reads that count as a stored count (ADR-0031, R6: one rare value
+    # more moved it by 0.05)
+    kc = _stored_levels(kk, nn, policy)
+    if kk <= CATEGORICAL_MAX_LEVELS:
         # Few-level integers stay numeric (DISCRETE): arithmetic in expressions keeps working,
         # rare values merge into numeric neighbours instead of a string "__other__" bucket,
         # and the randomized-PIT copula still captures their dependence. Nominal integer codes
         # should be overridden to categorical by the user.
-        conf = _margin(k, CATEGORICAL_MAX_LEVELS + 0.5, 5)
+        conf = _margin(kc, CATEGORICAL_MAX_LEVELS + 0.5, 5)
         return ColumnSchema(**base, logical_type=LogicalType.DISCRETE, integer_valued=True,
                             decimals=0, min_value=lo, max_value=hi, confidence=min(conf, 0.7),
                             notes=["few-level integer modeled as discrete; override "
                                    "logical_type to 'categorical' if the codes are nominal",
                                    *notes])
 
-    if _zip_like_integers(str(s.name), finite):
+    if _zip_like_integers(str(s.name), finite, policy, kept=kk):
         notes.append("integer values look like fixed-width nominal codes (e.g. zip codes); "
                      "override logical_type to 'categorical' if they are not quantities")
-    conf = _margin(k, CATEGORICAL_MAX_LEVELS + 0.5, 10)
+    conf = _margin(kc, CATEGORICAL_MAX_LEVELS + 0.5, 10)
     if notes:
         conf = min(conf, 0.6)
     return ColumnSchema(**base, logical_type=LogicalType.DISCRETE, integer_valued=True,
@@ -743,66 +878,100 @@ DATE_NUMBER_NOTE = ("a date written as a whole number (YYYYMMDD): modeled as a d
                     "valid date (ADR-0022)")
 #: ... with at least this many distinct values, over at least DATE_NUMBER_MIN_MONTHS months
 #: (a value of a smooth integer column in this range is a valid date about 4 times in 100,
-#: so 30 distinct valid ones do not happen by chance)
+#: so 30 distinct valid ones do not happen by chance). This is a guard against chance with a
+#: wide margin, not a quantity of evidence that rows add: under a minimum m the margin absorbs
+#: the m - 1 rows taken away (ADR-0031, R3, the release review's decision of 2026-11-28), and the
+#: distinct count kept without them needs ``DATE_NUMBER_MIN_DISTINCT - (m - 1)``: 30 under
+#: ``research``, 21 under ``standard``, 11 under ``strict`` (11 distinct valid dates stand
+#: by chance about 0.04 ** 11). No column read as a date with 30 distinct days is lost. The
+#: months take the plain R3 (DATE_NUMBER_MIN_MONTHS on the kept count). This reading is for
+#: this guard only.
 DATE_NUMBER_MIN_DISTINCT = 30
 DATE_NUMBER_MIN_MONTHS = 2
 DATE_NUMBER_YEARS = (1800, 2200)
 
 
-def is_date_number(values: np.ndarray) -> bool:
+def is_date_number(values: np.ndarray, policy: DisclosurePolicySpec | None = None) -> bool:
     """Whether every finite value is a valid calendar date written as ``YYYYMMDD`` (years
     1800 to 2200), with at least ``DATE_NUMBER_MIN_DISTINCT`` distinct values over at least
-    ``DATE_NUMBER_MIN_MONTHS`` months."""
+    ``DATE_NUMBER_MIN_MONTHS`` months. With a policy, every value but fewer than its minimum
+    (ADR-0031): the few are empty cells of the date column (``date_number_days`` gives NaN)."""
     v = np.asarray(values, dtype=np.float64)
     v = v[np.isfinite(v)]
     lo, hi = DATE_NUMBER_YEARS
-    if (v.size == 0 or np.any(v != np.rint(v)) or v.min() < lo * 10_000 + 101
-            or v.max() > hi * 10_000 + 1231):
+    if v.size == 0:
         return False
-    u = np.unique(v).astype(np.int64)
-    if u.size < DATE_NUMBER_MIN_DISTINCT or np.unique(u // 100).size < DATE_NUMBER_MIN_MONTHS:
+    days = date_number_days(v)
+    bad = (~np.isfinite(days)) | (v < lo * 10_000 + 101) | (v > hi * 10_000 + 1231)
+    if not holds_on_all_but_few(bad, policy):
         return False
-    return bool(np.all(np.isfinite(date_number_days(u.astype(np.float64)))))
+    # distinct days and months with m - 1 rows taken away, the rarest first (ADR-0031, R3)
+    u, counts = np.unique(v[~bad].astype(np.int64), return_counts=True)
+    _, months = np.unique(u // 100, return_inverse=True)
+    per_month = np.bincount(months, weights=counts).astype(np.int64)
+    m = 1 if policy is None else count_minimum(policy)
+    return not (distinct_kept(counts, policy) < DATE_NUMBER_MIN_DISTINCT - (m - 1)
+                or distinct_kept(per_month, policy) < DATE_NUMBER_MIN_MONTHS)
 
 
-def _zip_like_integers(name: str, finite: np.ndarray) -> bool:
+def _zip_like_integers(name: str, finite: np.ndarray,
+                       policy: DisclosurePolicySpec | None = None, *,
+                       kept: int | None = None) -> bool:
     """Code-like name (zip, postal, ...), or non-negative integers of at most 5 digits whose
     zero-padded width is fixed at 5 (most values have 5 digits, the rest look like lost leading
-    zeros) and that are sparse over their range (not a count or measurement)."""
-    if finite.size == 0 or finite.min() < 0:
+    zeros) and that are sparse over their range (not a count or measurement). With a policy,
+    fewer rows than its minimum below zero decide nothing, the range is read on the values with
+    the most extreme entering by rank only, and the distinct count is ``kept`` (with ``m - 1``
+    rows taken away; ADR-0031, R1, R4, R5)."""
+    neg = int((finite < 0).sum())
+    # (fewer negatives than the minimum beside at least the minimum of others: none)
+    if finite.size == 0 or not (neg == 0 or (few(neg, policy)
+                                             and not few(finite.size - neg, policy))):
         return False
     if _code_name_hint(name):
         return True
-    if finite.max() >= 100_000 or finite.max() < 10_000:
+    a = finite if policy is None else rank_only(finite, policy)
+    if a.max() >= 100_000 or a.max() < 10_000:
         return False
-    k = np.unique(finite).size
-    span = float(finite.max() - finite.min()) + 1.0
+    k = np.unique(finite).size if kept is None else kept
+    span = float(a.max() - a.min()) + 1.0
     return bool(np.mean(finite >= 10_000) >= 0.5 and span > 20 * k)
 
 
-def _integer_id_evidence(nonnull: pl.Series, finite: np.ndarray, k: int, hint: bool) -> list[str]:
+def _integer_id_evidence(nonnull: pl.Series, finite: np.ndarray, k: int, hint: bool,
+                         total: int = 0, policy: DisclosurePolicySpec | None = None, *,
+                         kept: int | None = None) -> list[str]:
+    """The evidence that whole numbers are an identifier. With a policy (ADR-0031): fewer
+    rows than its minimum out of order, in excess or off the width decide nothing (R1), the
+    range is read on the values with the most extreme entering by rank only (R5), and the
+    distinct count is ``kept`` (with ``m - 1`` rows taken away, R3)."""
     evidence: list[str] = []
     if hint:
         evidence.append("name hint")
     if nonnull.len() > 1:
         d = np.diff(finite)
-        if d.size and (np.all(d > 0) or np.all(d < 0)):
+        if d.size and (few(int((d <= 0).sum()), policy) or few(int((d >= 0).sum()), policy)):
             evidence.append("monotone sequence")
     if finite.size:
-        span = float(finite.max() - finite.min()) + 1.0
-        lo, hi = np.quantile(finite, [IDENTIFIER_DENSE_TRIM, 1.0 - IDENTIFIER_DENSE_TRIM])
+        a = finite if policy is None else rank_only(finite, policy)
+        kk = k if kept is None else kept
+        span = float(a.max() - a.min()) + 1.0
+        lo, hi = np.quantile(a, [IDENTIFIER_DENSE_TRIM, 1.0 - IDENTIFIER_DENSE_TRIM])
         inner = float(hi - lo) + 1.0
-        if span <= IDENTIFIER_DENSE_SPAN_FACTOR * k:
+        if span <= IDENTIFIER_DENSE_SPAN_FACTOR * kk:
             evidence.append("dense range")
-        elif inner <= IDENTIFIER_DENSE_SPAN_FACTOR * k * (1.0 - 2.0 * IDENTIFIER_DENSE_TRIM):
+        elif inner <= IDENTIFIER_DENSE_SPAN_FACTOR * kk * (1.0 - 2.0 * IDENTIFIER_DENSE_TRIM):
             evidence.append("dense range apart from outliers")
-        if k == nonnull.len() and k >= IDENTIFIER_ALL_DISTINCT_ROWS:
-            evidence.append(f"no repeated value in {k:,} rows")
+        if few(nonnull.len() - k, policy) and k >= IDENTIFIER_ALL_DISTINCT_ROWS:
+            # a stored count (ADR-0031): the exact non-null count gives back the empty cells
+            shown = k if policy is None else stored_count(k, max(total, k), policy)
+            evidence.append(f"no repeated value in {shown:,} rows")
         absv = np.abs(finite)
-        if absv.min() >= 10 ** (IDENTIFIER_FIXED_WIDTH_DIGITS - 1):
-            widths = np.floor(np.log10(absv)).astype(np.int64)
-            if np.min(widths) == np.max(widths):
-                evidence.append("fixed-width code")
+        widths = np.floor(np.log10(np.where(absv > 0, absv, 1.0))).astype(np.int64)
+        width = int(np.bincount(np.clip(widths, 0, None)).argmax())  # type: ignore[call-overload]
+        if (width >= IDENTIFIER_FIXED_WIDTH_DIGITS - 1
+                and few(int((widths != width).sum()), policy)):
+            evidence.append("fixed-width code")
     return evidence
 
 
@@ -813,26 +982,28 @@ def _most_common_shape(sample: pl.Series, policy: DisclosurePolicySpec | None = 
     and ``rare_cell_min``), a shape is stored only if at least ``m`` rows have it: the shape
     of fewer rows is the layout of their values (UUID keys: every key has a shape of its
     own). Shapes then rank by the multiple of ``m`` at or below their count, ties by the
-    shape, so that fewer than ``m`` rows never order two. Under ``research`` (``m = 1``) the
-    most common shape, as before."""
+    shape, so that fewer than ``m`` rows never order two, and the share is of the stored
+    count (ADR-0031, R6). Under ``research`` (``m = 1``) the most common shape, as before."""
     vals = sample.drop_nulls()
     if vals.len() == 0:
         return None, 0.0
     shapes = (vals.str.slice(0, PATTERN_MAX_LENGTH)
               .str.replace_all(r"\p{L}", "A").str.replace_all(r"[0-9]", "9"))
-    m = 1 if policy is None else max(1, int(policy.min_category_support),
-                                     int(policy.rare_cell_min))
+    m = 1 if policy is None else count_minimum(policy)
     if m <= 1:
         vc = shapes.value_counts(name="__n").sort(["__n", shapes.name],
                                                   descending=[True, False])
         top = vc.row(0)
         return str(top[0]), float(top[1] / vals.len())
-    vc = shapes.value_counts(name="__n").sort([pl.col("__n") // m, pl.col(shapes.name)],
-                                              descending=[True, False])
+    # the quotient as a sort expression, no helper column (0.3.1), and the shapes under a
+    # fixed name of their own, so that no column of the frame carries the user's name
+    vc = shapes.rename("shape").value_counts(name="n").sort(
+        [pl.col("n") // m, pl.col("shape")], descending=[True, False])
     top = vc.row(0)
     if int(top[1]) < m:
         return None, 0.0
-    return str(top[0]), float(top[1] / vals.len())
+    assert policy is not None
+    return str(top[0]), float(stored_count(int(top[1]), vals.len(), policy) / vals.len())
 
 
 def _probe_datetime(s: pl.Series, sample: pl.Series) -> tuple[str, bool, float, float] | None:
@@ -857,13 +1028,94 @@ def _probe_datetime(s: pl.Series, sample: pl.Series) -> tuple[str, bool, float, 
     return fmt, is_date, frac, full_frac
 
 
-def _bool_labels(values: list[Any]) -> tuple[str, str] | None:
-    """``(false_label, true_label)`` in their exact source spelling, or None if ambiguous."""
+#: the labels a boolean is stored with when fewer than the policy's minimum of rows write its
+#: label in any form: the engine's own (``profiling.univariate.fit_categorical``'s labels of a
+#: boolean without text labels, and how a Boolean is written as text)
+BOOL_FIXED_LABELS = ("False", "True")
+
+
+def _bool_labels(values: list[Any], policy: DisclosurePolicySpec | None = None,
+                 counts: dict[str, int] | None = None) -> tuple[str, str] | None:
+    """``(false_label, true_label)`` in their exact source spelling, or None if ambiguous.
+    Which source value is the true label is decided by its token (``_TRUE_TOKENS``), never by
+    order or count. With a policy and the column's ``counts`` per source value, each label is
+    decided by its own minimum of rows (ADR-0031, R2): a spelling written by at least ``m``
+    rows is stored as written; otherwise the token (stripped, lower case) when at least ``m``
+    rows write it in any spelling; otherwise the engine's own label (``BOOL_FIXED_LABELS``)."""
     false_l = [str(v) for v in values if str(v).strip().lower() in _FALSE_TOKENS]
     true_l = [str(v) for v in values if str(v).strip().lower() in _TRUE_TOKENS]
-    if len(false_l) == 1 and len(true_l) == 1:
+    if not (len(false_l) == 1 and len(true_l) == 1):
+        return None
+    m = 1 if policy is None else count_minimum(policy)
+    if m <= 1 or counts is None:
         return false_l[0], true_l[0]
-    return None
+
+    def label(spelling: str, fixed: str) -> str:
+        if counts.get(spelling, 0) >= m:
+            return spelling
+        token = spelling.strip().lower()
+        if sum(c for v, c in counts.items() if v.strip().lower() == token) >= m:
+            return token
+        return fixed
+
+    return label(false_l[0], BOOL_FIXED_LABELS[0]), label(true_l[0], BOOL_FIXED_LABELS[1])
+
+
+def _value_counts(s: pl.Series) -> dict[str, int]:
+    vc = s.drop_nulls().cast(pl.String).rename("value").value_counts(name="n")
+    return {str(v): int(n) for v, n in vc.iter_rows()}
+
+
+def _stored_levels(kept: int, nn: int, policy: DisclosurePolicySpec) -> int:
+    """The number of distinct values a stored confidence reads: under a minimum above 1 the
+    stored count of ``kept`` (the distinct values left with ``m - 1`` rows taken away) among
+    the ``nn`` filled rows, so that one rare value more does not move it (ADR-0031, R6);
+    under ``research`` ``kept`` as it is."""
+    if count_minimum(policy) <= 1:
+        return int(kept)
+    return int(stored_count(kept, nn, policy))
+
+
+def _counts(s: pl.Series) -> np.ndarray:
+    """The rows of each distinct non-null value of ``s`` (under fixed names: a user's column
+    may carry any name, ``__n__`` included)."""
+    return s.drop_nulls().rename("value").value_counts(name="n")["n"].to_numpy()
+
+
+def _bool_spellings(s: pl.Series, labels: tuple[str, str],
+                    policy: DisclosurePolicySpec) -> pl.Series:
+    """The two source spellings a text boolean was decided on, written as its stored labels
+    where those differ (``_bool_labels``, ADR-0031, R2), so that the marginal and every other
+    reader see what is stored. Beside a third value the two labels are of at least ``m`` rows
+    each, stored as written; a stray value of fewer than ``m`` rows whose token (stripped,
+    lower case) has a meaning in the engine's boolean table is written as the label of that
+    meaning ("NO" is "No"), and any other stray stays as it is (none for the boolean;
+    the release review's decision, 0.3.2). Returns ``s`` itself when nothing changes."""
+    m = count_minimum(policy)
+    if m <= 1:
+        return s
+    t = s.cast(pl.String)
+    vals = t.drop_nulls().unique().to_list()
+    if len(vals) < 2:
+        return s
+    false_l, true_l = labels
+    counts = _value_counts(t) if len(vals) > 2 else {}
+    mapping = {}
+    for v in vals:
+        token = str(v).strip().lower()
+        if len(vals) == 2:
+            target: str | None = true_l if token in _TRUE_TOKENS else false_l
+        elif v in labels or counts.get(v, 0) >= m:
+            continue
+        else:
+            target = (true_l if token in _TRUE_TOKENS else
+                      false_l if token in _FALSE_TOKENS else None)
+        if target is not None and v != target:
+            mapping[v] = target
+    if not mapping:
+        return s
+    out = t.replace(mapping)
+    return out if s.dtype == pl.String else out.cast(s.dtype)
 
 
 def parse_numeric_strings(s: pl.Series, pattern: str | None = NUMERIC_PARSE) -> pl.Series:
@@ -882,6 +1134,71 @@ def parse_numeric_strings(s: pl.Series, pattern: str | None = NUMERIC_PARSE) -> 
     return t.cast(pl.Float64, strict=False).fill_nan(None)
 
 
+def _whole_floats(s: pl.Series, policy: DisclosurePolicySpec | None) -> pl.Series:
+    """``s`` (a float column) with its non-whole values rounded half to even when they are
+    held by fewer rows than the policy's minimum (and at least one) and at least the minimum
+    of rows are whole (the support side of R1: where neither side holds the minimum, nothing
+    is changed); ``s`` itself otherwise (under a minimum of 1 always). The dtype stays; nulls
+    stay null."""
+    v = s.cast(pl.Float64).fill_nan(None).to_numpy().astype(np.float64)
+    fin = np.isfinite(v)
+    off = fin & (v != np.rint(np.where(fin, v, 0.0)))
+    n_off = int(np.count_nonzero(off))
+    if n_off == 0 or not few(n_off, policy) or few(int(fin.sum()) - n_off, policy):
+        return s
+    v[off] = np.rint(v[off])
+    return pl.Series(s.name, v).fill_nan(None).cast(s.dtype)
+
+
+def _whole_text(s: pl.Series, parsed: pl.Series, whole: pl.Series, pattern: str | None
+                ) -> pl.Series:
+    """The numeric strings ``s`` with each value that ``whole`` rounded (``parsed`` against
+    ``whole``) written as the whole number (with its ``%`` for the percent rule)."""
+    a, b = parsed.to_numpy(), whole.to_numpy()
+    changed = np.isfinite(a) & (a != b)
+    if not changed.any():
+        return s
+    suffix = "%" if numeric_rule(pattern) == NUMERIC_PARSE_PERCENT else ""
+    texts = s.to_list()
+    for i in np.flatnonzero(changed):
+        texts[int(i)] = f"{int(b[int(i)])}{suffix}"
+    return pl.Series(s.name, texts, dtype=s.dtype)
+
+
+def whole_values(df: pl.DataFrame, columns: list[ColumnSchema] | tuple[ColumnSchema, ...],
+                 policy: DisclosurePolicySpec) -> pl.DataFrame:
+    """``df`` with the few non-whole values of every column the schema reads as whole made
+    whole (ADR-0031, reading R1): a float or numeric-string column of which fewer than the
+    policy's minimum of rows are not whole is profiled on those values made whole (rounded
+    half to even; ``profile_structure``), and this gives the frame the same values, so that
+    no model, key, pseudonym or statistic reads the fraction of so few rows. A float column
+    stays float; a numeric-string column keeps its text but for those values, written as the
+    whole number. Nulls stay null. A column the schema calls ``continuous`` (an override) and
+    a column of at least the minimum of non-whole rows are left as they are, and under a
+    minimum of 1 (``research``) nothing is rounded. A text boolean whose stored labels are not
+    the source spellings (fewer than the minimum of rows write them, ``_bool_labels``) has its
+    two spellings written as the stored labels (``_bool_spellings``). Called by the profiler
+    after the schema, before any other reader. Returns ``df`` itself when nothing changes."""
+    out = []
+    for c in columns:
+        if c.logical_type == LogicalType.CONTINUOUS or c.name not in df.columns:
+            continue
+        s = df[c.name]
+        if (c.logical_type == LogicalType.BOOLEAN and c.bool_labels is not None
+                and (s.dtype == pl.String or isinstance(s.dtype, pl.Categorical))):
+            r = _bool_spellings(s, c.bool_labels, policy)
+        elif s.dtype.is_float():
+            r = _whole_floats(s, policy)
+        elif s.dtype == pl.String and numeric_rule(c.pattern) in NUMERIC_PATTERNS:
+            parsed = parse_numeric_strings(s, c.pattern)
+            r = _whole_text(s, parsed, _whole_floats(parsed, policy), c.pattern)
+        else:
+            continue
+        if r is not s:
+            out.append(r)
+    return df.with_columns(out) if out else df
+
+
 def _numeric_string(s: pl.Series, sample: pl.Series, base: dict[str, Any],
                     policy: DisclosurePolicySpec) -> ColumnSchema | None:
     """A string column whose non-NA values all parse as numbers (optionally all with a ``%``
@@ -892,16 +1209,22 @@ def _numeric_string(s: pl.Series, sample: pl.Series, base: dict[str, Any],
     nonna = smp.filter(~smp.str.to_lowercase().is_in(list(NUMERIC_NA_TOKENS)))
     if nonna.len() == 0:
         return None
-    pct = bool(nonna.str.ends_with("%").all())
+    # all but fewer rows than the minimum parse (ADR-0031): the few that do not are empty cells
+    pct = holds_on_all_but_few(~nonna.str.ends_with("%").to_numpy(), policy)
     pattern = NUMERIC_PARSE_PERCENT if pct else NUMERIC_PARSE
-    if parse_numeric_strings(nonna, pattern).null_count() > 0:
+    if not few(parse_numeric_strings(nonna, pattern).null_count(), policy):
         return None
     full = parse_numeric_strings(s, pattern)
+    # whole numbers but for fewer rows than the minimum: profiled as the whole numbers those
+    # rows are made (ADR-0031; ``whole_values`` writes them so in the frame)
+    whole = _whole_floats(full, policy)
+    if whole is not full:
+        s, full = _whole_text(s, full, whole, pattern), whole
     raw_nonnull = s.drop_nulls()
     n_bad = int(full.null_count() - s.null_count())
     lowered = raw_nonnull.str.strip_chars().str.to_lowercase()
     n_na = int(lowered.is_in(list(NUMERIC_NA_TOKENS)).sum())
-    if n_bad != n_na:                  # some value outside the sample does not parse
+    if not few(n_bad - n_na, policy):  # values outside the sample that do not parse
         return None
     nn = full.len() - full.null_count()
     if nn == 0:
@@ -910,11 +1233,16 @@ def _numeric_string(s: pl.Series, sample: pl.Series, base: dict[str, Any],
     nb = {**base, "n_unique": _coarse_n_unique(k, policy),
           "nullable": full.null_count() > 0,
           "null_fraction": float(full.null_count() / full.len())}
-    col = _numeric(full, parse_numeric_strings(sample, pattern), nb, k, nn, policy)
+    col = _numeric(full, parse_numeric_strings(sample, pattern), nb, k, nn, policy,
+                   kept=distinct_kept(_counts(full), policy))
     note = (f"numeric strings parsed as numbers (rule {pattern!r}: whitespace stripped, "
             f"NA tokens {sorted(NUMERIC_NA_TOKENS)} are missing"
             + (", '%' suffix removed" if pct else "") + ")")
     notes = [note, *col.notes]
+    if n_bad > n_na:
+        stray = stored_count(n_bad - n_na, int(raw_nonnull.len()), policy)
+        notes.append(f"{stray if stray else 'a few'} values that are not numbers are read as "
+                     f"empty cells (ADR-0031)")
     if not pct and col.logical_type in (LogicalType.CONTINUOUS, LogicalType.DISCRETE):
         style, style_note = written_form(s, full, policy)
         if style:
@@ -953,11 +1281,16 @@ def written_form(raw: pl.Series, parsed: pl.Series, policy: DisclosurePolicySpec
     said: list[str] = []
     lengths = t.str.len_chars()
     stripped = t.str.strip_chars()
-    if lengths.n_unique() == 1 and int(cast(int, lengths.max())) > 1:
-        w = int(cast(int, lengths.max()))
-        right = bool((t.str.strip_chars_end() == t).all())      # padded on the left only
-        left = bool((t.str.strip_chars_start() == t).all())     # padded on the right only
-        if (stripped.str.len_chars() < w).any() and (right != left):
+    # one width but for fewer rows than the minimum, each side's padding read on the rows of
+    # that width, and a shorter number on at least the minimum of them (ADR-0031, R1 and R2)
+    w = int(cast(int, lengths.mode().sort()[-1]))
+    on = (lengths == w).to_numpy()
+    if few(int((~on).sum()), policy) and not few(int(on.sum()), policy) and w > 1:
+        tw = t.filter(pl.Series(on))
+        right = bool((tw.str.strip_chars_end() == tw).all())    # padded on the left only
+        left = bool((tw.str.strip_chars_start() == tw).all())   # padded on the right only
+        if (not few(int((tw.str.strip_chars().str.len_chars() < w).sum()), policy)
+                and (right != left)):
             parts.append(f"w={w if right else -w}")
             said.append(f"{'right' if right else 'left'}-aligned to {w} characters")
     num = parsed.filter(pl.Series(ok)).to_numpy().astype(np.float64)
@@ -965,15 +1298,17 @@ def written_form(raw: pl.Series, parsed: pl.Series, policy: DisclosurePolicySpec
     plain = stripped.str.contains(r"^[+-]?[0-9]*\.?[0-9]*$").to_numpy()
     use = good & plain
     m = max(int(policy.min_category_support), WRITTEN_MIN_ROWS)
-    if use.sum() >= m and bool(plain[good].all()):
+    if use.sum() >= m and holds_on_all_but_few(~plain[good], policy):
         dec = (stripped.filter(pl.Series(use)).str.extract(r"\.([0-9]*)$")
                .str.len_chars().fill_null(0).to_numpy())
         band = decade_of(num[use])
         found: dict[int, int] = {}
         for b in np.unique(band):
             d = dec[band == b]
-            if d.size >= m and np.all(d == d[0]):
-                found[int(b)] = int(d[0])
+            # (the decimals of all but fewer rows than the minimum, ADR-0031, R1)
+            top = int(np.bincount(d).argmax()) if d.size else 0  # type: ignore[call-overload]
+            if d.size >= m and holds_on_all_but_few(d != top, policy):
+                found[int(b)] = top
         if len(set(found.values())) > 1:
             parts.append("d=" + ",".join(f"{b}:{d}" for b, d in sorted(found.items())))
             said.append("decimals by magnitude (" + ", ".join(
@@ -981,7 +1316,9 @@ def written_form(raw: pl.Series, parsed: pl.Series, policy: DisclosurePolicySpec
                 for b, d in sorted(found.items())) + ")")
     missing = stripped.filter(pl.Series(~good))
     tokens = missing.unique().to_list()
-    if (missing.len() > 0 and len(tokens) == 1 and tokens[0].lower() in NUMERIC_NA_TOKENS
+    # (a token is kept for at least the minimum of empty cells: fewer are none, ADR-0031)
+    if (not few(missing.len(), policy) and len(tokens) == 1
+            and tokens[0].lower() in NUMERIC_NA_TOKENS
             and STYLE_SEPARATOR not in tokens[0]):
         parts.append(f"na={tokens[0]}")
         said.append(f"missing values written as {tokens[0]!r}" if tokens[0]
@@ -997,15 +1334,20 @@ def _decade_text(b: int) -> str:
     return f"{10.0 ** b:g}"
 
 
-def _fixed_width_code(smp: pl.Series, hint: bool) -> bool:
-    """All-digit strings of one width, zero-padded (some value starts with '0') or with a
-    code-like name (zip, postal, ...): nominal codes, not numbers."""
-    if smp.len() == 0 or not bool(smp.str.contains(r"^[0-9]+$").all()):
+def _fixed_width_code(smp: pl.Series, hint: bool,
+                      policy: DisclosurePolicySpec | None = None) -> bool:
+    """All-digit strings of one width, zero-padded (values that start with '0') or with a
+    code-like name (zip, postal, ...): nominal codes, not numbers. With a policy, fewer rows
+    than its minimum off the digits or the width, and fewer zero-led values, decide nothing
+    (ADR-0031)."""
+    if smp.len() == 0 or not holds_on_all_but_few(
+            ~smp.str.contains(r"^[0-9]+$").to_numpy(), policy):
         return False
     lengths = smp.str.len_chars()
-    if lengths.min() != lengths.max() or int(cast(int, lengths.min())) < 2:
+    width = lengths.mode().sort()[-1] if lengths.len() else 0
+    if not holds_on_all_but_few((lengths != width).to_numpy(), policy) or int(width) < 2:
         return False
-    return hint or bool(smp.str.starts_with("0").any())
+    return hint or not few(int(smp.str.starts_with("0").sum()), policy)
 
 
 def _code_name_hint(name: str) -> bool:
@@ -1015,19 +1357,26 @@ def _code_name_hint(name: str) -> bool:
 
 
 def _string(s: pl.Series, sample: pl.Series, base: dict[str, Any], k: int, nn: int,
-            policy: DisclosurePolicySpec) -> ColumnSchema:
+            policy: DisclosurePolicySpec, *, kept: int | None = None) -> ColumnSchema:
     notes: list[str] = []
     if k == 2 and _boolean_pair(s.drop_nulls().unique().to_list()):
-        labels = _bool_labels(s.drop_nulls().unique().to_list())
+        labels = _bool_labels(s.drop_nulls().unique().to_list(), policy, _value_counts(s))
         return ColumnSchema(**base, logical_type=LogicalType.BOOLEAN, bool_labels=labels,
                             notes=["string coded boolean"])
 
     probe = _probe_datetime(s, sample)
     if probe is not None:
         fmt, is_date, _, full_frac = probe
-        if full_frac >= 1.0:
+        # every value but fewer rows than the minimum parses: the few are empty cells
+        # (ADR-0031)
+        if few(int(round((1.0 - full_frac) * s.drop_nulls().len())), policy):
             target = pl.Date if is_date else pl.Datetime("us")
             parsed = s.str.strip_chars().str.strptime(target, fmt, strict=False)
+            stray = int(parsed.null_count() - s.null_count())
+            if stray:
+                shown = stored_count(stray, int(s.drop_nulls().len()), policy)
+                notes.append(f"{shown if shown else 'a few'} values that are not dates are "
+                             f"read as empty cells (ADR-0031)")
             v, unit = _temporal_values(parsed)
             lo, hi = _bounds(v, policy)
             return ColumnSchema(**base, logical_type=LogicalType.DATETIME, min_value=lo,
@@ -1035,32 +1384,46 @@ def _string(s: pl.Series, sample: pl.Series, base: dict[str, Any], k: int, nn: i
                                 **_datetime_meta(parsed.dtype, unit),
                                 notes=[f"ISO {'date' if is_date else 'datetime'} strings "
                                        f"parsed with format {fmt!r}; cast to a temporal dtype "
-                                       "before generation"])
-        notes.append(f"{full_frac:.1%} of values parse as ISO dates/datetimes ({fmt!r}); "
+                                       "before generation", *notes])
+        notes.append(f"{stored_rate(full_frac, int(s.drop_nulls().len()), policy):.1%} of "
+                     f"values parse as ISO dates/datetimes ({fmt!r}); "
                      "kept as string because parsing is not unambiguous")
 
     smp = sample.drop_nulls()
     hint = _name_hint(str(s.name))
-    ratio = k / nn
+    ratio = (nn - stored_count(nn - k, nn, policy)) / nn     # (ADR-0031)
     lengths = smp.str.len_chars()
-    mean_len = float(cast(float, lengths.mean() or 0.0))
+    # the mean length is a magnitude: the m - 1 longest and shortest values enter it by rank
+    # only, so one very long value does not make free text (ADR-0031, R5)
+    if count_minimum(policy) > 1 and lengths.len():
+        mean_len = float(rank_only(lengths.cast(pl.Float64).to_numpy(), policy).mean())
+    else:
+        mean_len = float(cast(float, lengths.mean() or 0.0))
     space_frac = float(cast(float, smp.str.contains(r"\s").mean() or 0.0))
     id_threshold = IDENTIFIER_HINT_UNIQUE_RATIO if hint else IDENTIFIER_MIN_UNIQUE_RATIO
     id_like = (nn >= IDENTIFIER_MIN_ROWS and ratio >= id_threshold
                and space_frac < TEXT_SPACE_FRACTION)
 
-    cat_limit = max(STRING_CATEGORICAL_MIN_LEVELS, STRING_CATEGORICAL_MAX_FRACTION * nn)
-    if k <= cat_limit and not id_like:
-        conf = _margin(k, cat_limit + 0.5, max(5.0, 0.2 * cat_limit))
+    # the limit reads the stored count of the filled rows (ADR-0031, R4: 5% of the exact
+    # count moved with each empty cell above 1,000 rows)
+    nn_limit = (stored_count(nn, s.len(), policy) or nn) if count_minimum(policy) > 1 else nn
+    cat_limit = max(STRING_CATEGORICAL_MIN_LEVELS, STRING_CATEGORICAL_MAX_FRACTION * nn_limit)
+    # (the labels left when m - 1 rows are taken away, the rarest first: a label of fewer
+    # rows refuses nothing, it is pooled as rare labels are; ADR-0031, R4)
+    kk = k if kept is None else kept
+    kc = _stored_levels(kk, nn, policy)          # (what the stored confidences read, R6)
+    if kk <= cat_limit and not id_like:
+        conf = _margin(kc, cat_limit + 0.5, max(5.0, 0.2 * cat_limit))
         return ColumnSchema(**base, logical_type=LogicalType.CATEGORICAL, confidence=conf,
                             notes=notes)
 
-    code = _fixed_width_code(smp, _code_name_hint(str(s.name)))
+    code = _fixed_width_code(smp, _code_name_hint(str(s.name)), policy)
     if code and not id_like:
         # zero-padded fixed-width codes (zip codes, ...) are nominal: model them as categories
         # (levels below the support minimum are pooled) instead of excluding the column
-        extra = ([] if k <= CODE_CATEGORICAL_MAX_LEVELS else
-                 [f"high-cardinality code ({base['n_unique']} levels): levels below the "
+        shown = _coarse_n_unique(stored_count(kk, nn, policy), policy)
+        extra = ([] if kk <= CODE_CATEGORICAL_MAX_LEVELS else
+                 [f"high-cardinality code ({shown} levels): levels below the "
                   "support minimum are pooled into '__other__'"])
         return ColumnSchema(**base, logical_type=LogicalType.CATEGORICAL, confidence=0.8,
                             notes=[*notes, "fixed-width digit codes (leading zeros kept) "
@@ -1086,7 +1449,7 @@ def _string(s: pl.Series, sample: pl.Series, base: dict[str, Any], k: int, nn: i
                             notes=[*notes, "free text (high cardinality, long or multi-word "
                                    "values); excluded from generation"])
 
-    conf = _margin(k, cat_limit, max(5.0, 0.2 * cat_limit))
+    conf = _margin(kc, cat_limit, max(5.0, 0.2 * cat_limit))
     return ColumnSchema(**base, logical_type=LogicalType.STRING, role=Role.EXCLUDED,
                         pattern=pattern, confidence=conf,
                         notes=[*notes, _STRUCTURED_NOTE,
@@ -1153,20 +1516,33 @@ def _apply_override(col: ColumnSchema, spec: dict, s: pl.Series,
     if updates:
         new = new.model_copy(update=updates)
     if new.role == Role.REFERENCE:
-        return _override_reference(col, new, spec, s)
+        return _override_reference(col, new, spec, s, policy)
     return _override_pseudonym(col, new, spec, s, policy, s if sample is None else sample)
 
 
+def _whole_but_few(s: pl.Series, policy: DisclosurePolicySpec | None) -> bool:
+    """Whether the values of ``s`` are whole numbers, or whole but for fewer rows than the
+    policy's minimum while at least the minimum are whole (ADR-0031, reading R1 with its
+    support side; ``whole_values`` makes those few whole before any reader); True for a
+    column that is not a float."""
+    if not s.dtype.is_float():
+        return True
+    nn = s.fill_nan(None).drop_nulls()
+    if nn.len() == 0:
+        return True
+    off = int((nn != nn.round(0)).sum())
+    return off == 0 or (few(off, policy) and not few(nn.len() - off, policy))
+
+
 def _override_reference(col: ColumnSchema, new: ColumnSchema, spec: dict,
-                        s: pl.Series) -> ColumnSchema:
+                        s: pl.Series, policy: DisclosurePolicySpec | None = None
+                        ) -> ColumnSchema:
     """``role: "reference"`` opts a text or whole-number column in (ADR-0013)."""
     if "logical_type" in spec and new.logical_type != LogicalType.DISCRETE:
         raise ProfilingError(
             f"invalid override for column {col.name!r}: the role 'reference' is modeled by "
             f"group sizes; it cannot have logical_type '{new.logical_type.value}'")
-    nn = (s.fill_nan(None) if s.dtype.is_float() else s).drop_nulls()
-    integral = bool((nn == nn.round(0)).all()) if s.dtype.is_float() and nn.len() else True
-    if not supports_reference(s.dtype, integral):
+    if not supports_reference(s.dtype, _whole_but_few(s, policy)):
         raise ProfilingError(
             f"invalid override for column {col.name!r}: a {s.dtype} column cannot have the "
             f"role 'reference'; it needs text or integer keys")
@@ -1220,9 +1596,7 @@ def _override_pseudonym(col: ColumnSchema, new: ColumnSchema, spec: dict, s: pl.
     if explicit_type and lt != LogicalType.CATEGORICAL:
         raise ProfilingError(f"invalid override for column {col.name!r}: the role 'pseudonym' "
                              f"is a categorical; it cannot have logical_type '{lt.value}'")
-    nn = (s.fill_nan(None) if s.dtype.is_float() else s).drop_nulls()
-    integral = bool((nn == nn.round(0)).all()) if s.dtype.is_float() and nn.len() else True
-    if not supports_pseudonym(s.dtype, integral):
+    if not supports_pseudonym(s.dtype, _whole_but_few(s, policy)):
         raise ProfilingError(
             f"invalid override for column {col.name!r}: a {s.dtype} column cannot have the "
             f"role 'pseudonym'; it needs text or integer codes (cast the column to strings "

@@ -83,7 +83,15 @@ import numpy as np
 import polars as pl
 from scipy import stats
 
-from ectype.fingerprint.disclosure import coarsen, resolve_policy
+from ectype.fingerprint.disclosure import (
+    coarsen,
+    count_without,
+    distinct_kept,
+    few,
+    holds_on_all_but_few,
+    resolve_policy,
+    stored_count,
+)
 from ectype.fingerprint.schema import (
     ColumnSchema,
     DisclosurePolicySpec,
@@ -262,11 +270,14 @@ def split_day(clock: np.ndarray, unit: str) -> tuple[np.ndarray, np.ndarray]:
 # ---------------------------------------------------------------------------------------------
 
 
-def _step(tod: np.ndarray, steps: Sequence[int]) -> int:
+def _step(tod: np.ndarray, steps: Sequence[int],
+          policy: DisclosurePolicySpec | None = None) -> int:
+    """The coarsest of ``steps`` that the times of day are multiples of; with a policy, fewer
+    rows than its count minimum off a step do not decide it (ADR-0031)."""
     t = np.rint(tod).astype(np.int64)
     best = steps[0]
     for s in steps:
-        if np.all(np.mod(t, s) == 0):
+        if holds_on_all_but_few(np.mod(t, s) != 0, policy):
             best = s
         else:
             break
@@ -384,15 +395,29 @@ def _hours(tod: np.ndarray, unit: str) -> np.ndarray:
     return np.clip(np.floor(tod / (day_length(unit) / 24.0)), 0, 23).astype(np.int64)
 
 
-def _is_hhmm(v: np.ndarray) -> bool:
+def _hhmm_valid(v: np.ndarray) -> np.ndarray:
+    """The values that write a valid time as HHMM: whole, 0 to 2359, minutes below 60."""
+    with np.errstate(invalid="ignore"):
+        return (v == np.rint(v)) & (v >= 0) & (v <= 2359) & (np.mod(v, 100) < 60)
+
+
+def _is_hhmm(v: np.ndarray, policy: DisclosurePolicySpec | None = None) -> bool:
     """Whether every value writes a valid time as HHMM, with enough variety that a number which
     is not a time would not do so by chance (30 distinct values, 6 distinct hours: a smooth
-    integer column puts four values in ten on "minutes" 60 to 99)."""
-    if v.size < MIN_STEP_ROWS or np.any(v != np.rint(v)) or v.min() < 0 or v.max() > 2359:
+    integer column puts four values in ten on "minutes" 60 to 99). With a policy (ADR-0031):
+    fewer than its count minimum of values that are no valid time, beside at least that minimum
+    that are, do not refuse it (R1; they are none for the clock time, ``detect_column``), and the
+    row, value and hour minimums hold with ``m - 1`` rows taken away (R3)."""
+    if count_without(v.size, policy) < MIN_STEP_ROWS:
         return False
-    if np.any(np.mod(v, 100) >= 60):
+    valid = _hhmm_valid(v)
+    if not valid.all() and (not few(int((~valid).sum()), policy)
+                            or few(int(valid.sum()), policy)):
         return False
-    return np.unique(v).size >= 30 and np.unique(np.floor(v / 100)).size >= 6
+    g = v[valid]
+    values = np.unique(g, return_counts=True)[1]
+    hours = np.unique(np.floor(g / 100), return_counts=True)[1]
+    return distinct_kept(values, policy) >= 30 and distinct_kept(hours, policy) >= 6
 
 
 def _profile(tod: np.ndarray, day: np.ndarray, unit: str, slots: int, bins: int,
@@ -417,12 +442,14 @@ def _profile(tod: np.ndarray, day: np.ndarray, unit: str, slots: int, bins: int,
     rows = []
     for j in range(PERIOD):
         sel = slot == j
-        rows.append(shares(sel) if sel.sum() >= MIN_SLOT_ROWS else pooled)
+        rows.append(shares(sel) if count_without(int(sel.sum()), pol) >= MIN_SLOT_ROWS
+                    else pooled)
     return np.vstack(rows)
 
 
 def _bins(rows: float, pol: DisclosurePolicySpec) -> int:
     need = ROWS_PER_BIN * max(pol.min_category_support, 5)
+    rows = float(count_without(int(math.floor(rows)), pol)) + (rows - math.floor(rows))
     for b in BIN_CHOICES:
         if b <= pol.quantile_resolution and rows / b >= need:
             return b
@@ -434,22 +461,27 @@ def detect_column(values: np.ndarray, col: ColumnSchema, unit: str,
     """What :func:`detect_intraday` finds in one column's values (``None`` for nothing)."""
     v = np.asarray(values, dtype=np.float64)
     v = v[np.isfinite(v)]
-    if unit == "hhmm" and not _is_hhmm(v):
-        return None
-    if v.size < MIN_STEP_ROWS or np.unique(v).size < MIN_STEP_ROWS // 2:
+    if unit == "hhmm":
+        if not _is_hhmm(v, pol):
+            return None
+        # the fewer than m values that write no valid time are none for it (ADR-0031, R1)
+        v = v[_hhmm_valid(v)]
+    if (count_without(v.size, pol) < MIN_STEP_ROWS
+            or distinct_kept(np.unique(v, return_counts=True)[1], pol) < MIN_STEP_ROWS // 2):
         return None
     clock = to_clock(v, col, unit)
     day, tod = split_day(clock, unit)
     steps = US_STEPS if unit == "us" else HHMM_STEPS
-    step = _step(tod, steps)
+    step = _step(tod, steps, pol)
     src = SourceDay(column=col.name, unit=unit, step=step, rows=int(v.size))
-    rec: dict[str, Any] = {"column": col.name, "unit": unit, "rows": int(v.size),
+    rec: dict[str, Any] = {"column": col.name, "unit": unit,
+                           "rows": stored_count(int(v.size), int(np.asarray(values).size), pol),
                            "step": step}
     src.record = rec
     if step == day_length(unit):
         rec["date_only"] = True
         return src if unit == "us" else None
-    if v.size < MIN_ROWS:
+    if count_without(v.size, pol) < MIN_ROWS:
         return src if (unit == "us" and step > 1) else None
     # heaping
     cands = [lv for lv in (US_LEVELS if unit == "us" else HHMM_LEVELS)
@@ -465,7 +497,7 @@ def detect_column(values: np.ndarray, col: ColumnSchema, unit: str,
     keep = ~(midnight & (np.rint(tod) == 0))
     t_p, d_p = tod[keep], day[keep]
     # shape of the day
-    if t_p.size >= MIN_ROWS:
+    if count_without(t_p.size, pol) >= MIN_ROWS:
         hours = np.bincount(_hours(t_p, unit), minlength=24).astype(np.float64)
         tv = _tv(hours / hours.sum(), np.full(24, 1.0 / 24))
         p = float(stats.chisquare(hours).pvalue)
@@ -474,7 +506,8 @@ def detect_column(values: np.ndarray, col: ColumnSchema, unit: str,
             slots = 1
             if unit == "us":
                 slot = np.mod(d_p, PERIOD).astype(np.int64)
-                big = [j for j in range(PERIOD) if np.sum(slot == j) >= MIN_SLOT_ROWS]
+                big = [j for j in range(PERIOD)
+                       if count_without(int(np.sum(slot == j)), pol) >= MIN_SLOT_ROWS]
                 if len(big) >= 2:
                     table = np.vstack([np.bincount(_hours(t_p[slot == j], unit),
                                                    minlength=24) for j in big])
@@ -640,14 +673,17 @@ def _scale(unit: str) -> float:
 
 def place(clock: np.ndarray, anchors: Sequence[tuple[np.ndarray, np.ndarray]],
           spec: IntradaySpec, u_pit: np.ndarray, u_level: np.ndarray,
-          carry: np.ndarray | None = None, keep_day: bool = False) -> np.ndarray:
+          carry: np.ndarray | None = None, keep_day: bool = False,
+          bounds: tuple[float, float] | None = None) -> np.ndarray:
     """New clock values for one column (NaN for null): ties to anchors and the move of the
     base first (``profiling.calendar._tied``), then for every other row the time-of-day map,
     the heaping levels and the step; the day is kept. A row whose new value would cross an
     anchor it was strictly on one side of keeps its time as moved by its base, floored to the
     step (one step further if that would make it a tie). With ``keep_day`` (the column has a
     weekly calendar, which chose its day) a row that the base's move took to another day keeps
-    that time of day on its own day."""
+    that time of day on its own day. ``bounds``: the hard bounds of the column's marginal on
+    the clock; a row within them is not floored beyond them (``io.values.inward``, ADR-0031).
+    """
     from ectype.profiling.calendar import _tied
 
     out, free, lo, hi = _tied(clock, anchors, carry)
@@ -686,6 +722,14 @@ def place(clock: np.ndarray, anchors: Sequence[tuple[np.ndarray, np.ndarray]],
             alt = np.where(alt >= hb, (np.ceil(hb / step) - 1.0) * step, alt)
         ok = (alt > lb) & (alt < hb)
         new[bad] = np.where(ok, alt, x[bad])
+    if bounds is not None:
+        from ectype.io.values import inward
+        moved = inward(x, new, bounds, step, day * d)
+        # the step decides the time of day, never the day: where the lattice point inside
+        # the bound is on another day, the row keeps the step's value
+        same_day = np.floor(moved / d) == day
+        keep = (moved == new) | ((moved > lo_i) & (moved < hi_i) & same_day)
+        new = np.where(keep, moved, new)
     out[idx] = new
     return out
 
@@ -693,12 +737,15 @@ def place(clock: np.ndarray, anchors: Sequence[tuple[np.ndarray, np.ndarray]],
 def apply_intraday(df: pl.DataFrame, specs: Sequence[IntradaySpec],
                    schemas: Mapping[str, ColumnSchema],
                    rng: np.random.Generator | None = None,
-                   keep_day: Sequence[str] = ()) -> pl.DataFrame:
+                   keep_day: Sequence[str] = (),
+                   bounds: Mapping[str, tuple[float, float] | None] | None = None
+                   ) -> pl.DataFrame:
     """Run ``specs`` in order on decoded columns (after the calendars): each column is moved
     by :func:`place`, against its anchors' clock values before and after their own move. Two
     uniform numbers per row are drawn from ``rng`` for every spec, whether or not the column
     is present, so the stream does not depend on the frame. ``keep_day`` names the columns
-    whose day a calendar chose (:func:`place`)."""
+    whose day a calendar chose (:func:`place`). ``bounds``: the hard bounds of each column's
+    marginal (``models.marginals.hard_bounds``), which the step's rounding keeps within."""
     if not specs:
         return df
     if rng is None:
@@ -723,7 +770,13 @@ def apply_intraday(df: pl.DataFrame, specs: Sequence[IntradaySpec],
                    for a in spec.anchors if a in df.columns]
         carry = (after[spec.base] - original(spec.base, spec.unit)
                  if spec.base in after else None)
-        new = place(v, anchors, spec, u_pit, u_level, carry, spec.column in keep_day)
+        hard = (bounds or {}).get(spec.column)
+        if hard is not None:
+            ends = np.array(hard, dtype=np.float64)
+            fin = np.isfinite(ends)
+            ends[fin] = to_clock(ends[fin], col, spec.unit)
+            hard = (float(ends[0]), float(ends[1]))
+        new = place(v, anchors, spec, u_pit, u_level, carry, spec.column in keep_day, hard)
         after[spec.column] = new
         changed = ~((new == v) | (np.isnan(new) & np.isnan(v)))
         if changed.any():

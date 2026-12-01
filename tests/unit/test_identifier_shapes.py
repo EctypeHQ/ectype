@@ -85,7 +85,8 @@ def test_constant_prefix_is_kept_and_sequence_continues_above_the_source():
     spec = fp.manifest.model.identifiers["record_id"]
     (fmt,) = spec.params["formats"]
     assert fmt["runs"] == [{"literal": "CUST-"}, {"class": "digit", "length": 6}]
-    assert fmt["mode"] == "sequence" and fmt["start"] == 3100
+    # the smallest power of ten above the largest source value (ADR-0031; was 3,100)
+    assert fmt["mode"] == "sequence" and fmt["start"] == 10_000
     s = out["record_id"]
     assert bool(s.str.starts_with("CUST-").all())
     assert {_shape(v) for v in s.to_list()} == {"AAAA-999999"}
@@ -153,7 +154,9 @@ def test_two_formats_with_their_shares_and_rare_formats_are_not_stored():
     share = float(s.str.starts_with("LEG").mean())
     assert 0.08 < share < 0.18                           # 300 of 2,303 values
     assert not set(s.to_list()) & set(main + legacy + rare)
-    assert "had a format held by too few values" in fp.manifest.column("record_id").notes[-1]
+    # three values with a rare format are fewer than the minimum: none, so the note does not
+    # mention them either (ADR-0031)
+    assert "had a format held by too few values" not in fp.manifest.column("record_id").notes[-1]
 
 
 def test_format_support_follows_the_policy():

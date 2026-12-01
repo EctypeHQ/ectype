@@ -618,8 +618,10 @@ def test_fit_cpt_suppresses_rare_cells_and_backs_off():
     np.testing.assert_allclose(probs.sum(axis=1), 1.0)
     assert backed.tolist() == [False, True, False]
     np.testing.assert_allclose(probs[1], marg)          # parent level with 5 rows
-    # the 4 rare cells are pooled up to rare_cell_min (and smoothed toward the marginal)
-    expected = (POLICY.rare_cell_min + marg[2]) / (496 + POLICY.rare_cell_min + 1)
+    # the 4 rare cells are below rare_cell_min together: dropped, so (parent 0, child 2) is
+    # stored as it is when no row holds it (the marginal's pseudo-count share of a level of
+    # 500 rows), not rounded up to rare_cell_min (ADR-0031)
+    expected = marg[2] / (500 + 1)
     assert probs[0, 2] == pytest.approx(expected, rel=1e-4)
     assert probs[2, 2] > 0.99
 
@@ -649,7 +651,7 @@ def test_conditional_labels_include_other():
     n = 3000
     a = rng.choice(["s", "t"], n)
     b = np.where(a == "s", rng.choice(["k", "l"], n), rng.choice(["m", "n"], n)).astype(object)
-    b[:5] = ["rare1", "rare2", "rare3", "rare4", "rare5"]
+    b[:15] = [f"rare{i}" for i in range(5)] * 3     # a pool of at least the minimum
     df = pl.DataFrame({"a": a, "b": b.astype(str)})
     cols = _cat_schema(df)
     margs = {c.name: fit_categorical(df[c.name], c, POLICY) for c in cols}

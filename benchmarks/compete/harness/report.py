@@ -1193,7 +1193,29 @@ def _versions_section(df: pl.DataFrame, eng: Engine, order: list[str]) -> str:
                                "budget")
             out.append(f"- {eng.names[m]}: {impl[m][0]}{fitted} (Python {impl[m][1]})")
     out.append(_evaluation_line(df, order))
+    note = clone_note(set(df["method"].unique().to_list()) if df.height else set())
+    if note:
+        out.append(note)
     return "\n".join(out)
+
+
+def clone_note(present: set[str]) -> str:
+    """What a clone of the repository cannot rerun as published: rows of methods that run in
+    the synthcity environment, which is not in the repository (``envs/`` is ignored by git).
+    Without it ``synthcity-ddpm`` is unavailable and ``arf`` falls back to arfpy
+    (``harness/lanes.py``, ``harness/methods.py``). Empty when no such method has rows."""
+    synth = [m for m in METHOD_ORDER if m in present and METHODS[m].env == "synthcity"]
+    if not synth:
+        return ""
+    named = " and ".join(f"`{m}`" for m in synth)
+    what = []
+    if "synthcity-ddpm" in synth:
+        what.append("`synthcity-ddpm` (TabDDPM) is unavailable")
+    if "arf" in synth:
+        what.append("`arf` runs through arfpy directly instead of the synthcity plugin")
+    return (f"- The synthcity environment (`benchmarks/compete/envs/synthcity/`) that made the "
+            f"{named} rows is not in the repository. From a clone, " + " and ".join(what)
+            + "; every other method's libraries are pinned in `benchmarks/compete/uv.lock`.")
 
 
 EVAL_LIBRARIES = ("sdmetrics", "lightgbm", "scikit-learn", "numpy", "pandas", "polars")

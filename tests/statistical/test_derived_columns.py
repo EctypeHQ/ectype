@@ -155,14 +155,19 @@ def test_the_functions_are_found(fitted):
         # a weekday is a function of the day number modulo 7 (1970-01-01 was a Thursday) ...
         assert derived["day_issued"].startswith("lookup(issue_date % 7, 0, 'THURSDAY', 1, ")
         assert applied["day_issued"]["period"] == 7
-        # ... and a year is a step function of it, with one cut per 1 January (or 1 October)
+        # ... and a year is a step function of it, with one cut near each 1 January (or 1
+        # October). A plain day number is not a date: the cut is the round number nearest the
+        # middle of the gap between the segments' m-th most extreme day numbers (ADR-0031,
+        # fourth form), not the boundary (before the fix series the cuts were the boundaries:
+        # 15706, 16071, 16436; fiscal 15614, 15979)
         year = parse(derived["calendar_year_issued"])
         assert isinstance(year, Call) and year.name == "step"
         cuts = [a.value for a in year.args[2::2]]
-        assert cuts[:3] == [_day("2013-01-01"), _day("2014-01-01"), _day("2015-01-01")]
+        assert cuts[:3] == [15700, 16070, 16440]
+        assert all(abs(c - b) <= 10 for c, b in zip(
+            cuts[:3], (_day("2013-01-01"), _day("2014-01-01"), _day("2015-01-01"))))
         fiscal = parse(derived["fiscal_year_issued"])
-        assert [a.value for a in fiscal.args[2::2]][:2] == [_day("2012-10-01"),
-                                                           _day("2013-10-01")]
+        assert [a.value for a in fiscal.args[2::2]][:2] == [15610, 15980]
         assert applied["calendar_year_issued"]["family"] == "step"
     assert applied["cost_band"]["family"] == "step" and applied["cost_band"]["segments"] == 4
     # the typing errors are counted and noted, not learned
@@ -213,8 +218,11 @@ def test_computed_columns_agree_with_their_base(fitted, table):
         assert got["calendar_year_issued"] == 0.0 and got["fiscal_year_issued"] == 0.0
     else:
         # a year held by fewer than min_category_support rows is not stored: the few synthetic
-        # dates in such a year get the neighbouring one
-        assert got["calendar_year_issued"] < 0.005 and got["fiscal_year_issued"] < 0.005
+        # dates in such a year get the neighbouring one; and the cuts of a day number are round
+        # numbers a few days from the boundary (ADR-0031): measured 0.0072 (Gaussian copula)
+        # and 0.00615 (chain copula) for the calendar year, 0.00415 for the fiscal year (before
+        # the fix series 0.00205 and 0.00225, 0.001 and 0.0007)
+        assert got["calendar_year_issued"] < 0.008 and got["fiscal_year_issued"] < 0.005
     # a combination of date and weekday (or year) is new only when the date is
     new_dates = unseen(train, syn, ["issue_date"])
     for col in COMPUTED[:3]:
@@ -343,7 +351,15 @@ def test_off_and_confirmed_modes_detect_nothing_and_a_user_can_declare_one(table
         ("day_issued", declared)]
     syn = Generator(fp).generate(6000, seed=1)
     assert mismatch(syn)["day_issued"] == 0.0
-    assert mismatch(syn)["calendar_year_issued"] > 0.02          # not declared: still modeled
+    # not declared: still modeled, a marginal of its own, not a derived column. (Restated: the
+    # generated year contradicts the date on 0.0102 of the rows (day numbers) and 0.0093
+    # (dates), against 0.0737 and 0.0677 on the base engine: since 15ef37d the chain copula
+    # orders issue_date right after the two year columns, before applied_date, so the date is
+    # drawn given its year; rank-only latent scores changed that order, which stores nothing
+    # about a few rows.)
+    assert "calendar_year_issued" in fp.manifest.model.marginals
+    assert "calendar_year_issued" not in {d.column for d in fp.manifest.model.derived}
+    assert mismatch(syn)["calendar_year_issued"] > 0
 
 
 # ---------------------------------------------------------------------------------------------
@@ -398,3 +414,43 @@ def test_a_pseudonym_column_computed_from_a_date_stores_tokens_only(tmp_path):
     report = validate(fp, syn, holdout=holdout)
     assert any("duty_officer" in r.id for r in report.sections["sealed"].results)
     assert report.sections["sealed"].n_failed <= 2
+
+
+# ---------------------------------------------------------------------------------------------
+# labels of a date that change at calendar boundaries
+# ---------------------------------------------------------------------------------------------
+
+
+def _labelled_days(n_days: int = 1500, per_day: float = 2.7) -> pl.DataFrame:
+    """About 2.7 rows a day: a fiscal-year label that changes on 1 April and a season label."""
+    r = np.random.default_rng(0)
+    n = int(n_days * per_day)
+    d = np.sort(np.datetime64("2023-01-01") + r.integers(0, n_days, n).astype("timedelta64[D]"))
+    month = d.astype("datetime64[M]").astype(np.int64) % 12 + 1
+    year = d.astype("datetime64[Y]").astype(np.int64) + 1970
+    season = np.select([np.isin(month, [12, 1, 2]), np.isin(month, [3, 4, 5]),
+                        np.isin(month, [6, 7, 8])], ["winter", "spring", "summer"], "autumn")
+    return pl.DataFrame({"day": d, "fy": [f"FY{v}" for v in year + (month >= 4)],
+                         "season": season, "x": r.normal(0, 1, n)})
+
+
+@pytest.mark.parametrize("policy", ["standard", "strict"])
+def test_labels_of_a_date_at_calendar_boundaries_are_exact(policy):
+    """A label computed from a date at calendar boundaries is a calendar function of the date
+    (the fiscal year starting in April, the month), found and exact before and after ADR-0031:
+    no cut is learned, so the m - 1 rows nearest a boundary decide nothing and no generated
+    row disagrees with its date. (A label that changes at other dates is found only through a
+    plain day-number column, with a round cut: ADR-0031, costs.)"""
+    df = _labelled_days()
+    fp = Profiler(policy=policy, seed=0).fit(df)
+    derived = {d.column: d.expression for d in fp.manifest.model.derived}
+    assert derived["fy"].startswith("lookup(fiscal_year(day, 4), 2023, 'FY2023', ")
+    assert derived["season"].startswith("lookup(month(day), 1, 'winter', 2, 'winter', 3, ")
+    syn = Generator(fp).generate(20_000, seed=1)
+    d = syn["day"].to_numpy().astype("datetime64[D]")
+    month = d.astype("datetime64[M]").astype(np.int64) % 12 + 1
+    year = d.astype("datetime64[Y]").astype(np.int64) + 1970
+    assert (syn["fy"].to_numpy() == np.array([f"FY{v}" for v in year + (month >= 4)])).all()
+    season = np.select([np.isin(month, [12, 1, 2]), np.isin(month, [3, 4, 5]),
+                        np.isin(month, [6, 7, 8])], ["winter", "spring", "summer"], "autumn")
+    assert (syn["season"].to_numpy() == season).all()

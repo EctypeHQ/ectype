@@ -47,7 +47,7 @@ from __future__ import annotations
 import hashlib
 import math
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import combinations, permutations
 from typing import Any, cast
@@ -56,7 +56,15 @@ import numpy as np
 import polars as pl
 from scipy import stats
 
-from ectype.fingerprint.disclosure import coarsen, resolve_policy
+from ectype.fingerprint.disclosure import (
+    coarsen,
+    count_minimum,
+    distinct_kept,
+    few,
+    rank_only,
+    resolve_policy,
+    stored_count,
+)
 from ectype.fingerprint.expressions import (
     Binary,
     Call,
@@ -118,6 +126,10 @@ class _Raw:
     description: str
     evidence: dict[str, Any] = field(default_factory=dict)
     expressible: bool = True
+    #: the chance rate and the rows ``log_p`` was computed with: ``log_p`` is computed again
+    #: from the stored counts (ADR-0031), so that it does not give back the exact violations
+    p0: float | None = None
+    trials: int | None = None
 
 
 @dataclass
@@ -126,6 +138,11 @@ class _Num:
     kind: str                         # "num" | "date" | "datetime"
     tz: str | None
     col: ColumnSchema
+    #: ``values`` with the ``m - 1`` most extreme on each side brought in by rank
+    #: (:func:`_ranked`): what every chance probability, scale and range is computed on, so
+    #: that how far out those values lie decides nothing (ADR-0031, fourth form); violations
+    #: are counted on ``values``
+    ranked: np.ndarray = field(default_factory=lambda: np.empty(0))
 
 
 @dataclass
@@ -181,6 +198,17 @@ def _is_numeric_dtype(dt: pl.DataType) -> bool:
     return dt.is_numeric() and dt != pl.Boolean
 
 
+def _ranked(v: np.ndarray, policy: DisclosurePolicySpec) -> np.ndarray:
+    """:func:`~ectype.fingerprint.disclosure.rank_only` of the finite values of ``v``, NaN kept
+    where ``v`` is NaN (under ``research`` ``v`` itself)."""
+    ok = np.isfinite(v)
+    if count_minimum(policy) <= 1 or not ok.any():
+        return v
+    out = v.copy()
+    out[ok] = rank_only(v[ok], policy)
+    return out
+
+
 def _prepare(df: pl.DataFrame, columns: list[ColumnSchema], policy: DisclosurePolicySpec,
              seed: int) -> _Ctx:
     n = df.height
@@ -199,22 +227,28 @@ def _prepare(df: pl.DataFrame, columns: list[ColumnSchema], policy: DisclosurePo
         dt = s.dtype
         if lt in (LogicalType.CONTINUOUS, LogicalType.DISCRETE) and _is_numeric_dtype(dt):
             v = column_to_values(s, col)
-            nums[name] = _Num(v, "num", None, col)
+            nums[name] = _Num(v, "num", None, col, _ranked(v, policy))
         elif lt == LogicalType.DATETIME and (dt == pl.Date or isinstance(dt, pl.Datetime)):
             v = column_to_values(s, col)
             kind = "date" if dt == pl.Date else "datetime"
             tz = getattr(dt, "time_zone", None)
-            nums[name] = _Num(v, kind, tz, col)
+            nums[name] = _Num(v, kind, tz, col, _ranked(v, policy))
         elif lt == LogicalType.CATEGORICAL:
             labels = category_labels(s)
             uniq = labels.drop_nulls().unique().sort().to_list()
-            if 2 <= len(uniq) <= MAX_FD_LEVELS:
+            # (the labels left with m - 1 rows taken away, the rarest first: ADR-0031, R3/R4)
+            # (under fixed names: a user's column may be named "__n__")
+            kept = distinct_kept(labels.drop_nulls().rename("value").value_counts(name="n")
+                                 ["n"].to_numpy(), policy)
+            if 2 <= kept <= MAX_FD_LEVELS:
                 lookup = {u: i for i, u in enumerate(uniq)}
                 codes = labels.replace_strict(lookup, return_dtype=pl.Int64).fill_null(-1) \
                     .to_numpy().astype(np.int64)
                 cats[name] = (codes, [str(u) for u in uniq])
     return _Ctx(df=df, n=n, policy=policy, seed=seed, by_name=by_name, nums=nums, cats=cats,
-                nulls=nulls, soft_max=_allowed_violations(n))
+                # fewer violations than the minimum are none (ADR-0031): such a rule is a
+                # candidate whatever the soft limit
+                nulls=nulls, soft_max=max(_allowed_violations(n), count_minimum(policy) - 1))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -230,6 +264,9 @@ def _ordering(ctx: _Ctx, a: str, b: str) -> list[_Raw]:
     if n < MIN_SUPPORT:
         return []
     x, y = x[ok], y[ok]
+    # the chance rate from rank-only values (ADR-0031): rows far beyond the partner's range
+    # break the ordering in the shuffles as rows at the m-th most extreme value would
+    xr, yr = ctx.nums[a].ranked[ok], ctx.nums[b].ranked[ok]
     # Every value is finite here, so ``y > x`` is ``not x >= y``: two passes count all four
     # comparisons, and the shuffles are drawn only when a direction holds (they come from
     # this pair's own stream, so leaving them out changes nothing else).
@@ -242,9 +279,9 @@ def _ordering(ctx: _Ctx, a: str, b: str) -> list[_Raw]:
         """``sum(x > p)`` and ``sum(x >= p)`` over the shuffles ``p`` of ``y``."""
         if not shuffled:
             rng = stream(ctx.seed, "constraints", "ordering", a, b)
-            perms = [y[rng.permutation(n)] for _ in range(N_SHUFFLES)]
-            shuffled.append((sum(int(np.count_nonzero(x > p)) for p in perms),
-                             sum(int(np.count_nonzero(x >= p)) for p in perms)))
+            perms = [yr[rng.permutation(n)] for _ in range(N_SHUFFLES)]
+            shuffled.append((sum(int(np.count_nonzero(xr > p)) for p in perms),
+                             sum(int(np.count_nonzero(xr >= p)) for p in perms)))
         return shuffled[0]
 
     trials = n * N_SHUFFLES
@@ -267,7 +304,7 @@ def _ordering(ctx: _Ctx, a: str, b: str) -> list[_Raw]:
         expr = _text(Binary(op, _col(lo_name), _col(hi_name)))
         out.append(_Raw(
             family="ordering", expression=expr, support=n, violations=v,
-            log_p=_log_chance(v, n, p0),
+            log_p=_log_chance(v, n, p0), p0=p0, trials=n,
             description=f"{lo_name} {op} {hi_name}",
             evidence={"method": "permutation", "shuffles": N_SHUFFLES,
                       "null_violation_rate": _c(p0, ctx.policy)},
@@ -282,11 +319,14 @@ _UPPER = ((1.0, "<="), (100.0, "<="))
 def _bound(ctx: _Ctx, name: str) -> list[_Raw]:
     """Round natural bounds; at most one lower and one upper bound per column."""
     v = ctx.nums[name].values
-    v = v[np.isfinite(v)]
+    ok = np.isfinite(v)
+    v, vr = v[ok], ctx.nums[name].ranked[ok]
     n = int(v.size)
     if n < MIN_SUPPORT:
         return []
-    q10, q90 = np.quantile(v, [0.1, 0.9])
+    # violations are counted on the values; the spread and the density near the bound, which
+    # give the chance rate, on rank-only values (ADR-0031)
+    q10, q90 = np.quantile(vr, [0.1, 0.9])
     h = BOUND_BAND_FRACTION * float(q90 - q10)
     if not h > 0:
         return []
@@ -296,13 +336,13 @@ def _bound(ctx: _Ctx, name: str) -> list[_Raw]:
         for rank, (b, op) in enumerate(cands):
             if op == ">=":
                 viol = int(np.sum(v < b))
-                inside = v[(v >= b) & (v <= b + h)] - b
+                inside = vr[(vr >= b) & (vr <= b + h)] - b
             elif op == ">":
                 viol = int(np.sum(v <= b))
-                inside = v[(v > b) & (v <= b + h)] - b
+                inside = vr[(vr > b) & (vr <= b + h)] - b
             else:
                 viol = int(np.sum(v > b))
-                inside = b - v[(v <= b) & (v >= b - h)]
+                inside = b - vr[(vr <= b) & (vr >= b - h)]
             band = int(inside.size)
             if viol > ctx.soft_max or band == 0:
                 continue
@@ -312,7 +352,7 @@ def _bound(ctx: _Ctx, name: str) -> list[_Raw]:
             expr = _text(Binary(op, _col(name), lit))
             raw = _Raw(
                 family="bound", expression=expr, support=n, violations=viol,
-                log_p=_log_chance(viol, n, p0),
+                log_p=_log_chance(viol, n, p0), p0=p0, trials=n,
                 description=f"{side} bound {name} {op} {int(b)}",
                 evidence={"method": "boundary_density", "side": side,
                           "null_violation_rate": _c(p0, ctx.policy), "strength_rank": rank},
@@ -378,7 +418,7 @@ def _identity_node(op: str, c: str, a: str, b: str, mode: str, atol: float, rtol
 
 def _col_scale(ctx: _Ctx, name: str) -> float:
     if name not in ctx.scales:
-        ctx.scales[name] = _scale(ctx.nums[name].values)
+        ctx.scales[name] = _scale(ctx.nums[name].ranked)
     return ctx.scales[name]
 
 
@@ -401,24 +441,29 @@ def _identity(ctx: _Ctx, op: str, c: str, a: str, b: str, screen_idx: np.ndarray
     # fast screen on a row sample
     cs, as_, bs = nc.values[screen_idx], na.values[screen_idx], nb.values[screen_idx]
     ok = np.isfinite(cs) & np.isfinite(as_) & np.isfinite(bs)
+    # (fewer than m breaking rows refuse nothing in the screen either, as in the full check
+    # below: ADR-0031, R1)
     if ok.sum() < min(MIN_SUPPORT, len(screen_idx)) or \
-            int(np.sum(resid(cs[ok], as_[ok], bs[ok]) > 0)) > 1:
+            int(np.sum(resid(cs[ok], as_[ok], bs[ok]) > 0)) > \
+            max(1, count_minimum(ctx.policy) - 1):
         return []
     ok = np.isfinite(nc.values) & np.isfinite(na.values) & np.isfinite(nb.values)
     n = int(ok.sum())
     if n < MIN_SUPPORT:
         return []
     cv, av, bv = nc.values[ok], na.values[ok], nb.values[ok]
-    v = int(np.sum(resid(cv, av, bv) > 0))
+    v = int(np.sum(resid(cv, av, bv) > 0))           # exact arithmetic on the values
     if v > ctx.soft_max:
         return []
+    # the chance rate from shuffles of rank-only values (ADR-0031)
+    cr, ar, br = nc.ranked[ok], na.ranked[ok], nb.ranked[ok]
     rng = stream(ctx.seed, "constraints", "identity", op, c, a, b)
-    hits = sum(int(np.sum(resid(cv[rng.permutation(n)], av, bv) > 0)) for _ in range(N_SHUFFLES))
+    hits = sum(int(np.sum(resid(cr[rng.permutation(n)], ar, br) > 0)) for _ in range(N_SHUFFLES))
     p0 = _rate(hits, n * N_SHUFFLES)
     node = _identity_node(op, c, a, b, mode, atol, rtol)
     return [_Raw(
         family="identity", expression=_text(node), support=n, violations=v,
-        log_p=_log_chance(v, n, p0),
+        log_p=_log_chance(v, n, p0), p0=p0, trials=n,
         description=f"{c} == {a} {op} {b}",
         evidence={"method": "permutation", "shuffles": N_SHUFFLES,
                   "null_violation_rate": _c(p0, ctx.policy), "tolerance_mode": mode,
@@ -438,7 +483,7 @@ def _null_implies(ctx: _Ctx, a: str, b: str) -> list[_Raw]:
                         Call("is_not_null", (_col(b),))))
     return [_Raw(
         family="nullability", expression=expr, support=n, violations=v,
-        log_p=_log_chance(v, n, p0),
+        log_p=_log_chance(v, n, p0), p0=p0, trials=n,
         description=f"{b} is present whenever {a} is present",
         evidence={"method": "independence", "null_violation_rate": _c(p0, ctx.policy)},
     )]
@@ -474,7 +519,7 @@ def _value_implies(ctx: _Ctx, x: str, code: int, y: str) -> list[_Raw]:
         p0 = float(np.mean(is_v)) * float(np.mean(ynull))
         out.append(_Raw(
             family="nullability", expression=_text(Binary("implies", eq, notnull_y)),
-            support=n, violations=v1, log_p=_log_chance(v1, n, p0),
+            support=n, violations=v1, log_p=_log_chance(v1, n, p0), p0=p0, trials=n,
             description=f"{y} is present whenever {x} == {labels[code]!r}",
             evidence={"method": "independence", "null_violation_rate": _c(p0, ctx.policy)},
         ))
@@ -484,7 +529,7 @@ def _value_implies(ctx: _Ctx, x: str, code: int, y: str) -> list[_Raw]:
         p0 = float(np.mean(~ynull)) * float(np.mean(~is_v))
         out.append(_Raw(
             family="nullability", expression=_text(Binary("implies", notnull_y, eq)),
-            support=n, violations=v2, log_p=_log_chance(v2, n, p0),
+            support=n, violations=v2, log_p=_log_chance(v2, n, p0), p0=p0, trials=n,
             description=f"{y} is present only when {x} == {labels[code]!r}",
             evidence={"method": "independence", "null_violation_rate": _c(p0, ctx.policy)},
         ))
@@ -502,7 +547,13 @@ def _fd(ctx: _Ctx, x: str, y: str) -> list[_Raw]:
     ok = (xc >= 0) & (yc >= 0)
     n = int(ok.sum())
     kx, ky = len(xl), len(yl)
-    if n < MIN_SUPPORT or kx < ky or kx > n // 2:
+    # (the labels left with m - 1 rows taken away decide the gate: ADR-0031, R4; under
+    # research the label counts as released)
+    gx, gy = kx, ky
+    if count_minimum(ctx.policy) > 1:
+        gx = distinct_kept(np.bincount(xc[ok], minlength=kx), ctx.policy)
+        gy = distinct_kept(np.bincount(yc[ok], minlength=ky), ctx.policy)
+    if n < MIN_SUPPORT or gx < gy or gx > n // 2:
         return []
     xc, yc = xc[ok], yc[ok]
     v = _fd_violations(xc, yc, ky, kx)
@@ -518,10 +569,12 @@ def _fd(ctx: _Ctx, x: str, y: str) -> list[_Raw]:
     desc = f"{x} -> {y}"
     return [_Raw(
         family="fd", expression="true", support=n, violations=v,
-        log_p=_log_chance(v, eff, p0), description=desc, expressible=False,
+        log_p=_log_chance(v, eff, p0), p0=p0, trials=eff, description=desc, expressible=False,
         evidence={"method": "permutation", "shuffles": N_SHUFFLES,
                   "null_violation_rate": _c(p0, ctx.policy), "determinant": x,
-                  "dependent": y, "mapping_size": present,
+                  "dependent": y,
+                  # the determinant's values with m - 1 rows taken away (ADR-0031, R4)
+                  "mapping_size": distinct_kept(np.bincount(xc), ctx.policy),
                   "enforcement": "functional dependencies are not expressible in the v0.1 "
                                  "expression grammar; measured only"},
     )]
@@ -531,15 +584,28 @@ def _unique(ctx: _Ctx, name: str) -> list[_Raw]:
     col = ctx.by_name[name]
     s = ctx.df.get_column(name).drop_nulls()
     n = s.len()
-    if n < UNIQUE_MIN_ROWS or s.n_unique() != n:
+    # unique but for fewer rows in excess than the minimum (ADR-0031, R1; n is at least
+    # UNIQUE_MIN_ROWS, more than m - 1 + m, so the support side holds)
+    if n < UNIQUE_MIN_ROWS or not few(n - s.n_unique(), ctx.policy):
         return []
     lt = col.logical_type
     if lt in (LogicalType.CONTINUOUS, LogicalType.DISCRETE, LogicalType.CATEGORICAL) and \
             _is_numeric_dtype(s.dtype):
         if not (col.integer_valued or s.dtype.is_integer()):
             return []                        # real-valued uniqueness is trivial
-        q01, q99 = np.quantile(s.cast(pl.Float64).to_numpy(), [0.01, 0.99])
+        # the value range of the birthday bound from rank-only values (ADR-0031)
+        q01, q99 = np.quantile(rank_only(s.cast(pl.Float64).to_numpy(), ctx.policy),
+                               [0.01, 0.99])
         span = float(q99 - q01) / 0.98 + 1.0
+    elif s.dtype == pl.String and count_minimum(ctx.policy) > 1:
+        # every value, and a character only when at least the minimum of values hold it
+        # (ADR-0031, R2: the first 1,000 values and every character of them let one value
+        # with a new character, or one empty cell among them, move the stored bound)
+        held = (s.str.split("").list.unique().explode().drop_nulls().rename("char")
+                .value_counts(name="n"))
+        alphabet = int((held["n"] >= count_minimum(ctx.policy)).sum()) or 1
+        length = float(cast(float, s.str.len_chars().median() or 1.0))
+        span = float(min(alphabet ** length, 1e18))
     elif s.dtype == pl.String:
         sample = s.head(1000)
         alphabet = len(set("".join(sample.to_list()))) or 1
@@ -547,6 +613,10 @@ def _unique(ctx: _Ctx, name: str) -> list[_Raw]:
         span = float(min(alphabet ** length, 1e18))
     else:
         return []
+    if count_minimum(ctx.policy) > 1:
+        # the bound counts the filled rows as stored (ADR-0031): the exact count, with the
+        # table's row count, gave the number of empty cells back
+        n = stored_count(n, ctx.df.height, ctx.policy) or n
     log_p = -n * (n - 1) / (2.0 * max(span, 1.0))     # birthday bound on "no collisions"
     return [_Raw(
         family="unique", expression="true", support=n, violations=0, log_p=log_p,
@@ -617,14 +687,18 @@ def _tasks(ctx: _Ctx, seed: int) -> tuple[list[tuple[int, Callable[[], list[_Raw
         if na.kind == nb.kind and na.tz == nb.tz:
             tasks.append((4, partial(_ordering, ctx, a, b)))
     # nullability
-    with_nulls = [k for k, m in ctx.nulls.items() if m.any()]
+    # fewer empty cells than the minimum are none (ADR-0031): no nullability candidate
+    with_nulls = [k for k, m in ctx.nulls.items()
+                  if int(m.sum()) >= count_minimum(ctx.policy)]
     for a, b in permutations(with_nulls, 2):
         tasks.append((1, partial(_null_implies, ctx, a, b)))
     min_support = max(ctx.policy.min_category_support, ctx.policy.rare_cell_min)
     for x, (codes, labels) in ctx.cats.items():
-        if len(labels) > MAX_LOW_CARDINALITY:
-            continue
         counts = np.bincount(codes[codes >= 0], minlength=len(labels))
+        # (the labels left with m - 1 rows taken away, the rarest first: a label of fewer
+        # rows refuses nothing; ADR-0031, R4. Under research the plain count.)
+        if distinct_kept(counts, ctx.policy) > MAX_LOW_CARDINALITY:
+            continue
         for code in range(len(labels)):
             if counts[code] < min_support:
                 continue
@@ -666,7 +740,9 @@ def _orderings_that_may_hold(ctx: _Ctx, pairs: list[tuple[str, str]], seed: int
     pos = {c: i for i, c in enumerate(names)}
     X = np.column_stack([ctx.nums[c].values[idx] for c in names])
     ok = np.isfinite(X)
-    allow = _allowed_violations(len(idx)) + PRESCREEN_SLACK
+    # fewer breaking rows than the minimum are none (ADR-0031, third form): as in the full
+    # check (``soft_max``), they do not rule a pair out
+    allow = max(_allowed_violations(len(idx)), count_minimum(ctx.policy) - 1) + PRESCREEN_SLACK
     keep: list[tuple[str, str]] = []
     by_first: dict[str, list[str]] = {}
     for a, b in pairs:
@@ -689,7 +765,8 @@ def _identities_that_may_hold(ctx: _Ctx, idents: _IdentityTasks,
                               ) -> list[tuple[str, str, str, str]]:
     """The candidates ``(op, c, a, b)`` of ``wanted`` (``c == a op b``) that hold, within a
     tolerance looser than any of :func:`_identity_tolerance`, on all but one of the
-    complete rows of a :data:`PRESCREEN_IDENTITY_ROWS` sample (at least half of them complete).
+    complete rows of a :data:`PRESCREEN_IDENTITY_ROWS` sample (at least half of them complete);
+    under a minimum ``m`` above 1, on all but ``m - 1`` of a sample ``m`` times as large.
     One pass over every pair ``(a, b)`` against every column ``c``: the per-candidate check
     (:func:`_identity`) runs only on what passes. The candidates are those of ``idents`` that
     are not in ``done`` (screened within the budget)."""
@@ -700,7 +777,11 @@ def _identities_that_may_hold(ctx: _Ctx, idents: _IdentityTasks,
         return (len({a, b, c}) == 3 and order[a] < order[b] and key not in done)
 
     names = sorted(idents.names)
-    idx = _prescreen_rows(ctx, seed, PRESCREEN_IDENTITY_ROWS)
+    # under a minimum above 1 the sample has 16 m rows, and up to m - 1 of them may break the
+    # candidate (the shares of 1 and 8 of 16): fewer rows than the minimum drop nothing here
+    # either (ADR-0031, R1 / R3). ``research``: the released 16 rows and one row.
+    m = count_minimum(ctx.policy)
+    idx = _prescreen_rows(ctx, seed, PRESCREEN_IDENTITY_ROWS * max(m, 1))
     X = np.column_stack([ctx.nums[c].values[idx] for c in names])
     ok = np.isfinite(X)
     def unit(c: str) -> float:
@@ -709,6 +790,7 @@ def _identities_that_may_hold(ctx: _Ctx, idents: _IdentityTasks,
 
     atol = np.array([unit(c) for c in names])
     need = max(len(idx) // 2, 1)
+    allow = max(1, m - 1)
     found: list[tuple[str, str, str, str]] = []
     p = len(names)
     for i in range(p):
@@ -725,7 +807,7 @@ def _identities_that_may_hold(ctx: _Ctx, idents: _IdentityTasks,
                 both = okf[:, :, None] & ok[:, None, :]
                 bad = ((diff > tol) & both).sum(axis=0)
                 n = both.sum(axis=0)
-            hits = np.argwhere((n >= need) & (bad <= 1))
+            hits = np.argwhere((n >= need) & (bad <= allow))
             for t, c in hits:
                 j = int(js[t])
                 if c == i or c == j:
@@ -834,19 +916,42 @@ def suggest_constraints(df: pl.DataFrame, columns: list[ColumnSchema],
     m = max(screened, 1)
     schema_map = {c.name: c for c in columns}
 
-    out: list[tuple[float, int, str, SuggestedConstraint]] = []
-    for r in raws:
+    def scored(r: _Raw) -> tuple[float, float, bool]:
         log_adj = min(0.0, math.log(m) + r.log_p)
         conf = float(-math.expm1(log_adj)) if log_adj > -745 else 1.0
         soft = r.violations > 0
         if soft:
             conf = min(conf, SOFT_CONFIDENCE_CAP)
-        conf = min(max(conf, 0.0), 1.0)
+        return log_adj, min(max(conf, 0.0), 1.0), soft
+
+    def stored(r: _Raw) -> _Raw:
+        """``r`` with its support and violations as stored counts (ADR-0031): fewer violations
+        than the minimum are none, and the chance probability is computed again from the
+        stored counts, so that no stored number gives the exact violations back."""
+        n_s = stored_count(r.support, ctx.n, pol)
+        v_s = stored_count(r.violations, r.support, pol)
+        if (n_s, v_s) == (r.support, r.violations) and count_minimum(pol) <= 1:
+            return r
+        log_p = r.log_p
+        if r.p0 is not None and r.trials is not None:
+            trials = max(int(r.trials) - (int(r.support) - n_s), 1)
+            # fewer violating rows than the minimum are none (ADR-0031, third form): the
+            # rule reads as exact, and its text says it may have fewer than the minimum
+            log_p = _log_chance(min(v_s, trials), trials, r.p0)
+        return replace(r, support=max(n_s, 1), violations=v_s, log_p=log_p)
+
+    out: list[tuple[float, int, str, SuggestedConstraint]] = []
+    for r in raws:
+        # which rules are suggested, and what is stored of them, follow the stored counts
+        r = stored(r)
+        log_adj, conf, soft = scored(r)
         if conf < min_confidence:
             continue
         check(r.expression, schema_map)       # every expression must type-check
         evidence = {
-            "description": r.description,
+            "description": r.description + (
+                f"; holds on all rows, or on all but fewer than {count_minimum(pol)}"
+                if r.violations == 0 and count_minimum(pol) > 1 else ""),
             "expressible": r.expressible,
             "soft": soft,
             "violation_rate": _c(r.violations / r.support, pol) if r.support else 0.0,

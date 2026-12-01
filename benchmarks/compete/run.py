@@ -349,7 +349,8 @@ def cmd_devset_run(args: argparse.Namespace) -> int:
         out=Path(args.out) if args.out else None, threads=args.threads,
         timeout_min=args.timeout_min, priority=args.priority, engine_src=args.engine_src,
         retry_failed=args.retry_failed, allow_mixed=args.allow_mixed_engine,
-        split_seed=args.split_seed, generate_seed=args.generate_seed)
+        split_seed=args.split_seed, generate_seed=args.generate_seed,
+        failing_targets=Path(args.failing_targets) if args.failing_targets else None)
 
 
 def _utf8_stdout() -> None:
@@ -425,6 +426,11 @@ def _devset_parser(sub: argparse._SubParsersAction) -> None:  # type: ignore[typ
                         "of the table processes; default: inherit this process's)")
     r.add_argument("--retry-failed", action="store_true",
                    help="run again tables whose last line is not ok")
+    r.add_argument("--failing-targets", default=None, metavar="DIR",
+                   help="also write each table's failing validation targets (family, columns, "
+                        "the reference and candidate values the verdict used) and the kind "
+                        "of every column's marginal to DIR/<table>.failing.json; off by "
+                        "default, and the results lines are the same with it on or off")
     r.add_argument("--allow-mixed-engine", action="store_true",
                    help="append to a results file made by another engine source or protocol")
     r.add_argument("--split-seed", type=int, default=0,

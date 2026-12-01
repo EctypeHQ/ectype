@@ -43,8 +43,9 @@ GATE_DECISIONS: dict[str, str | None] = {
     "INTRADAY_SINCE": None,                     # timestamps come out without their time of day
     "REQUIRES_SINCE": None,                     # the field itself
 }
-#: names with no gate of their own: a kind a reader dispatches on
-UNGATED = {"structured_mixture"}
+#: names with no gate of their own: a kind a reader dispatches on, or a hidden column a reader
+#: must know (a constant's empty-cell indicator in the joint model, ADR-0031)
+UNGATED = {"structured_mixture", "constant_empty_indicator"}
 
 
 def test_every_gate_since_0_5_is_decided():

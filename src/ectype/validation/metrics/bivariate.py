@@ -24,7 +24,7 @@ import numpy as np
 import polars as pl
 from scipy import stats
 
-from ectype.fingerprint.disclosure import OTHER
+from ectype.fingerprint.disclosure import OTHER, stored_count, stored_partition
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec
 from ectype.rng import stream
 from ectype.types import LogicalType
@@ -218,6 +218,7 @@ class Pearson(_NumericPair):
     kind = "bivariate.pearson"
     family = "bivariate.pearson"
     n_boot_min = N_BOOT_HEAVY
+    rank_only = True
     _stat = staticmethod(pearson)
 
 
@@ -261,6 +262,7 @@ class CorrelationRatio(_Pair):
 
     kind = "bivariate.correlation_ratio"
     family = "bivariate.correlation_ratio"
+    rank_only = True
 
     @classmethod
     def applies_to(cls, columns: tuple[ColumnSchema, ...]) -> bool:
@@ -337,13 +339,18 @@ class Contingency(_Pair):
         if n == 0 or not la or not lb:
             return {"cells": [], "suppressed": 0.0}
         t = _table(a, b, len(la), len(lb)).astype(np.int64)
-        cells = []
-        kept = 0
-        for i, j in zip(*np.nonzero(t >= policy.rare_cell_min)):
-            cells.append([la[i], lb[j], safe_float(t[i, j] / n, policy)])
-            kept += int(t[i, j])
+        big = list(zip(*np.nonzero(t >= policy.rare_cell_min)))
+        # the kept cells and the suppressed mass as one partition of the rows (ADR-0031): a
+        # suppressed mass below the minimum is none, its rows counted in the kept cells
+        parts = np.array([float(t[i, j]) for i, j in big] + [float(n - sum(t[i, j]
+                                                                       for i, j in big))])
+        # over the stored count of the complete rows, against the table's rows
+        total = stored_count(n, df.height, policy)
+        stored = stored_partition(parts, total, policy)
+        cells = [[la[i], lb[j], safe_float(q / total, policy)]
+                 for (i, j), q in zip(big, stored[:-1]) if q > 0]
         cells.sort(key=lambda c: (c[0], c[1]))
-        return {"cells": cells, "suppressed": safe_float((n - kept) / n, policy)}
+        return {"cells": cells, "suppressed": safe_float(stored[-1] / total, policy)}
 
     @staticmethod
     def _as_map(v: Any) -> dict[str, float]:

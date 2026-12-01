@@ -1,0 +1,83 @@
+{
+  "dependencies": {
+    "numpy": "2.5.5",
+    "polars": "2.2.0",
+    "pyarrow": "26.0.1",
+    "pydantic": "2.14.4",
+    "scipy": "1.18.1"
+  },
+  "files": {
+    "0.3.0/constant-research.dfp": {
+      "engine": "0.3.0",
+      "left_out": [
+        "both",
+        "edge_empty",
+        "edge_filled",
+        "few_empty",
+        "few_filled"
+      ],
+      "policy": "research",
+      "sha256_without_them": "cfbf9f4407d552583fdf5223f37c085cbe1d99ef8d43e8d8372baf5266dc33c2"
+    },
+    "0.3.0/constant-standard.dfp": {
+      "engine": "0.3.0",
+      "left_out": [
+        "both",
+        "edge_empty",
+        "edge_filled",
+        "few_empty",
+        "few_filled"
+      ],
+      "policy": "standard",
+      "sha256_without_them": "7bdeff2c279e3aac81d929014331ce11dc7bcea68f75fdf1cb58052189e6f607"
+    },
+    "0.3.0/constant-strict.dfp": {
+      "engine": "0.3.0",
+      "left_out": [
+        "both",
+        "edge_empty",
+        "edge_filled",
+        "few_empty",
+        "few_filled"
+      ],
+      "policy": "strict",
+      "sha256_without_them": "5646ad63f20568a1f7ff437ccde4196b8c3822f1544fe05b8b866b6a7ca77629"
+    },
+    "0.3.1/constant-research.dfp": {
+      "engine": "0.3.1",
+      "left_out": [
+        "both",
+        "edge_empty",
+        "edge_filled",
+        "few_empty",
+        "few_filled"
+      ],
+      "policy": "research",
+      "sha256_without_them": "cfbf9f4407d552583fdf5223f37c085cbe1d99ef8d43e8d8372baf5266dc33c2"
+    },
+    "0.3.1/constant-standard.dfp": {
+      "engine": "0.3.1",
+      "left_out": [
+        "both",
+        "edge_empty",
+        "edge_filled",
+        "few_empty"
+      ],
+      "policy": "standard",
+      "sha256_without_them": "699f73f7e488ba3512a0c29201c7e2ebc4d28e7787f89b9918b778d5be6d88a8"
+    },
+    "0.3.1/constant-strict.dfp": {
+      "engine": "0.3.1",
+      "left_out": [
+        "both",
+        "edge_empty",
+        "few_empty"
+      ],
+      "policy": "strict",
+      "sha256_without_them": "581a6b1762c417942db1c0b2b87c592d404319359370ba8ca90f7a47c1abd48b"
+    }
+  },
+  "platform": "Windows",
+  "rows": 200,
+  "seed": 1
+}

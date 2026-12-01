@@ -98,7 +98,14 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from ectype.fingerprint.disclosure import coarsen, resolve_policy
+from ectype.fingerprint.disclosure import (
+    allowed_strays,
+    coarsen,
+    count_minimum,
+    distinct_kept,
+    few,
+    resolve_policy,
+)
 from ectype.fingerprint.expressions import (
     MAX_LENGTH,
     Binary,
@@ -218,10 +225,14 @@ def _literal(value: Any) -> Node:
     return Unary("-", lit) if v < 0 else lit
 
 
-def _target(df: pl.DataFrame, col: ColumnSchema, max_values: int) -> _Target | None:
+def _target(df: pl.DataFrame, col: ColumnSchema, max_values: int,
+            policy: DisclosurePolicySpec | None = None) -> _Target | None:
     """``col`` as a candidate, or ``None`` when it cannot be the value of a function here: a
     datetime, more than ``max_values`` distinct values, fewer than two, or a column whose
-    stored form differs from its modeled one (numbers kept as strings)."""
+    stored form differs from its modeled one (numbers kept as strings). The distinct values
+    are counted with ``m - 1`` rows taken away (ADR-0031, R3 and R4): values of fewer than
+    ``m`` rows neither make a second value nor exceed the limit; they stay among the codes,
+    and a function gives them no row (fewer than ``m`` exceptions are none)."""
     s = df.get_column(col.name)
     dt = s.dtype
     if dt.is_numeric():
@@ -237,7 +248,8 @@ def _target(df: pl.DataFrame, col: ColumnSchema, max_values: int) -> _Target | N
     else:
         return None
     uniq = s.drop_nulls().unique().sort()
-    if not 2 <= uniq.len() <= max_values:
+    held = s.drop_nulls().unique_counts().to_numpy()      # no result column beside s
+    if not 2 <= distinct_kept(held, policy) <= max_values:
         return None
     values = uniq.to_list()
     null = s.is_null().to_numpy()
@@ -338,7 +350,8 @@ class _Detector:
         self.support = max(int(policy.min_category_support), 1)
         #: most exceptions any tier of the rule allows: candidates above it are dropped
         #: early; the rest are judged in :meth:`accept`
-        self.allowed = tolerance.dirty_limit(self.n)
+        # (and never fewer than m - 1: fewer rows than the minimum refuse nothing, ADR-0031)
+        self.allowed = max(tolerance.dirty_limit(self.n), allowed_strays(0, 0.0, policy))
         self.context = tolerance.Context(df, columns, policy)
         self.schemas = {c.name: c for c in columns if c.name in df.columns}
         #: modeled columns: features, and pseudonym columns (ADR-0010), whose values in
@@ -353,7 +366,7 @@ class _Detector:
         #: present and each row's index among them, which do not depend on the target
         self._keys: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray] | None] = {}
         self._fiscal: dict[tuple[str, int], np.ndarray] = {}
-        self._whole: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._whole: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
         self._rank: dict[str, np.ndarray] = {}
         self._order: dict[str, np.ndarray] = {}
         #: (column, base, family) -> fewest exceptions of a candidate that was refused, and
@@ -363,7 +376,10 @@ class _Detector:
     # -- bases --------------------------------------------------------------------------------
     def distinct(self, name: str) -> int:
         if name not in self._distinct:
-            self._distinct[name] = int(self.df.get_column(name).drop_nulls().n_unique())
+            # the distinct values with m - 1 rows taken away (ADR-0031, R3)
+            # (unique_counts: a bare series, whatever the column is called)
+            counts = self.df.get_column(name).drop_nulls().unique_counts()
+            self._distinct[name] = distinct_kept(counts.to_numpy(), self.policy)
         return self._distinct[name]
 
     def is_date(self, col: ColumnSchema) -> bool:
@@ -447,8 +463,8 @@ class _Detector:
         if not verdict.holds:
             self.refuse(target, base, family, exc, verdict)
             return None
-        return FunctionSpec(target.col.name, base, family, unparse(node), exc, self.n, detail,
-                            verdict)
+        return FunctionSpec(target.col.name, base, family, unparse(node), verdict.exceptions,
+                            self.n, detail, verdict)
 
     def refuse(self, target: _Target, base: str, family: str, exc: int,
                verdict: tolerance.Verdict | None = None) -> None:
@@ -461,7 +477,8 @@ class _Detector:
         if verdict.near_miss:
             key = (target.col.name, base, family)
             if key not in self.near or exc < self.near[key][0]:
-                self.near[key] = (exc, verdict.reason("do not follow the function"))
+                self.near[key] = (exc, verdict.reason("do not follow the function",
+                                                         self.policy))
 
     def near_misses(self, chosen: set[str]) -> list[dict[str, Any]]:
         return [{"column": column, "base": base, "family": family,
@@ -480,7 +497,9 @@ class _Detector:
               ) -> tuple[np.ndarray, np.ndarray] | None:
         """``(present, full)`` of a key array, computed once per ``key`` (see :meth:`table`):
         the distinct non-negative keys, and each row's index among them (-1 for none).
-        ``None`` when there is no key or more than ``MAX_KEYS``."""
+        ``None`` when there is no key or more than ``MAX_KEYS`` (counted with ``m - 1`` rows
+        taken away, ADR-0031 R4: a key of fewer than ``m`` rows is left out of the table as
+        a rare key is, and its rows are none for the function)."""
         if key not in self._keys:
             k = keys()
             valid = k >= 0
@@ -488,13 +507,20 @@ class _Detector:
                 self._keys[key] = None
             else:
                 present, index = np.unique(k[valid], return_inverse=True)
-                if present.size > MAX_KEYS:
+                if self._too_many_keys(index, present.size):
                     self._keys[key] = None
                 else:
                     full = np.full(k.size, -1, dtype=np.int64)
                     full[valid] = index
                     self._keys[key] = (present, full)
         return self._keys[key]
+
+    def _too_many_keys(self, index: np.ndarray, n_keys: int) -> bool:
+        """More than ``MAX_KEYS`` keys with ``m - 1`` rows taken away (ADR-0031, R4)."""
+        if n_keys <= MAX_KEYS:
+            return False
+        held = np.bincount(np.asarray(index).ravel(), minlength=n_keys)
+        return distinct_kept(held, self.policy) > MAX_KEYS
 
     def table(self, keys: np.ndarray | tuple[np.ndarray, np.ndarray] | None, target: _Target
               ) -> tuple[list[tuple[int, Any]], int] | None:
@@ -512,7 +538,7 @@ class _Detector:
             if not valid.any():
                 return None
             present, index = np.unique(keys[valid], return_inverse=True)
-            if present.size > MAX_KEYS:
+            if self._too_many_keys(index, present.size):
                 return None
             full = np.full(keys.size, -1, dtype=np.int64)
             full[valid] = index
@@ -602,16 +628,29 @@ class _Detector:
         if name not in self._whole:
             x = self.numbers(name)
             ok = np.isfinite(x)
-            if not ok.any() or np.any(x[ok] != np.rint(x[ok])) \
-                    or np.max(np.abs(x[ok])) >= 2**53:
+            # fewer than m values that are not whole (or too large to be), beside at least m
+            # that are, are none for the lookup (ADR-0031, R1): they have no residue
+            bad = np.zeros(x.size, dtype=bool)
+            bad[ok] = (x[ok] != np.rint(x[ok])) | (np.abs(x[ok]) >= 2**53)
+            if bad.any():
+                if not few(int(bad.sum()), self.policy) or few(int((ok & ~bad).sum()),
+                                                               self.policy):
+                    return None
+                ok = ok & ~bad
+            if not ok.any():
                 return None
             whole = np.where(ok, x, 0).astype(np.int64)
-            self._whole[name] = (ok, whole, np.unique(whole[ok]))
-        ok, whole, seen = self._whole[name]
+            seen, held = np.unique(whole[ok], return_counts=True)
+            self._whole[name] = (ok, whole, seen, held)
+        ok, whole, seen, held = self._whole[name]
+        n_seen = distinct_kept(held, self.policy)
         for p in PERIODS:
-            if seen.size < max(MIN_DISTINCT_BASE, MIN_CYCLES * p, MIN_BASE_PER_VALUE * p):
+            if n_seen < max(MIN_DISTINCT_BASE, MIN_CYCLES * p, MIN_BASE_PER_VALUE * p):
                 break
-            if int(np.min(np.bincount(seen % p, minlength=p))) < MIN_CYCLES:
+            # each residue at MIN_CYCLES base values, with m - 1 rows taken away (R3)
+            residue = seen % p
+            if min(distinct_kept(held[residue == j], self.policy) for j in range(p)) \
+                    < MIN_CYCLES:
                 continue                          # a residue seen at too few base values
             found = self.table(self.keyed(("mod", name, p),
                                           partial(_residues, ok, whole, p)), target)
@@ -648,9 +687,9 @@ class _Detector:
             return None                           # the value changes too often: not a step
         ends = np.r_[starts[1:], points.size]
         rows = np.add.reduceat(count, starts)
-        runs = [(int(best[s]), float(points[s]), float(points[e - 1]))
+        runs = [(int(best[s]), int(s), int(e))
                 for s, e, r in zip(starts, ends, rows) if r >= self.support]
-        segments: list[tuple[int, float, float]] = []
+        segments: list[tuple[int, int, int]] = []
         for code, lo, hi in runs:
             if segments and segments[-1][0] == code:
                 segments[-1] = (code, segments[-1][1], hi)
@@ -658,9 +697,29 @@ class _Detector:
                 segments.append((code, lo, hi))
         if not 2 <= len(segments) <= MAX_SEGMENTS or not self.evident(name, len(segments)):
             return None
+        # the gap between two segments runs from the m-th largest base value of the lower
+        # segment's rows to the m-th smallest of the upper one's (ADR-0031, fourth form): the
+        # m - 1 most extreme rows of a segment toward its neighbour decide no breakpoint; if
+        # they fall on the other side of it they break the function, as fewer than m rows
+        # that the rule counts as none
+        m = count_minimum(self.policy)
+
+        def inner(a: int, b: int, from_top: bool) -> float:
+            idx = range(b - 1, a - 1, -1) if from_top else range(a, b)
+            seen = 0
+            for i in idx:
+                seen += int(count[i])
+                if seen >= m:
+                    return float(points[i])
+            return float(points[a if from_top else b - 1])
+
         args: list[Node] = [Column(name), _literal(target.values[segments[0][0]])]
-        for (_, _, below), (code, above, _) in zip(segments, segments[1:]):
-            args += [_literal(_round_cut(below, above)), _literal(target.values[code])]
+        for (_, a0, b0), (code, a1, b1) in zip(segments, segments[1:]):
+            below, above = inner(a0, b0, True), inner(a1, b1, False)
+            # under a minimum of 1 (``research``) the released cut, bit for bit
+            cut = (_round_cut(below, above) if m <= 1
+                   else _round_cut_centred(below, max(above, below)))
+            args += [_literal(cut), _literal(target.values[code])]
         return self.accept(Call("step", tuple(args)), target, name, "step",
                            {"segments": len(segments)})
 
@@ -679,6 +738,26 @@ def _round_cut(below: float, above: float) -> float:
         if below < c <= above:
             return float(c)
     return above
+
+
+def _round_cut_centred(below: float, above: float) -> float:
+    """Like :func:`_round_cut`, but among the multiples of the largest power of ten in the gap
+    the one nearest its middle (the smaller on a tie): the gap between two segments' m-th most
+    extreme values (ADR-0031) is wider than the one between their extremes, and its smallest
+    round number would lean to the lower segment."""
+    c0 = _round_cut(below, above)
+    if not below < above:
+        return c0
+    top = int(math.ceil(math.log10(max(abs(below), abs(above), 1.0)))) + 1
+    for e in range(top, -13, -1):
+        p = 10.0 ** e
+        lo = math.floor(below / p) + 1
+        hi = math.floor(above / p)
+        if lo <= hi:
+            mid = (below + above) / 2.0
+            k = min(range(lo, hi + 1), key=lambda j: (abs(j * p - mid), j))
+            return float(round(k * p, max(-e, 0)))
+    return c0
 
 
 def detect_functions(df: pl.DataFrame, columns: Sequence[ColumnSchema],
@@ -701,7 +780,7 @@ def detect_functions(df: pl.DataFrame, columns: Sequence[ColumnSchema],
     dates = [c for c in det.usable if det.is_date(c)]
     numbers = [c for c in det.usable if det.is_number(c)
                and det.distinct(c.name) >= MIN_DISTINCT_BASE]
-    targets = [t for t in (_target(df, c, max(MAX_SEGMENTS, MAX_KEYS)) for c in det.usable
+    targets = [t for t in (_target(df, c, max(MAX_SEGMENTS, MAX_KEYS), pol) for c in det.usable
                            if c.logical_type != LogicalType.DATETIME) if t is not None]
     candidates: dict[str, list[FunctionSpec]] = {}
     pairs = 0

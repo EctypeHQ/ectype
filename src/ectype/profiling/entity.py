@@ -123,7 +123,15 @@ import polars as pl
 
 from ectype.errors import FingerprintError, ProfilingError
 from ectype.fingerprint.core import ArrayStore
-from ectype.fingerprint.disclosure import OTHER, coarsen, resolve_policy
+from ectype.fingerprint.disclosure import (
+    OTHER,
+    coarsen,
+    count_minimum,
+    distinct_kept,
+    resolve_policy,
+    stored_count,
+    stored_rate,
+)
 from ectype.fingerprint.schema import (
     ColumnSchema,
     DisclosurePolicySpec,
@@ -658,16 +666,20 @@ def check_tables(tables: Sequence[EntityTable], source: pl.DataFrame,
     pol = resolve_policy(policy)
     out: list[dict[str, Any]] = []
 
+    def share(hits: np.ndarray, rows: int) -> float:
+        # a stored count over the table's rows (ADR-0031)
+        return stored_count(int(hits.sum()), rows, pol) / rows if rows else 0.0
+
     def rates(df: pl.DataFrame, t: EntityTable) -> tuple[float, float]:
         keys = t._lab(df.get_column(t.key))
         idx = t.index(keys)
         have = idx != -2
-        found = float(np.mean(idx[have] >= 0)) if have.any() else 0.0
+        found = share(idx[have] >= 0, int(have.sum())) if have.any() else 0.0
         if t.anchor is None or t.anchor.column not in df.columns:
             return found, 0.0
         off = t.disagreeing(df)
         inside = idx >= 0
-        return found, float(np.mean(off[inside])) if inside.any() else 0.0
+        return found, share(off[inside], int(inside.sum())) if inside.any() else 0.0
 
     for t in tables:
         if t.key not in source.columns or t.key not in sample.columns:
@@ -905,11 +917,17 @@ class _Edge:
 
     def record(self, policy: DisclosurePolicySpec) -> dict[str, Any]:
         rate = self.exceptions / max(self.rows, 1)
+        shuffled = self.shuffled / max(self.rows, 1)
+        if count_minimum(policy) > 1:
+            # shares of the stored counts of the rows, as the column notes quote them
+            # (ADR-0031, R6: the exact exceptions moved the stored rate by one row)
+            rate = stored_rate(rate, max(self.rows, 1), policy)
+            shuffled = stored_rate(shuffled, max(self.rows, 1), policy)
         return {"attribute": self.attribute,
                 "exception_rate": coarsen(rate, policy) if self.exceptions else 0.0,
                 **({"tolerance": self.verdict.tier} if self.verdict is not None else {}),
                 "consistent_keys": coarsen(self.consistent, policy),
-                "shuffled_exception_rate": coarsen(self.shuffled / max(self.rows, 1), policy),
+                "shuffled_exception_rate": coarsen(shuffled, policy),
                 "declared": self.declared}
 
 
@@ -988,6 +1006,15 @@ class _Detector:
             self._counts[name] = np.bincount(c.codes[c.codes >= 0], minlength=c.n_values)
         return self._counts[name]
 
+    def levels(self, name: str) -> int:
+        """The number of distinct values of a column that the choices of keys and anchors
+        read: under a minimum above 1 the values left with ``m - 1`` rows taken away, the
+        rarest first (ADR-0031, R4: a value of fewer rows chooses nothing); under ``research``
+        every value, as before."""
+        if count_minimum(self.policy) <= 1:
+            return self.coded(name).n_values
+        return distinct_kept(self.counts(name), self.policy)
+
     def _unusable(self, name: str) -> str:
         if name in self.excluded:
             return ("it takes part in another structure (a sum, a transform or ordering, a "
@@ -1033,13 +1060,25 @@ class _Detector:
 
     def keys_per_value(self, key: str, attribute: str) -> float:
         """How many distinct values of ``key`` share the value of ``attribute`` that a row
-        holds, on average over the rows with a key (an empty attribute cell is one value)."""
+        holds, on average over the rows with a key (an empty attribute cell is one value).
+        Under a minimum above 1 a (value, key) pair counts only when at least ``m`` rows hold
+        it, and only the rows of such pairs are averaged (ADR-0031, R2: a pair of fewer rows
+        chooses no anchor)."""
         k, a = self.coded(key), self.coded(attribute)
         has = k.codes >= 0
         if not has.any():
             return math.inf
         kk = k.codes[has].astype(np.int64)
         vv = a.codes[has].astype(np.int64) + 1                  # 0: empty
+        m = count_minimum(self.policy)
+        if m > 1:
+            code = vv * np.int64(k.n_values + 1) + kk
+            pairs, inverse, held = np.unique(code, return_inverse=True, return_counts=True)
+            kept = held >= m
+            per_value = np.bincount(pairs[kept] // np.int64(k.n_values + 1),
+                                    minlength=a.n_values + 1)
+            rows = kept[inverse.reshape(-1)]
+            return float(per_value[vv[rows]].mean()) if rows.any() else math.inf
         pairs = np.unique(vv * np.int64(k.n_values + 1) + kk)
         per_value = np.bincount(pairs // np.int64(k.n_values + 1), minlength=a.n_values + 1)
         return float(per_value[vv].mean())
@@ -1102,6 +1141,12 @@ class _Detector:
         served = int(held[keep & (held >= self.support)].sum())
         stray = np.maximum(1, np.floor(MAX_EXCEPTIONS * per_key[keep]))
         consistent = float(np.mean((per_key[keep] - held[keep]) <= stray)) if keep.any() else 1.0
+        if count_minimum(self.policy) > 1 and keep.any():
+            # the inconsistent keys are a count: fewer than the minimum are none, and the share
+            # is formed, stored and decided from the stored count (ADR-0031, decisions F and F2)
+            n_keep = int(keep.sum())
+            bad = int(((per_key[keep] - held[keep]) > stray).sum())
+            consistent = 1.0 - stored_count(bad, n_keep, self.policy) / n_keep
         if declared:
             return _Edge(key, attribute, rows, exc, 0, kept_keys, coverage, True, served,
                          consistent)
@@ -1114,15 +1159,23 @@ class _Detector:
             {"consistent_keys": float(coarsen(consistent, self.policy))}))
         if not verdict.holds:
             if verdict.near_miss:
-                self.near[key, attribute] = exc / max(rows, 1)
-            return verdict.reason("hold another value than most rows of their key")
+                near = exc / max(rows, 1)
+                if count_minimum(self.policy) > 1:   # (the stored count's share, R6)
+                    near = stored_rate(near, max(rows, 1), self.policy)
+                self.near[key, attribute] = near
+            return verdict.reason("hold another value than most rows of their key",
+                                  self.policy)
         rng = stream(self.seed, "entity", "shuffle", key, attribute)
         shuffled = _exceptions(kk, rng.permutation(vv), k.n_values, n_vals)
         if shuffled < MIN_EVIDENCE_ROWS or exc > MAX_EVIDENCE_RATIO * shuffled:
             return (f"the attribute is nearly constant: unrelated to the key it would break "
                     f"the function in {shuffled} rows only")
-        return _Edge(key, attribute, rows, exc, shuffled, kept_keys, coverage, False, served,
-                     consistent, verdict)
+        # the stored exceptions are the verdict's: fewer than the minimum are none (ADR-0031),
+        # and so are the keys they make inconsistent
+        if verdict.exceptions == 0:
+            consistent = 1.0
+        return _Edge(key, attribute, rows, verdict.exceptions, shuffled, kept_keys, coverage,
+                     False, served, consistent, verdict)
 
     # -- tables -------------------------------------------------------------------------------
     def rest(self, attr: _Attribute, a: _Coded, open_rows: np.ndarray) -> None:
@@ -1225,8 +1278,11 @@ class _Detector:
                 return _STATE_NONE, None
             vals, cnt = np.unique(a.codes[empty_rows] + 1, return_counts=True)
             top = int(np.argmax(cnt))
-            if cnt[top] < self.support or \
-                    n_empty - cnt[top] > tolerance.stray_limit(n_empty):
+            # (fewer than m other rows refuse nothing: ADR-0031, R1; the value holds the
+            # support, which is at least m, by the line above)
+            allowed = max(tolerance.stray_limit(n_empty),
+                          count_minimum(self.policy) - 1)
+            if cnt[top] < self.support or n_empty - cnt[top] > allowed:
                 return _STATE_NONE, None
             if vals[top] == 0:
                 return _STATE_NULL, None
@@ -1341,13 +1397,13 @@ def plan_entities(df: pl.DataFrame, columns: Sequence[ColumnSchema],
             continue
         shared = [x for (key, x) in accepted if key == a and (b, x) in accepted]
         score_a = (sum(accepted[a, x].served for x in shared), ab.served,
-                   -det.coded(a).n_values)
+                   -det.levels(a))
         score_b = (sum(accepted[b, x].served for x in shared), ba.served,
-                   -det.coded(b).n_values)
+                   -det.levels(b))
         lost.add((b, a) if score_a >= score_b else (a, b))
     edges = [e for e in edges if (e.key, e.attribute) not in lost]
     # one key per attribute: the key whose table gets the most rows right; no cycles
-    edges.sort(key=lambda e: (not e.declared, -e.served, det.coded(e.key).n_values,
+    edges.sort(key=lambda e: (not e.declared, -e.served, det.levels(e.key),
                               det.order[e.key], det.order[e.attribute]))
     parent: dict[str, _Edge] = {}
 
@@ -1379,10 +1435,10 @@ def plan_entities(df: pl.DataFrame, columns: Sequence[ColumnSchema],
     for r in sorted({root(a) for a in parent}, key=lambda name: det.order[name]):
         cands = [accepted[r, a] for a in parent
                  if root(a) == r and (r, a) in accepted]
-        coarse = [e for e in cands if det.coded(e.attribute).n_values <= ANCHOR_MAX_LEVELS]
+        coarse = [e for e in cands if det.levels(e.attribute) <= ANCHOR_MAX_LEVELS]
         if coarse:
             # a column of few values: what the joint model holds best (the rule of ADR-0013)
-            anchors[r] = max(coarse, key=lambda e: (det.coded(e.attribute).n_values,
+            anchors[r] = max(coarse, key=lambda e: (det.levels(e.attribute),
                                                     -det.order[e.attribute]))
             continue
         # none: with the chain copula a column of up to ``anchor_levels`` values may anchor
@@ -1393,10 +1449,10 @@ def plan_entities(df: pl.DataFrame, columns: Sequence[ColumnSchema],
         # as before ADR-0023, where a declared attribute became the anchor only with at most
         # ANCHOR_MAX_LEVELS values)
         fine = [e for e in cands if not e.declared
-                and det.coded(e.attribute).n_values <= int(anchor_levels)]
+                and det.levels(e.attribute) <= int(anchor_levels)]
         if fine:
             anchors[r] = min(fine, key=lambda e: (det.keys_per_value(r, e.attribute),
-                                                  -det.coded(e.attribute).n_values,
+                                                  -det.levels(e.attribute),
                                                   det.order[e.attribute]))
     followed = {e.attribute for e in anchors.values()}
     by_key: dict[str, list[_Edge]] = {}

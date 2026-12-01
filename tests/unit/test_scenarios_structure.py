@@ -431,10 +431,34 @@ def test_identity_target_cannot_be_mutated_directly(fp_orders, kwargs):
 
 
 def test_mutating_an_identity_input_recomputes_the_target(fp_orders):
+    from ectype.fingerprint.targets import evaluate_target
+    from ectype.profiling.reference import model_view
+    from ectype.scenarios.mutate import sample_seed
+
     r = mutate(fp_orders, mean_multiplier={"price": 1.2}, n_sample=N_SAMPLE)
     assert r.checks["mean_multiplier[price]"]["within_tolerance"]
+    # (restated as ruled, review item 13: the property is that an identity mutation moves
+    # nothing that passed.) Under rank-only values (ADR-0031) the tolerance of a spread target
+    # is tighter (0.0578 against 0.069 before), so a model error that passed before fails on
+    # the parent's own sample: the total's standard deviation about 4% high, because the
+    # source's qty and price correlate at -0.038 by chance and the model at -0.004. The base
+    # is pinned: exactly that target fails on it, so a new base failure is noticed, and so is
+    # its disappearance.
+    cols = {c.name: c for c in fp_orders.manifest.columns}
+    pol = fp_orders.manifest.disclosure_policy
+    seed = sample_seed(0)
+    base = model_view(Generator(fp_orders).generate(N_SAMPLE, seed=seed), fp_orders.manifest)
+    new = model_view(Generator(r.fingerprint).generate(N_SAMPLE, seed=seed),
+                     r.fingerprint.manifest)
+    at_base = {t.id: evaluate_target(t, base, cols, pol) for t in fp_orders.calibration.targets}
+    assert {i for i, (_, ok) in at_base.items() if not ok} == {"univariate.mean_std:total"}
+    # no collateral among the targets that pass at base, other than the ones expected to move
+    assert [c["id"] for c in r.collateral if not c["expected"]] == []
+    # the computed column moves with its input, beyond its tolerance
     assert "univariate.mean_std:total" in r.expected_to_move
-    assert any(c["id"] == "univariate.mean_std:total" and c["expected"] for c in r.collateral)
+    t = {x.id: x for x in fp_orders.calibration.targets}["univariate.mean_std:total"]
+    d_new, ok_new = evaluate_target(t, new, cols, pol)
+    assert not ok_new and d_new > float(t.tolerance)
     assert any("total: computed as total = " in n and "it moves with 'price'" in n
                for n in r.notes)
     out = Generator(r.fingerprint).generate(3000, seed=2)

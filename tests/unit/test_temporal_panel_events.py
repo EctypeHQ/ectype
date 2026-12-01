@@ -230,10 +230,36 @@ def test_transition_backoff_to_marginal() -> None:
     marg = np.array([0.5, 0.4, 0.1])
     p, cnt = transition_matrix([seq], 3, marg, rare_cell_min=5)
     assert cnt[0, 2] == 1
-    # row 0: the rare 0->2 cell is backed off; row 2 (one transition) becomes the marginal
-    assert p[0, 2] > 0 and p[0, 1] == pytest.approx(50 / 51)
+    # row 0: the rare 0->2 cell is below the minimum and so is the row's whole remainder: it
+    # is dropped (ADR-0031), as if no transition went there; row 2 (one transition) becomes
+    # the marginal
+    assert p[0, 2] == 0.0 and p[0, 1] == 1.0
     assert np.allclose(p[2], marg)
     assert np.allclose(p.sum(axis=1), 1.0)
+
+
+@pytest.mark.parametrize("rare", [5, 10, 20])
+def test_transition_remainder_below_the_minimum_leaves_no_trace(rare: int) -> None:
+    """Protocol 0.4-F1: transitions out of a state into cells below the minimum are dropped
+    while they are fewer than the minimum together; from the minimum they are spread over the
+    suppressed cells by the marginal, whichever cell holds them."""
+    marg = np.array([0.4, 0.3, 0.1, 0.1, 0.1])
+
+    def row0(plant: tuple[int, ...]) -> np.ndarray:
+        seq = [0, 1] * 60
+        for state, c in zip((2, 3, 4), plant):
+            seq += [0, state] * c
+        return transition_matrix([np.array(seq)], 5, marg, rare)[0][0]
+
+    none = row0(())
+    for plant in [(1,), (rare - 1,), (1, 1, 1), (rare // 2, rare // 2 - 1)]:
+        np.testing.assert_array_equal(row0(plant), none, err_msg=str(plant))
+    for total in (rare, rare + 2):
+        parts = (total - 2 * (total // 3), total // 3, total // 3)     # each below rare
+        a, b = row0(parts), row0(parts[::-1])
+        np.testing.assert_allclose(a, b)
+        # the remainder, the rows' own, over every suppressed cell (0 -> 0 included)
+        assert a[[0, 2, 3, 4]].sum() == pytest.approx(total / (60 + total))
 
 
 def test_process_simulation_deterministic() -> None:

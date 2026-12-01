@@ -184,7 +184,7 @@ def test_empirical_unbounded_and_known_bounds():
     m = EmpiricalMarginal.fit(x, column=CONT, policy=STD, rng=None)
     assert m.lower_bound == -math.inf and m.upper_bound == math.inf
     assert m.ppf(np.array([1e-12]))[0] < m.quantiles[0]
-    col = CONT.model_copy(update={"min_value": -10.0, "max_value": 10.0})
+    col = CONT.model_copy(update={"min_value": -10.0, "max_value": 10.0, "overridden": True})
     mb = EmpiricalMarginal.fit(x, column=col, policy=STD, rng=None)
     q = mb.ppf(np.array([1e-12, 1 - 1e-12]))
     assert q[0] >= -10.0 and q[1] <= 10.0
@@ -237,7 +237,11 @@ def test_categorical_pools_rare_labels():
     m = fit_categorical(labels, col, STD)
     assert m.labels.tolist() == ["a", "b", "c", OTHER]
     assert m.has_other
-    assert np.allclose(m.probs, [0.5, 0.25, 0.13, 0.12])
+    # the counts as a partition of the stored count of filled rows, in multiples of the
+    # minimum (ADR-0031): 4 empty cells are fewer than the minimum, so the 100 filled rows are
+    # stored as all 104; 50, 25, 13 and 12 become 54, 30, 10 and 10 (the largest part holds
+    # the remainder of 104 modulo 10)
+    assert np.allclose(m.probs, np.array([54, 30, 10, 10]) / 104, atol=1e-6)
     codes = category_codes(labels.drop_nulls(), m.labels)
     assert set(np.unique(codes)) == {0.0, 1.0, 2.0, 3.0}
     m2 = roundtrip(m)
@@ -262,12 +266,19 @@ def test_categorical_never_stores_rare_label():
 
 
 def test_boolean_codes_match_values_convention():
+    """Four filled rows (3 True, 1 False): under ``standard`` neither level holds the minimum
+    (10), so the Boolean is stored as equal shares, 0.5 / 0.5, whatever the split, and no level
+    is counted as withheld (``n_pooled`` 0): the release review's decision on cee3623 (ADR-0031, R1
+    with its support side). Under ``research`` (minimum 1) the released 0.3.0 expectation is
+    kept: the exact shares, nothing pooled."""
     s = pl.Series("b", [True, False, True, True, None])
     col = ColumnSchema(name="b", logical_type=LogicalType.BOOLEAN, physical_dtype="Boolean")
     m = fit_categorical(s, col, STD)
     assert m.labels.tolist() == ["False", "True"]
-    # both levels are below min support (10): stored as if each had 10 rows
-    assert np.allclose(m.probs, [0.5, 0.5]) and m.n_pooled == 2
+    assert np.allclose(m.probs, [0.5, 0.5]) and m.n_pooled == 0
+    r = fit_categorical(s, col, resolve_policy("research"))
+    assert r.labels.tolist() == ["False", "True"]
+    assert np.allclose(r.probs, [0.25, 0.75]) and r.n_pooled == 0
     big = fit_categorical(pl.Series("b", [True, False, True, True] * 10), col, STD)
     assert np.allclose(big.probs, [0.25, 0.75]) and big.n_pooled == 0
     codes = category_codes(s, m.labels)
@@ -292,9 +303,13 @@ def test_categorical_labels_follow_canonical_rule():
 
 
 def test_categorical_fit_from_codes():
-    x = np.r_[np.zeros(60), np.ones(30), np.full(3, 2.0)]
+    x = np.r_[np.zeros(60), np.ones(30), np.full(3, 2.0), np.full(4, 3.0), np.full(5, 4.0)]
     m = CategoricalMarginal.fit(x, column=None, policy=STD, rng=None)
     assert m.labels.tolist() == ["0", "1", OTHER]
+    # a pool below the minimum is not stored (ADR-0031)
+    small = CategoricalMarginal.fit(np.r_[np.zeros(60), np.ones(30), np.full(3, 2.0)],
+                                    column=None, policy=STD, rng=None)
+    assert small.labels.tolist() == ["0", "1"]
 
 
 # -- fit_marginal plumbing ------------------------------------------------------------------
@@ -323,7 +338,10 @@ def test_fit_marginal_beta_only_when_bounded_and_small_n_fallback():
     m, d = fit_marginal(np.array([1.0, 2.0, 3.5]), CONT, STD, stream(1, "s"))
     assert m.kind == "summary" and "fallback" in d["reason"]  # too few rows for a grid
     m, d = fit_marginal(np.array([1.0, 2.0, 2.0, 3.0] * 5), DISC, STD, stream(1, "s"))
-    assert m.kind == "summary"          # merging 1 and 3 into 2 would leave a constant
+    # by rank only every value is 2 (ADR-0031): the finite support of the single value 2, which
+    # generates the constant the summary of 1 and 3 merged into 2 generated before
+    assert m.kind == "discrete_empirical" and m.values.tolist() == [2.0]
+    assert np.all(m.sample(1000, stream(1, "g")) == 2.0)
 
 
 def test_fit_marginal_deterministic():
@@ -425,7 +443,9 @@ def test_detect_granularity_ignores_a_few_exceptions_only():
     many = np.r_[x, r.integers(1, 10**6, 200).astype(float)]        # 200 rows are no exception
     assert detect_granularity(many, min_support=10) == (1.0, 0)
     few = np.r_[r.integers(1, 10**4, 300) * 100.0, [1233.0, 77.0, 5551.0, 901.0]]
-    assert detect_granularity(few, min_support=10) == (1.0, 0)      # more than 1% of the rows
+    # 4 rows are more than 1% of 304, and fewer than the minimum: they decide nothing
+    # (ADR-0031; before, more than 1% of the rows off the step removed it)
+    assert detect_granularity(few, min_support=10) == (100.0, 0)
 
 
 def test_mixed_is_an_exact_distribution_on_the_lattice():

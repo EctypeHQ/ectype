@@ -14,7 +14,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from ectype.fingerprint.disclosure import resolve_policy
+from ectype.fingerprint.disclosure import resolve_policy, stored_rate
 from ectype.fingerprint.schema import SuggestedConstraint
 from ectype.profiler import Profiler
 from ectype.profiling import entity, functional, structure, sums, tolerance
@@ -111,15 +111,16 @@ def test_verdict_reasons_and_records():
 
 
 def test_notes_say_the_rate_the_tier_and_what_generation_does():
-    stray = tolerance.note(judge(3, 1000), STANDARD, breaks="break the sum")
-    assert stray == "0.30% of 1000 source rows break the sum (stray rows); they are not reproduced"
+    # the share is a stored count over the rows (ADR-0031) and the rows are not quoted: 3 of
+    # 1,000 is none, 12 is stored as 10 and 40 as 40
+    assert tolerance.note(judge(3, 1000), STANDARD, breaks="break the sum") == ""
     isolated = tolerance.note(judge(12, 1000, lambda: Isolation(True)), STANDARD,
                               breaks="are out of order", reproduced=True)
-    assert isolated == ("1.20% of 1000 source rows are out of order (isolated dirty rows); "
+    assert isolated == ("1.00% of the source rows are out of order (isolated dirty rows); "
                         "about that share is reproduced")
     assert tolerance.note(judge(0, 1000), STANDARD, breaks="break it") == ""
     declared = tolerance.note(Verdict("declared", 40, 1000), STANDARD, breaks="break it")
-    assert declared == "4.00% of 1000 source rows break it; they are not reproduced"
+    assert declared == "4.00% of the source rows break it; they are not reproduced"
 
 
 def _mask(n: int, rows: np.ndarray) -> np.ndarray:
@@ -348,7 +349,8 @@ def test_computed_column_of_a_date(rate, pattern):
         assert rec["exception_rate"] == pytest.approx(rate, abs=2e-4)
         assert rec["tolerance"] == ("exact" if rate == 0 else "stray" if rate <= STRAY
                                     else "isolated")
-        assert (f"{rate:.2%}" in found["yr"].note(STANDARD)) is (rate > 0)
+        shown = stored_rate(rate, N, STANDARD)              # a stored count (ADR-0031)
+        assert (f"{shown:.2%}" in found["yr"].note(STANDARD)) is (rate > 0)
     elif rate <= tolerance.NEAR_MISS:
         [miss] = [r for r in diag["not_selected"] if r["column"] == "yr"]
         assert ("not isolated" in miss["reason"]) is (rate <= DIRTY)
@@ -402,7 +404,7 @@ def test_ordering(rate, pattern):
         if rate > 0:
             assert rec["violation_rate"] == pytest.approx(rate, abs=2e-4)
             assert rec["tolerance"] == ("stray" if rate <= STRAY else "isolated")
-            assert f"{rate:.2%}" in plan.notes["end"]
+            assert f"{stored_rate(rate, N, STANDARD):.2%}" in plan.notes["end"]
             assert "about that share is reproduced" in plan.notes["end"]
     elif rate <= DIRTY:
         [miss] = [r for r in plan.diagnostics["not_selected"]

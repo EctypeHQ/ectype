@@ -85,15 +85,25 @@ def test_planted_rules_recovered_with_high_confidence(planted_result):
     assert by["start <= end"].family == "ordering"
     assert by["abs(total - qty * price) <= 0.01"].family == "identity"
     fds = [s for s in sugg if s.family == "fd"]
-    assert any(s.evidence["description"] == "city -> region" and s.confidence_label == "high"
-               for s in fds)
+    assert any(s.evidence["description"].startswith("city -> region")
+               and s.confidence_label == "high" for s in fds)
 
 
 def test_no_unplanted_relations_between_noise_columns(planted_result):
-    _, _, sugg, _ = planted_result
+    df, _, sugg, _ = planted_result
     noise = {"n1", "n2", "n3"}
     for s in sugg:
         refs = {c for c in noise if c in s.expression}
+        # a noise column (a standard normal) below a positive one (price from 1.38) on all but
+        # a few of 20,000 rows: fewer than the minimum, so the ordering holds as the rule reads
+        # it (ADR-0031), and its text says "all but fewer than 10"
+        parts = s.expression.split(" ")
+        if refs and s.family == "ordering" and len(parts) == 3 and parts[1] in ("<", "<="):
+            a, b = df[parts[0]], df[parts[2]]
+            broken = int(((a >= b) if parts[1] == "<" else (a > b)).sum())
+            assert broken < 10, (s.expression, broken)
+            assert "all but fewer than 10" in s.evidence["description"]
+            continue
         assert not refs, s.expression
 
 
@@ -117,8 +127,10 @@ def test_every_expression_type_checks_and_holds(planted_result):
     for s in sugg:
         check(s.expression, schema)
         if s.violations == 0:
+            # stored violations are a stored count (ADR-0031): none means fewer than the
+            # policy minimum
             res = evaluate(s.expression, df)
-            assert not (res == False).any(), s.expression  # noqa: E712
+            assert int((res == False).sum()) < 10, s.expression  # noqa: E712
 
 
 def test_fd_and_unique_store_no_mapping(planted_result):
@@ -284,3 +296,25 @@ def profile_policy():
     from ectype.fingerprint.disclosure import resolve_policy
 
     return resolve_policy("standard")
+
+
+@pytest.mark.parametrize("policy,broken,kept", [
+    ("standard", 9, True), ("strict", 19, True), ("standard", 12, False),
+    ("research", 5, False), ("research", 4, True)])
+def test_beyond_budget_look_lets_fewer_than_the_minimum_break_an_ordering(policy, broken, kept):
+    """The vectorised look beyond the budget (ADR-0031, third form): fewer rows than the
+    minimum that break an ordering are none, so they do not rule the pair out before the full
+    check; from the minimum on, the look's soft allowance applies as before (research: as
+    before at every count)."""
+    import ectype.profiling.constraints as C
+    from ectype.fingerprint.disclosure import resolve_policy
+
+    r = np.random.default_rng(5)
+    n = 2000                                      # the look's sample is every row
+    lo = r.gamma(2.0, 10.0, n).round(1)
+    hi = (lo + r.gamma(1.0, 5.0, n) + 0.1).round(1)
+    hi[:broken] = lo[:broken] - 1.0
+    df = pl.DataFrame({"low": lo, "high": hi})
+    pol = resolve_policy(policy)
+    ctx = C._prepare(df, profile_structure(df, policy=pol), pol, 0)
+    assert (C._orderings_that_may_hold(ctx, [("low", "high")], 0) == [("low", "high")]) is kept

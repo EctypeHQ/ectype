@@ -150,17 +150,57 @@ empirical evidence, not proof.
 
 ## The reproducibility contract
 
-Output is byte-identical when all of these are the same:
+**Generating from a fingerprint.** On one platform, output was byte-identical in every run we
+measured when all of these were the same:
 
-- the fingerprint, by content hash (`fp.content_hash()`, which ignores the creation timestamp),
+- the fingerprint, by content hash (`fp.content_hash()`, which ignores the creation timestamp;
+  [File format](16-file-format.md#identity) says what it covers),
 - the seed,
 - the chunk size,
 - the engine version,
-- the dependency versions (NumPy, SciPy, Polars, PyArrow, Pydantic).
+- the dependency versions (NumPy, SciPy, Polars, PyArrow, Pydantic),
+- the number of threads (`POLARS_MAX_THREADS` and the thread settings of the linear-algebra
+  libraries, such as `OMP_NUM_THREADS`).
 
 The number of worker processes does not matter: parallel generation writes the same file as
 sequential generation (see [Generating](05-generating.md#parallel-generation)). The chunk size
-does matter, because random streams are keyed per chunk.
+does matter, because random streams are keyed per chunk. The number of threads can matter: on
+Linux, with Polars and the linear-algebra libraries set together to 1, 3, 8 and 20 threads, 5
+of 7 test fingerprints (the default chain copula among them) generated identical rows at every
+count, and with the forest and Gaussian copulas one or two decimal columns differed between
+some counts; at each count the rows repeated exactly. On one development table (7,524 rows,
+`research`), the default chain copula generated from one file at 3 and at 8 threads gave, for
+one of three seeds, two cells of 7,524 rows x 153 columns that differed by 1.0e-09, one in
+each of two decimal columns; at each count the rows repeated exactly. Keep the thread settings
+fixed when you need byte-identical output.
+
+Across platforms the rows agree up to the last digits of some decimal columns: on Windows and
+Linux with equal dependency versions, 21 of 27 test fingerprints generated identical rows; with
+the chain, forest and Gaussian-mixture copulas (the chain copula is the default), two decimal
+columns differed in 2 to 8 of 200 cells, by at most 7.1e-14. Compare files byte for byte only
+when they were generated on the same platform. Across Python versions, the rows we generated
+were identical on Python 3.11 (NumPy 2.4.6, SciPy 1.17.1), 3.12 and 3.13 (NumPy 2.5.5, SciPy
+1.18.1), measured on one table under `research` with 0.3.0, 0.3.1 and this version.
+
+**Fitting a table twice.** A fit records the versions of the libraries it ran with
+(`provenance.dependencies` in the manifest), and the content hash covers them: fits of one
+table with NumPy 2.4.6 and SciPy 1.17.1 and with NumPy 2.5.5 and SciPy 1.18.1 have different
+content hashes while every stored array is equal. A validation report of the same rows can
+differ between those versions in the last digits of a distance (three distances, by about
+1e-16; no verdict changed). A fit can also depend on the number of threads. Each of the 30
+development tables was fitted under each of the three policies (90 pairs of a table and a
+policy) four times at 3 threads and four times at 8, with Polars and the linear-algebra
+libraries set together: in 82 pairs every fit and every generated sample was the same at both
+counts, in 7 pairs (on five tables) a fit stored other content at 8 threads than at 3, and in
+the remaining pair only a generated sample differed (see "Generating from a fingerprint"). In
+none of the 7 did a choice differ (column types, encodings, model families, rules). On the
+`standard` and `strict` pairs, read member by member, the differences are fitted numbers of
+the default joint model (by 0.0097 to 1.29 in its grid where compared) and, on one table, the
+shape of its tree (7 of about 17,500 leaves). Each fit repeated exactly at
+its own thread count, and version 0.3.1 does the same on the pairs compared. Keep the thread
+settings fixed when you need the same fingerprint. Versions 0.3.0 and 0.3.1 could store a few values differently on two fits of
+the same table, where counts of text values tie and in a few grouped means; this version
+repairs the cases that were found.
 
 Outside that boundary, for example after a NumPy upgrade, only statistical equivalence is
 promised, and the validator is how you check it. Every generation run records a manifest with
@@ -197,7 +237,8 @@ behaviour.
 Two consequences:
 
 - **Pooled categories appear in output.** Labels rarer than the policy's minimum support are
-  stored only as `__other__`, so generated data contains the literal label `__other__`. For a
+  stored only as `__other__`, so generated data can contain the literal label `__other__`
+  (it is generated as any stored label is; see [Privacy](12-privacy.md)). For a
   categorical column whose dtype cannot hold that string (for example integer codes), pooled
   values come out as null, and the generation manifest counts them in `pooled_to_null`.
   Pseudonymised columns are the exception: their pooled rows are written as fresh stand-in

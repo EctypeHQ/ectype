@@ -3,7 +3,7 @@
 > **Status (2026-11-27): resolved and applied.** An independent reviewer formed blind verdicts
 > on all 90 items before reading this file (`review/CHECK.md`). 86 agreed outright. The other
 > 4 were decided for these proposals once the reviewer had recomputed the deciding facts;
-> all four rest on rule R-PART-KEY. The coordinator, acting for the owner, approved the 90
+> all four rest on rule R-PART-KEY. The maintainer approved the 90
 > rulings with the reviewer's amendments. They are applied to `labels_src.tsv` with the
 > lower of the two analysts' confidences. The record of what was applied is at the end of
 > this file ("After the independent check"). The text below is the proposal as it was

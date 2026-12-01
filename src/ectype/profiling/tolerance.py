@@ -94,13 +94,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 import polars as pl
 
-from ectype.fingerprint.disclosure import coarsen
+from ectype.fingerprint.disclosure import coarsen, count_minimum, stored_rate
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec
 from ectype.types import LogicalType, Role
 
@@ -154,16 +155,30 @@ MAX_CONTEXT_COLUMNS = 64
 TIERS = ("exact", "stray", "isolated", "systematic", "too_many")
 
 
-def stray_limit(rows: int) -> int:
-    """Most rows that may break a relationship about ``rows`` rows wherever they are."""
+#: the policy's count minimum of the fit that is running (``Profiler.fit`` sets it, ADR-0031):
+#: fewer exceptions than this are none, so a relationship that only they break is exact and
+#: nothing stored counts them. 1 outside a fit and under ``research``.
+MINIMUM: ContextVar[int] = ContextVar("ectype_tolerance_minimum", default=1)
+
+
+def _stray_share_limit(rows: int) -> int:
     return int(math.floor(STRAY * max(int(rows), 0)))
+
+
+def stray_limit(rows: int) -> int:
+    """Most rows that may break a relationship about ``rows`` rows wherever they are; in a
+    fit under a count minimum ``m`` above 1 never fewer than ``m - 1`` (ADR-0031, R1: fewer
+    than ``m`` rows refuse nothing)."""
+    return max(_stray_share_limit(rows), MINIMUM.get() - 1)
 
 
 def dirty_limit(rows: int) -> int:
     """Most rows that may break it when they are isolated: ``floor(DIRTY * rows)``, and no
-    more than :func:`stray_limit` while that is zero (fewer than 200 rows)."""
-    stray = stray_limit(rows)
-    return int(math.floor(DIRTY * max(int(rows), 0))) if stray >= 1 else stray
+    more than the stray share while that is zero (fewer than 200 rows); in a fit under a
+    count minimum ``m`` above 1 never fewer than ``m - 1`` (ADR-0031, R1)."""
+    stray = _stray_share_limit(rows)
+    limit = int(math.floor(DIRTY * max(int(rows), 0))) if stray >= 1 else stray
+    return max(limit, MINIMUM.get() - 1)
 
 
 def thresholds() -> dict[str, float]:
@@ -205,17 +220,30 @@ class Verdict:
         """Refused, and close enough to be worth reporting."""
         return not self.holds and self.exceptions <= NEAR_MISS * self.rows
 
-    def reason(self, breaks: str = "break it") -> str:
+    def reason(self, breaks: str = "break it",
+               policy: DisclosurePolicySpec | None = None) -> str:
         """Why the relationship was refused (empty when it holds). ``breaks`` says what an
-        exception row does, e.g. ``"do not follow the function"``."""
+        exception row does, e.g. ``"do not follow the function"``. Under a ``policy`` whose
+        count minimum ``m`` is above 1 the text quotes the share of the stored count of the
+        exceptions, not the counts (ADR-0031, R6: with a few empty cells left out, the rows
+        checked would give their number back); otherwise the counts, as released."""
         if self.holds:
             return ""
-        head = f"{self.exceptions} of {self.rows} rows {breaks}"
+        m = 1 if policy is None else count_minimum(policy)
+        if m <= 1:
+            head = f"{self.exceptions} of {self.rows} rows {breaks}"
+        else:
+            assert policy is not None
+            share = float(coarsen(stored_rate(self.rate, self.rows, policy), policy))
+            head = f"{share:.2%} of the rows {breaks}"
         if self.tier == "systematic":
             detail = self.isolation.detail if self.isolation is not None else ""
             return (f"{head} (more than {STRAY:.1%}), and they are not isolated"
                     f"{': ' + detail if detail else ''}")
-        if self.rows and stray_limit(self.rows) < 1:
+        if self.rows and _stray_share_limit(self.rows) < 1:
+            if m > 1:
+                return (f"{head} (fewer than {m} are tolerated in fewer than "
+                        f"{math.ceil(1 / STRAY)} rows)")
             return f"{head} (none is tolerated in fewer than {math.ceil(1 / STRAY)} rows)"
         return f"{head} (more than {DIRTY:.0%})"
 
@@ -237,7 +265,7 @@ def judge(exceptions: int, rows: int,
     only when the count is above the stray limit and within the dirty one. Without it the
     stray limit is the only tolerance."""
     exceptions, rows = int(exceptions), int(rows)
-    if exceptions <= 0:
+    if exceptions <= 0 or exceptions < MINIMUM.get():
         return Verdict("exact", 0, rows)
     if exceptions <= stray_limit(rows):
         return Verdict("stray", exceptions, rows)
@@ -254,10 +282,20 @@ def note(verdict: Verdict, policy: DisclosurePolicySpec, *, breaks: str,
     tolerance let it stand, and what generation does with them."""
     if verdict.exceptions <= 0:
         return ""
-    rate = float(coarsen(verdict.rate, policy))
     kind = {"isolated": " (isolated dirty rows)", "stray": " (stray rows)"}.get(verdict.tier, "")
     fate = ("about that share is reproduced" if reproduced else "they are not reproduced")
-    return f"{rate:.2%} of {verdict.rows} source rows {breaks}{kind}; {fate}"
+    if count_minimum(policy) <= 1:
+        # ``research``: the released clause, bit for bit (ADR-0031)
+        return f"{float(coarsen(verdict.rate, policy)):.2%} of {verdict.rows} source rows " \
+               f"{breaks}{kind}; {fate}"
+    rate = float(coarsen(stored_rate(verdict.rate, verdict.rows, policy), policy))
+    if rate <= 0:
+        return ""                          # fewer exceptions than the minimum: none
+    kind = {"isolated": " (isolated dirty rows)", "stray": " (stray rows)"}.get(verdict.tier, "")
+    fate = ("about that share is reproduced" if reproduced else "they are not reproduced")
+    # (the number of rows checked is not quoted: with a few empty cells left out it would give
+    # their number back, ADR-0031)
+    return f"{rate:.2%} of the source rows {breaks}{kind}; {fate}"
 
 
 # ---------------------------------------------------------------------------------------------

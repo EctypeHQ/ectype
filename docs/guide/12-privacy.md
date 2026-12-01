@@ -19,10 +19,10 @@ goes through it.
 
 | Control | What it prevents | `strict` | `standard` | `research` |
 | --- | --- | --- | --- | --- |
-| `min_category_support` | Storing a category seen fewer than k times. Rarer labels are pooled into `__other__`. | 20 | 10 | 1 |
+| `min_category_support` | Storing a category seen fewer than k times. Rarer labels are pooled into `__other__` when together they hold at least the minimum of rows; a smaller pool is not stored at all. | 20 | 10 | 1 |
 | `quantile_resolution` | Storing a quantile grid fine enough to reconstruct individual values. The grid is also capped at rows ÷ `min_category_support`, so each stored quantile summarises at least that many rows. | 50 | 100 | 1000 |
 | `tail_clip` | Storing exact extremes (the largest salary). Tails beyond these levels are modeled parametrically. | 1% / 99% | 0.5% / 99.5% | none |
-| `rare_cell_min` | Storing joint cells (combinations) with fewer than k rows. | 20 | 10 | 1 |
+| `rare_cell_min` | Storing joint cells (combinations) with fewer than k rows. The cells left out of an entry are dropped while together they hold fewer than k rows; from k rows on they are stored as one pooled mass. | 20 | 10 | 1 |
 | `significant_digits` | Storing statistics to full precision. | 4 | 6 | 10 |
 | `identifiers` | Copying source keys. They are always regenerated. | regenerate | regenerate | regenerate |
 | `sensitive` | `research` is flagged sensitive in the manifest and in `inspect`. | no | no | yes |
@@ -53,15 +53,74 @@ for policy in ("strict", "standard", "research"):
 ```
 
 ```text
-strict    pooled={'city': 34} warnings=['small table (800 rows): stored quantiles are coarse by policy']
-standard  pooled={'city': 34} warnings=['small table (800 rows): stored quantiles are coarse by policy']
+strict    pooled={'city': 40} warnings=['small table (800 rows): stored quantiles are coarse by policy']
+standard  pooled={'city': 30} warnings=['small table (800 rows): stored quantiles are coarse by policy']
 research  pooled={} warnings=['research profile: fingerprint is sensitive', 'small table (800 rows): stored quantiles are coarse by policy']
 ```
 
 Under `strict` and `standard`, the small towns (34 of them, each seen only a handful of times)
 become one `__other__` bucket, and the
 synthetic data contains the label `__other__` instead of town names. Under `research`, every town
-seen at least once is stored.
+seen at least once is stored. `pooled_categories` is itself a count, so it is stored like every
+other count (below): 34 pooled towns read as 30 under `standard` and 40 under `strict`.
+
+### Small counts and remainders
+
+The minimums also govern what happens to the rows they leave out, and every number that
+counts rows (ADR-0031):
+
+- **Rows left out are dropped, never rounded up.** When an entry stores some combinations and
+  leaves out the ones held by fewer than `rare_cell_min` rows (a conditional table's row, a
+  leaf of the chain copula, a transition table), the left-out rows are dropped while together
+  they are fewer than the minimum: what is stored for those combinations is what is stored
+  when no row holds them. From the minimum on they are stored as one pooled mass, spread
+  without regard to which combination holds how many. In the same way, rare labels that
+  together hold fewer rows than the minimum leave no `__other__` behind; their rows are
+  counted in the kept labels.
+- **Every stored count is 0, the total or a multiple of the minimum.** A count below the
+  minimum (`max(min_category_support, rare_cell_min)`) is stored as none; a count that falls
+  short of its total by less than the minimum is stored as the total; any other count is
+  rounded to the nearest multiple of the minimum, halves up. This covers label frequencies,
+  shares of empty cells and missing rates, the cells of stored tables, the number of distinct
+  values of a column with up to 20 of them, `pooled_categories`, and the support and
+  violations of suggested rules. Two stored counts therefore never differ by, or add up to, a
+  number below the minimum.
+- **Fewer empty cells than the minimum are fitted as none.** Those cells take values drawn
+  from the column's own values before the fit, so the fingerprint has no missingness for the
+  column and the output has no empty cells in it. A column with fewer values than the minimum
+  is fitted as empty.
+- **A few rows decide no property.** Fewer rows than the minimum beyond a bound, below zero,
+  above one in a column of shares, written with more decimals, not whole, off the step of the
+  time of day, or far from the other points of a coordinate pair are treated as none: the
+  bound or property is stored as holding, and no such row is generated.
+- **Extreme values count by their rank.** The `m - 1` most extreme values on each side of a
+  numeric column (`m` the minimum) enter every fitted moment, model family and score only by
+  their rank: a value of 1,000,000 among values around 50 has the effect of a value just
+  beyond the others. A quantile that keeps at least the minimum of rows beyond it still moves
+  when rows cross it, as it does for ordinary rows in the tail.
+- **Fresh keys start at a power of ten.** Reference keys and identifiers are generated above
+  the largest source key, from the next power of ten (keys up to 1,200 are followed by fresh
+  keys from 10,000): the only thing one key decides is how many digits fresh keys have.
+- **The number of rows of the table is treated as known** and stored as it is
+  (`dataset.source_records`), as are column names and declared types; statistics over at
+  least the minimum of rows move a little with any row.
+
+The step at the minimum stays: a combination or label held by exactly the minimum of rows is
+stored, one row fewer is not. A label held by the minimum number of rows is generated where
+the model's groups each hold at least the minimum of its rows, and otherwise it is not: over
+the 30 development tables, 61 of 18,290 stored labels under `standard` (75 of 15,232 under
+`strict`) are generated in no row, 0.02% of the rows in the median table; on a table of 148
+rows, one label held by 11 rows is generated in no row. Released 0.3.1 already generates some
+stored labels in no row on the same tables (35 under `standard`, 44 under `strict`), and so
+does `research` on both versions (41 of 37,552); their cause has not been traced (see the
+changelog's known limits). A numeric column whose values pass the family's
+acceptance test is generated from the fitted family and not from its observed values under
+`standard` and `strict`; `research` keeps the observed values. `research` (minimum 1) stores every count as it
+is. Under `research` a column of one value plus empty cells is generated as in 0.3.0 and
+0.3.1: the value in every row, without its empty cells (under `strict` and `standard` its
+empty cells are kept where they and its values both number at least the minimum).
+Fingerprints written by versions up to 0.3.1 keep the counts they were written with; fit
+again to store them under this rule.
 
 You can also pass a custom `DisclosurePolicySpec` (for example `standard` with
 `quantile_resolution=50`). The policy is part of the fingerprint's identity, and comparing
@@ -71,7 +130,7 @@ fingerprints fitted under different policies prints a warning.
 
 The policy controls above limit how *fine* the stored statistics are. They do not ask what the
 values *are*: a contractor's name or phone number that occurs ten times passes
-`min_category_support` and would be stored and generated like any category label. For columns
+`min_category_support` and would be stored like any category label, and generated as one is. For columns
 that look personal, Ectype therefore replaces the labels altogether. The column gets the role
 `pseudonym`: it is modeled as a categorical, and every value becomes a stand-in token before
 anything is fitted. [Profiling](04-profiling.md#personal-looking-columns) describes what is

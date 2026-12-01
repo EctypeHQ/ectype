@@ -23,7 +23,10 @@ periods left out), per value column:
 =================  =====================================================================
 
 Entity statistics use entities with at least 3 periods, and are stored only when there are at
-least ``min_category_support`` such entities. Each target stores its value and a
+least ``min_category_support`` such entities. Every count and share a target stores (its
+``n``, the shares of a state and of rows outside the range, ``n_rows``) is a stored count or
+share of ADR-0031: none below the policy's minimum, the total when its complement is below
+it, a multiple of the minimum otherwise. Each target stores its value and a
 sampling standard deviation: a bootstrap over entities (30 resamples, seeded), except for a
 state share (binomial over rows). The tolerance is set at validation for
 the two sizes involved: ``max(floor, 1.96 * sd * sqrt(1 + n_source / n_validated))`` (``n``:
@@ -48,9 +51,15 @@ import numpy as np
 import polars as pl
 from scipy import special
 
-from ectype.fingerprint.disclosure import clip_bounds, coarsen
+from ectype.fingerprint.disclosure import (
+    clip_bounds,
+    coarsen,
+    count_minimum,
+    stored_count,
+)
 from ectype.fingerprint.schema import DisclosurePolicySpec
 from ectype.rng import stream
+from ectype.temporal._counting import entities_counted
 
 #: noise floor per metric (in the metric's distance units)
 FLOORS = {"panel.spread": 0.03, "panel.within": 0.05, "panel.step": 0.05, "panel.lag1": 0.02,
@@ -70,8 +79,12 @@ def _frame(df: pl.DataFrame, entity: str, time: str, col: str) -> pl.DataFrame:
 def entity_measures(d: pl.DataFrame, entity: str, positive: bool,
                     policy: DisclosurePolicySpec) -> dict[str, float]:
     """The five entity metrics on a frame from :func:`_frame` (columns entity, time, y)."""
-    g = d.group_by(entity).agg(mean=pl.col("y").mean(), sd=pl.col("y").std(),
-                               med=pl.col("y").median(), absmean=pl.col("y").abs().mean())
+    # (means as a sum over the count: polars' grouped mean adds a group's rows in an order
+    # that changes from call to call; the frame holds no empty cell, see _frame. The groups
+    # sorted on the entity: the spreads below sum over them in their order)
+    g = d.group_by(entity).agg(mean=pl.col("y").sum() / pl.col("y").count(),
+                               sd=pl.col("y").std(), med=pl.col("y").median(),
+                               absmean=pl.col("y").abs().sum() / pl.col("y").count()).sort(entity)
     d = d.join(g, on=entity)
     d = d.with_columns(r=pl.col("y") - pl.col("mean"),
                        dy=(pl.col("y") - pl.col("y").shift(1)).over(entity))
@@ -85,15 +98,17 @@ def entity_measures(d: pl.DataFrame, entity: str, positive: bool,
         out["panel.within"] = float(np.nanmean((g["sd"] / g["mean"]).to_numpy()))
         step = (d["dy"].abs() / d["absmean"]).to_numpy()
         ratio = (d["y"] / d["med"]).to_numpy()
-        ratio = ratio[np.isfinite(ratio) & (d["med"].to_numpy() > 0)]
-        out["panel.peak"] = float(clip_bounds(ratio, policy)[1]) if ratio.size else math.nan
+        keep = np.isfinite(ratio) & (d["med"].to_numpy() > 0)
+        out["panel.peak"] = (_peak(ratio[keep], d[entity].to_numpy()[keep], policy)
+                             if keep.any() else math.nan)
     else:
         sd_all = float(np.std(d["y"].to_numpy()))
         out["panel.spread"] = float(np.std(means) / max(within_sd, 1e-12))
         out["panel.within"] = float(np.nanmean(g["sd"].to_numpy()) / max(sd_all, 1e-12))
         step = (d["dy"].abs() / within_sd).to_numpy()
         dev = np.abs((d["y"] - d["med"]).to_numpy()) / max(within_sd, 1e-12)
-        out["panel.peak"] = float(clip_bounds(dev, policy)[1]) if dev.size else math.nan
+        out["panel.peak"] = (_peak(dev, d[entity].to_numpy(), policy) if dev.size
+                             else math.nan)
     step = step[np.isfinite(step)]
     out["panel.step"] = float(np.median(step)) if step.size else math.nan
     a, b = d["r"].to_numpy(), d["prev"].to_numpy()
@@ -101,6 +116,20 @@ def entity_measures(d: pl.DataFrame, entity: str, positive: bool,
     den = float(np.sqrt(np.sum(a[ok] ** 2) * np.sum(b[ok] ** 2)))
     out["panel.lag1"] = float(np.sum(a[ok] * b[ok]) / den) if den > 0 else math.nan
     return out
+
+
+def _peak(x: np.ndarray, owners: np.ndarray, policy: DisclosurePolicySpec) -> float:
+    """The policy's upper clip bound of ``x`` (at least ``min_category_support`` rows beyond
+    it), and with entities counted under a minimum above 1 no higher than the ``m``-th largest
+    entity maximum, so that at least the minimum of entities lie at or beyond it too
+    (ADR-0031)."""
+    hi = float(clip_bounds(x, policy)[1])
+    m = count_minimum(policy)
+    if m <= 1 or not entities_counted():
+        return hi
+    mx = np.sort(pl.DataFrame({"e": owners, "x": x}).group_by("e")
+                 .agg(pl.col("x").max())["x"].to_numpy())
+    return float(coarsen(min(hi, float(mx[mx.size - m])), policy)) if mx.size >= m else hi
 
 
 def distance(metric: str, ref: float, cand: float) -> float:
@@ -142,37 +171,62 @@ def panel_targets(model: Any, schemas: dict[str, Any], policy: DisclosurePolicyS
     e, t = model.entity_col, model.time_col
     targets: list[dict[str, Any]] = []
     n_ent = int(df[e].n_unique())
+    # totals of the stored counts: the entities (stored as they are) and the table's rows
+    # (treated as known)
+    rows = int(getattr(model, "source_rows", 0) or df.height)
     for c in model.value_cols:
         plan = model.plans[c]
         if plan.kind == "state" and plan.state is not None:
             y = df[c].drop_nulls().to_numpy()
             p = float(np.mean(y == plan.state.dominant)) if y.size else math.nan
+            n_y = stored_count(int(y.size), rows, policy)
+            if y.size and count_minimum(policy) > 1:
+                # a stored count over the stored count of the rows (ADR-0031)
+                p = coarsen(stored_count(int(np.sum(y == plan.state.dominant)), int(y.size),
+                                         policy) / max(n_y, 1), policy)
             targets.append({"id": f"panel.state:{c}", "metric": "panel.state", "column": c,
-                            "value": coarsen(p, policy), "n": int(y.size),
-                            "sd": coarsen(math.sqrt(max(p * (1 - p), 0.0) / max(y.size, 1)),
+                            "value": coarsen(p, policy), "n": n_y,
+                            "sd": coarsen(math.sqrt(max(p * (1 - p), 0.0) / max(n_y, 1)),
                                           policy)})
             continue
         positive = plan.scale == "log" or plan.lower is not None
         d = _frame(df, e, t, c)
         if d.height == 0:
             continue
-        ref = entity_measures(d, e, positive, policy)
-        sd = _boot_sd(d, e, positive, policy, stream(seed, "validate", "panel", c), ref)
-        n_c = int(d[e].n_unique())
+        de = d
+        if count_minimum(policy) > 1 and not entities_counted():
+            # (ADR-0031, rows counted) an entity with fewer rows than the policy's minimum
+            # contributes no value of its own to a statistic over entities; its rows count
+            # in the share of rows outside the range below
+            de = d.filter(pl.len().over(e) >= count_minimum(policy))
+        n_c = int(de[e].n_unique())
+        if n_c:
+            ref = entity_measures(de, e, positive, policy)
+            sd = _boot_sd(de, e, positive, policy, stream(seed, "validate", "panel", c), ref)
+        else:
+            ref = sd = {k: math.nan for k in ENTITY_METRICS}
+        # (ADR-0031) with rows counted every entity behind these statistics has the minimum
+        # of rows or more and counts one by one; with entities counted, a stored count
+        n_stored = (n_c if count_minimum(policy) > 1 and not entities_counted()
+                    else stored_count(n_c, n_ent, policy))
         m_sup = max(1, policy.min_category_support)
         for k in ENTITY_METRICS:
             # statistics over entities are stored only over min_category_support entities
             if not math.isfinite(ref[k]) or n_c < m_sup:
                 continue
             targets.append({"id": f"{k}:{c}", "metric": k, "column": c,
-                            "value": coarsen(ref[k], policy), "n": n_c,
+                            "value": coarsen(ref[k], policy), "n": n_stored,
                             "sd": coarsen(sd[k], policy) if math.isfinite(sd[k]) else 0.0,
                             "positive": positive})
         lo, hi = model.ranges.get(c, (None, None))
         if lo is not None and hi is not None:
             out = d.with_columns(o=((pl.col("y") < lo) | (pl.col("y") > hi))
                                  .cast(pl.Float64))
+            # a stored share of rows (ADR-0031)
             p = float(np.mean(out["o"].to_numpy())) if out.height else 0.0
+            if out.height and count_minimum(policy) > 1:
+                p = coarsen(stored_count(int(out["o"].sum()), out.height, policy)
+                            / max(stored_count(out.height, rows, policy), 1), policy)
             # rows of one entity go together: the spread of the share over a bootstrap of
             # entities, not the binomial one
             per = out.group_by(e, maintain_order=True).agg(s=pl.col("o").sum(), n=pl.len())
@@ -184,9 +238,12 @@ def panel_targets(model: Any, schemas: dict[str, Any], policy: DisclosurePolicyS
                 pick = rb.integers(0, ss.size, ss.size)
                 boots.append(float(ss[pick].sum()) / max(float(nn[pick].sum()), 1.0))
             targets.append({"id": f"panel.range:{c}", "metric": "panel.range", "column": c,
-                            "value": coarsen(p, policy), "n": n_c,
-                            "sd": coarsen(float(np.std(boots)), policy), "range": [lo, hi]})
-    return {"n_entities": n_ent, "n_rows": int(df.height), "targets": targets,
+                            "value": coarsen(p, policy), "n": n_stored,
+                            # (no spread of a share stored as none)
+                            "sd": coarsen(float(np.std(boots)), policy) if p else 0.0,
+                            "range": [lo, hi]})
+    return {"n_entities": n_ent, "n_rows": stored_count(int(df.height), rows, policy),
+            "targets": targets,
             "floors": dict(FLOORS), "n_boot": N_BOOT}
 
 

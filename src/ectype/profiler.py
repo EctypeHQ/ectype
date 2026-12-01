@@ -38,7 +38,16 @@ from ectype.budget import ProgressCallback
 from ectype.errors import ProfilingError
 from ectype.fingerprint.container import canonical_json
 from ectype.fingerprint.core import ArrayStore, Fingerprint
-from ectype.fingerprint.disclosure import resolve_policy
+from ectype.fingerprint.disclosure import (
+    OTHER,
+    count_minimum,
+    resolve_policy,
+    stored_count,
+    stored_share,
+)
+from ectype.fingerprint.disclosure import (
+    rank_only_frame as disclosure_rank_only_frame,
+)
 from ectype.fingerprint.schema import (
     CalendarSpec,
     ColumnSchema,
@@ -193,11 +202,24 @@ def _identifier_spec(df: pl.DataFrame, col: ColumnSchema, policy: DisclosurePoli
     s = df[col.name].drop_nulls()
     if s.dtype.is_integer() or (s.dtype.is_float() and col.integer_valued):
         return ModelSpec(kind="int_sequence", params={"start": 1}), []
-    sample = s.cast(pl.String).head(1000).to_list()
-    if sample and all(len(x) == 36 and x.count("-") == 4 for x in sample[:50]):
-        return ModelSpec(kind="uuid4", params={}), []
+    if count_minimum(policy) <= 1:
+        sample = s.cast(pl.String).head(1000).to_list()
+        if sample and all(len(x) == 36 and x.count("-") == 4 for x in sample[:50]):
+            return ModelSpec(kind="uuid4", params={}), []
+    else:
+        # every value, in no order: the form is refused only by at least the minimum of rows
+        # of another shape and stands only if at least the minimum have it (ADR-0031, R1
+        # with its support side)
+        from ectype.fingerprint.disclosure import few
+
+        text = s.cast(pl.String)
+        shaped = int((text.str.len_chars().eq(36) & text.str.count_matches("-").eq(4)).sum())
+        if few(text.len() - shaped, policy) and not few(shaped, policy):
+            return ModelSpec(kind="uuid4", params={}), []
     from ectype.profiling.shapes import identifier_spec
-    return identifier_spec(s, col, policy, seed, email_domains)
+    # the whole column: identifier_spec drops the empty cells itself and reads the column's
+    # length for the stored count of its filled rows (ADR-0031)
+    return identifier_spec(df[col.name], col, policy, seed, email_domains)
 
 
 class _Steps:
@@ -235,10 +257,11 @@ def lone_columns(df: pl.DataFrame, policy: DisclosurePolicySpec,
     """The columns to be fitted as empty under the policy's minimum ``m`` (the larger of
     ``min_category_support`` and ``rare_cell_min``: 10 under ``standard``, 20 under
     ``strict``; none under ``research``, where ``m = 1``): those that hold a value in between
-    1 and ``m - 1`` rows and either have an empty cell (a nearly empty column) or hold one
-    value only (a value becomes a column's constant only if at least ``m`` rows hold it).
-    Every other column, the full columns of varied values of a table with fewer than ``m``
-    rows among them, is fitted as before.
+    1 and ``m - 1`` rows: a nearly empty column, a column of one value (a value becomes a
+    column's constant only if at least ``m`` rows hold it), and every filled column of a
+    table with fewer than ``m`` rows, full and varied as it may be (no value of any row of
+    such a table is stored or generated; ADR-0031, "Small tables"). Every other column is
+    fitted as before.
 
     One rule, read at the three places ``Profiler.fit`` asks it:
 
@@ -256,10 +279,8 @@ def lone_columns(df: pl.DataFrame, policy: DisclosurePolicySpec,
         return []
 
     def lone(s: pl.Series) -> bool:
-        n, filled = s.len(), s.len() - s.null_count()
-        # (the stricter form, `return 0 < filled < m`, also empties the full columns of
-        # varied values of a table with fewer than m rows)
-        return 0 < filled < m and (filled < n or s.drop_nulls().n_unique() == 1)
+        # (a full column of varied values is taken only in a table of fewer than m rows)
+        return 0 < s.len() - s.null_count() < m
 
     if columns is None:
         return [s.name for s in df.iter_columns() if lone(s)]
@@ -272,6 +293,23 @@ def lone_columns(df: pl.DataFrame, policy: DisclosurePolicySpec,
     return [c.name for c in columns
             if numeric_rule(c.pattern) in NUMERIC_PATTERNS and df[c.name].dtype == pl.String
             and lone(parse_numeric_strings(df[c.name], c.pattern))]
+
+
+def _constants_as_stored(df: pl.DataFrame, columns: Iterable[ColumnSchema]) -> pl.DataFrame:
+    """``df`` with every constant column that holds more than one value set to its most
+    frequent value in each filled cell (empty cells stay empty): the column a rule made a
+    constant is in the frame what the fingerprint stores of it."""
+    fixes = []
+    for c in columns:
+        if c.role != Role.CONSTANT or c.name not in df.columns:
+            continue
+        v = df[c.name].drop_nulls()
+        if v.n_unique() <= 1:
+            continue
+        top = v.rename("v").value_counts(sort=True, name="n")[0, 0]
+        fixes.append(pl.when(pl.col(c.name).is_null()).then(None)
+                     .otherwise(pl.lit(top, dtype=df.schema[c.name])).alias(c.name))
+    return df.with_columns(fixes) if fixes else df
 
 
 def _emptied(df: pl.DataFrame, names: list[str]) -> pl.DataFrame:
@@ -409,6 +447,85 @@ def _joint_diagnostics(requested: str, kind: str, model: Any, options: Mapping[s
                 + (' (effort="best" fits in full)' if budget else ""))
         out["limits"] = limits
     return out
+
+
+def stored_distinct(s: pl.Series, policy: DisclosurePolicySpec,
+                    kept_labels: int | None = None) -> int:
+    """``n_unique`` under the stored-count rule (ADR-0031): the values held by at least the
+    policy's minimum of rows (or the ``kept_labels`` of a categorical marginal) plus the
+    number of rarer values as a stored count (none below the minimum, else a multiple of it).
+    One rare value more or less does not change it."""
+    m = count_minimum(policy)
+    # the helper names are the engine's own (a column may be named "__n__")
+    vc = s.drop_nulls().rename("v").value_counts(name="n")
+    counts = vc["n"].to_numpy() if vc.height else np.zeros(0, dtype=np.int64)
+    common = int((counts >= m).sum()) if kept_labels is None else int(kept_labels)
+    rare = int((counts < m).sum())
+    return common + stored_count(rare, max(int(counts.sum()), rare), policy)
+
+
+#: keys of the marginal-selection diagnostics that count rows or values of a column: stored
+#: counts (ADR-0031), so that, with the row count, they give back no number of empty cells and
+#: no number of rare values
+_DIAGNOSTIC_COUNTS = frozenset({"n", "n_train", "n_holdout", "distinct_holdout",
+                                "distinct_allowed", "distinct_expected"})
+
+
+def stored_diagnostic_counts(diag: Any, n_rows: int, policy: DisclosurePolicySpec) -> Any:
+    """``diag`` with every value under a key of ``_DIAGNOSTIC_COUNTS`` passed through
+    ``stored_count`` against the table's row count (recursively)."""
+    if count_minimum(policy) <= 1:
+        return diag
+    if isinstance(diag, dict):
+        return {k: (stored_count(v, n_rows, policy) if k in _DIAGNOSTIC_COUNTS
+                    and isinstance(v, (int, float)) and not isinstance(v, bool)
+                    else stored_diagnostic_counts(v, n_rows, policy))
+                for k, v in diag.items()}
+    if isinstance(diag, list):
+        return [stored_diagnostic_counts(v, n_rows, policy) for v in diag]
+    return diag
+
+
+def rank_only_frame(df: pl.DataFrame, columns: Iterable[ColumnSchema],
+                    policy: DisclosurePolicySpec) -> pl.DataFrame:
+    """``df`` with every numeric and date-time column of ``columns`` passed through the fourth
+    form of the rule (ADR-0031, ``disclosure.rank_only``): its ``m - 1`` lowest values brought
+    up to the ``m``-th lowest and its ``m - 1`` highest down to the ``m``-th highest, so that
+    what is computed from it (the encoder's latent scores, the targets, the association
+    diagnostics) depends on the most extreme values only through their rank. Structure is
+    detected on the values themselves, before. Under a minimum of 1 nothing changes. The
+    helper is ``disclosure.rank_only_frame``, which validation and calibration use for a
+    candidate at the reference's level."""
+    return disclosure_rank_only_frame(df, columns, count_minimum(policy) - 1)
+
+
+def withhold_rare_empty_cells(df: pl.DataFrame, policy: DisclosurePolicySpec, seed: int
+                              ) -> tuple[pl.DataFrame, dict[str, str]]:
+    """Rules 1 and 2 of the stored counts (ADR-0031) for empty cells, where their count is
+    born. A column with fewer empty cells than the policy's minimum keeps them: every step
+    that judges rows judges the rows that have a value, and nothing counts the empty ones (the
+    stored share of empty cells and the missing rate are none, so there is no indicator; the
+    encoder gives each such cell an independent draw of the column's latent score, as for any
+    empty cell). A column with fewer values than the minimum is emptied. Returns the frame and,
+    per column concerned, ``"kept empty"`` or ``"emptied"``. Under a minimum of 1
+    (``research``) nothing changes. ``seed`` is not used (kept for the signature)."""
+    m = count_minimum(policy)
+    n = df.height
+    done: dict[str, str] = {}
+    if m <= 1 or n == 0:
+        return df, done
+    out = []
+    for name in df.columns:
+        s = df.get_column(name)
+        k = int(s.null_count())
+        if k == 0 or k == n:
+            continue
+        if n - k < m:
+            out.append(pl.Series(name, [None] * n, dtype=s.dtype))
+            done[name] = "emptied"
+        elif k < m:
+            done[name] = "kept empty"
+    return (df.with_columns(out) if out else df), done
 
 
 class Profiler:
@@ -722,8 +839,15 @@ class Profiler:
     def fit(self, data: Any) -> Fingerprint:
         self._withheld: list[str] = []
         self._sampled: list[str] = []
+        from ectype.profiling import tolerance
+        # fewer rows than the policy's minimum that break a relationship are none
+        # (ADR-0031)
+        token = tolerance.MINIMUM.set(count_minimum(self.policy))
         try:
-            return self._fit(data)
+            try:
+                return self._fit(data)
+            finally:
+                tolerance.MINIMUM.reset(token)
         except (ProfilingError, ValueError, TypeError) as exc:
             # a failure after the fit warned about withheld columns that a declaration names:
             # the message as it was, then that condition (the fit cannot know the cause)
@@ -772,6 +896,7 @@ class Profiler:
             NUMERIC_PATTERNS,
             parse_numeric_strings,
             profile_structure,
+            whole_values,
         )
         from ectype.profiling.univariate import fit_categorical, fit_marginal, marginal_note
 
@@ -797,6 +922,8 @@ class Profiler:
         # the source frame as read, for the data quality analysis (ADR-0027): every row, before
         # pseudonyms, reference keys and parsed numbers; only counts are kept from it
         source = df
+        # fewer empty cells than the policy minimum are stored as none (ADR-0031)
+        df, self._withheld_cells = withhold_rare_empty_cells(df, policy, self.seed)
 
         overrides = dict(self.overrides)
         for col in self.derived:
@@ -829,6 +956,11 @@ class Profiler:
             df = source = placed
             columns = profile_structure(df, policy=policy, overrides=overrides or None,
                                         references=not self.temporal)
+        # A column the schema reads as whole holds whole values (ADR-0031): the fewer than the
+        # minimum of rows with a fraction are made whole here, as the final schema was
+        # profiled, before any later reader sees them (the quality analysis reads the source
+        # as it was read).
+        df = whole_values(df, columns, policy)
         # Panels and series (ADR-0020): looked for on the source frame (a key that is later
         # pseudonymised or rewritten as a reference still names the entity); only column
         # names, counts and test statistics are kept, and only as suggestions.
@@ -871,6 +1003,12 @@ class Profiler:
         sampled: list[str] = []
         if budget.limited:
             step("sampling rows")
+            if count_minimum(policy) > 1:
+                # a column the rule makes a constant (its other values held by fewer than the
+                # minimum of rows) holds that constant in every filled cell before the sample
+                # is drawn: the sample's order is a hash of the rows' cells, and the values
+                # that are none must not order it (ADR-0031)
+                full = df = _constants_as_stored(df, columns)
             df = sample_rows(df, budget.fit_rows, self.seed)
             # the rule once more, on the rows the models are fitted from: a feature column with
             # too few filled cells among them is emptied (in the sample, in every row and in
@@ -1190,8 +1328,40 @@ class Profiler:
                   **{t.spec.latent: place_schema(t.spec) for t in coord_plan.tables}}
         places = coord_plan.tables
         for rec in structure_diag["applied"]:
-            if working.clamped.get(rec.get("target", "")):
-                rec["clamped_rows"] = working.clamped[rec["target"]]
+            # every difference transform says how many source rows it clamped, as a stored
+            # count (ADR-0031): 0 for none and for fewer than the minimum, so the key's
+            # presence says nothing of them
+            if count_minimum(policy) <= 1:
+                # research as released: only a target that clamped rows says so
+                if working.clamped.get(rec.get("target", "")):
+                    rec["clamped_rows"] = working.clamped[rec["target"]]
+            elif rec.get("target", "") in working.clamped:
+                rec["clamped_rows"] = stored_count(working.clamped[rec["target"]], df.height,
+                                                   policy)
+
+        # A constant's empty cells (ADR-0031): where its empty rows and its filled rows both
+        # number at least the minimum, its empty-cell indicator is a hidden boolean column of
+        # the joint model, as for any nullable column, and the generator writes the constant's
+        # value where the indicator is false. Decided on every row; fitted on the model's rows.
+        from ectype.profiling.structural import constant_empty_columns, empty_name, empty_schema
+        from ectype.profiling.structure import WorkingFrame
+        empties = constant_empty_columns(full, columns, policy)
+        if empties:
+            flags = [df.get_column(c).is_null().alias(empty_name(c)) for c in empties]
+            extra = [empty_schema(c) for c in empties]
+
+            def _flagged(frame: pl.DataFrame) -> pl.DataFrame:
+                if frame.width == 0:
+                    return pl.DataFrame(flags)
+                if frame.height != df.height:
+                    raise ProfilingError("internal: the working frame does not align with "
+                                         "the table's rows")
+                return frame.with_columns(flags)
+
+            working = WorkingFrame(_flagged(working.frame), _flagged(working.encoded),
+                                   [*working.columns, *extra], working.clamped)
+            work, modeled = working.frame, working.columns
+            hidden.update({s.name: s for s in extra})
 
         step("marginals")
         manifest_model_marginals: dict[str, ModelSpec] = {}
@@ -1204,15 +1374,18 @@ class Profiler:
             if c.logical_type in (LogicalType.CATEGORICAL, LogicalType.BOOLEAN):
                 model = fit_categorical(work[c.name], c, policy)
                 diag: dict[str, Any] = {"kind": model.kind}
-                n_pooled = int(getattr(model, "n_pooled", 0) or 0)
+                # the number of pooled labels is a stored count (ADR-0031)
+                n_pooled = stored_count(int(getattr(model, "n_pooled", 0) or 0),
+                                        int(work[c.name].drop_nulls().len()), policy)
                 if n_pooled:
                     pooled[c.name] = n_pooled
             else:
                 x = column_to_values(work[c.name], c)
-                x = x[~np.isnan(x)]
+                filled = ~np.isnan(x)
+                x = x[filled]
                 if x.size == 0:
                     raise ProfilingError(f"column {c.name!r} has no non-null values to model")
-                model, diag = fit_marginal(x, c, policy, rng)
+                model, diag = fit_marginal(x, c, policy, rng, filled=filled)
             marginals[c.name] = model
             manifest_model_marginals[c.name] = model.to_spec(store, f"marginal.{c.name}")
             fit_diags[c.name] = diag
@@ -1234,16 +1407,19 @@ class Profiler:
         sealed: TargetSet | None = None
         if modeled:
             step("encoding")
-            feat_df = working.encoded.select([c.name for c in modeled])
+            # the latent scores see the most extreme values by rank only (ADR-0031)
+            feat_df = rank_only_frame(working.encoded.select([c.name for c in modeled]),
+                                      modeled, policy)
             encoder = MixedEncoder.fit(feat_df, modeled, marginals, policy,
                                        stream(self.seed, "encoder"))
-            z = encoder.encode(feat_df, stream(self.seed, "encode"))
+            z = encoder.encode(feat_df, stream(self.seed, "encode"), policy=policy)
             gauss_kwargs: dict[str, Any] = {"attenuation": encoder.latent_attenuation}
             if encoder.latent_hermite is not None:
                 gauss_kwargs["hermite"] = encoder.latent_hermite
-            # the chain copula models tied values as atoms of the encoder's intervals, and
-            # rows that copy another column through the marginals' quantile functions
-            chain_kwargs: dict[str, Any] = {"atoms": encoder.latent_atoms,
+            # the chain copula models tied values as atoms of the encoder's intervals (those
+            # beyond a count column's m-th values merged with them, as the scores hold them),
+            # and rows that copy another column through the marginals' quantile functions
+            chain_kwargs: dict[str, Any] = {"atoms": encoder.fitted_atoms,
                                             "values": encoder.latent_values}
             if places:
                 # every other column is drawn given where the row is (ADR-0017)
@@ -1272,8 +1448,8 @@ class Profiler:
                 # are scored in the source columns: transform targets are recomputed.
                 from ectype.profiling.multivariate import select_joint_by_targets
                 calibration, sealed = build_targets(
-                    df, columns, policy, seed=self.seed,
-                    sealed_fraction=self.sealed_fraction, max_pairs=self.max_pairs)
+                    df, columns, policy, seed=self.seed, sealed_fraction=self.sealed_fraction,
+                    max_pairs=self.max_pairs, rank_only=count_minimum(policy) - 1)
                 decode: Any = encoder.decode
                 reference = feat_df
                 view: Any = encoder
@@ -1436,29 +1612,27 @@ class Profiler:
         for c in columns:
             if c.role == Role.CONSTANT:
                 v = full[c.name].drop_nulls()
-                val = v[0] if v.len() else None
+                # the most frequent value: a column whose other values hold fewer rows than
+                # the minimum is a constant too (ADR-0031)
+                val = (v.rename("v").value_counts(sort=True, name="n")[0, 0] if v.len()
+                       else None)
                 if val is not None and hasattr(val, "isoformat"):
                     val = val.isoformat()
                 constants[c.name] = val
 
         # (the target pairs and the diagnostics below measure the same pairs on the same rows)
-        from ectype.fingerprint.targets import rare_level_columns
         from ectype.profiling.bivariate import association_cache
 
         with association_cache():
             if calibration is None or sealed is None:
                 calibration, sealed = build_targets(
-                    df, columns, policy, seed=self.seed,
-                    sealed_fraction=self.sealed_fraction, max_pairs=self.max_pairs)
-            # Diagnostics follow the same disclosure rule as targets: no pairwise statistics
-            # for columns with rare levels (they could single out a few rows).
-            rare = rare_level_columns(df, features, policy)
-            assoc_features = [c for c in features if c.name not in rare]
-            assoc = association_matrix(df, assoc_features, policy,
-                                       max_pairs=self.max_pairs) \
-                if len(assoc_features) > 1 else {}
-        if rare:
-            assoc = {**assoc, "excluded_rare_level_columns": sorted(rare)}
+                    df, columns, policy, seed=self.seed, sealed_fraction=self.sealed_fraction,
+                    max_pairs=self.max_pairs, rank_only=count_minimum(policy) - 1)
+            # Diagnostics follow the same rule as the targets: rank-only values, and a label
+            # pool below the minimum has no code (ADR-0031: a few rows decide no pair)
+            assoc = association_matrix(rank_only_frame(df, features, policy), features,
+                                       policy, max_pairs=self.max_pairs) \
+                if len(features) > 1 else {}
 
         summarised = sorted(n for n, sp in manifest_model_marginals.items()
                             if sp.kind == "summary")
@@ -1466,6 +1640,37 @@ class Profiler:
                             f"{', '.join(summarised)} stored as a coarse location/scale summary "
                             f"(mean and standard deviation; shape and tails are not preserved)"]
                            if summarised else [])
+        # up to 2 m - 1 rows the fourth form brings every numeric value to one value (at
+        # 2 m - 1 both sides meet at the middle; ADR-0031, "Small tables"): the fit says so,
+        # names the level for tables this small, and quotes no count below the minimum
+        m_pol = count_minimum(policy)
+        # (below m rows every column is emptied, and the fit has said so already)
+        if m_pol > 1 and m_pol <= df.height < 2 * m_pol and any(
+                c.logical_type in (LogicalType.CONTINUOUS, LogicalType.DISCRETE,
+                                   LogicalType.DATETIME)
+                and c.role in (Role.FEATURE, Role.CONSTANT) for c in columns):
+            # (constants included: a value held by at least m rows)
+            tiny = (f"the table has fewer than {2 * m_pol} rows: numeric and date columns "
+                    f"are generated as one value each under the {policy.profile} policy (the "
+                    f"most extreme values count by rank only, and no value is between them; "
+                    f"ADR-0031); Profiler(policy=\"research\") (CLI --policy research) keeps "
+                    f"their values for tables this small, and its fingerprint is sensitive")
+            warnings.warn(tiny, UserWarning, stacklevel=3)
+            summary_warning = [*summary_warning, tiny]
+        # from 2 m rows on the spread is estimated from the few values between the most
+        # extreme ones, and below 6 m it is understated for skewed and count columns
+        # (ADR-0031, "Small tables": 0.77 to 0.86 of the source's for a skewed column)
+        if m_pol > 1 and 2 * m_pol <= df.height < 6 * m_pol and any(
+                c.logical_type in (LogicalType.CONTINUOUS, LogicalType.DISCRETE)
+                and c.role == Role.FEATURE for c in columns):
+            few = (f"the table has fewer than {6 * m_pol} rows: the spread of a numeric "
+                   f"column is estimated from the few values between its most extreme ones "
+                   f"(which count by rank only under the {policy.profile} policy; ADR-0031) "
+                   f"and may be understated, most for skewed and count columns; "
+                   f"Profiler(policy=\"research\") (CLI --policy research) keeps their values "
+                   f"for tables this small, and its fingerprint is sensitive")
+            warnings.warn(few, UserWarning, stacklevel=3)
+            summary_warning = [*summary_warning, few]
         diag_disclosure = DisclosureDiagnostics(
             smallest_stored_support=policy.min_category_support,
             max_quantiles_per_row=float(policy.quantile_resolution) / max(1, df.height),
@@ -1476,6 +1681,37 @@ class Profiler:
             + summary_warning,
         )
 
+        # every column's share of empty cells under the stored-count rule (ADR-0031); the
+        # row count is stored as it is
+        def _stored_nulls(c: ColumnSchema) -> ColumnSchema:
+            nf = stored_share(round(c.null_fraction * full.height), full.height, policy)
+            return c.model_copy(update={"null_fraction": nf, "nullable": c.nullable and nf > 0})
+
+        # (under a minimum of 1, ``research``, the share is stored as it is, as released)
+        if count_minimum(policy) > 1:
+            columns = [_stored_nulls(c) if c.null_fraction > 0 else c for c in columns]
+        # an exact n_unique counts the rare values one by one: stored as kept values plus a
+        # stored count of the rarer ones (a coarsened n_unique of a wide column stays as it is)
+        if count_minimum(policy) > 1:
+            from ectype.profiling.structural import CATEGORICAL_MAX_LEVELS, _coarse_n_unique
+            fixed = []
+            for c in columns:
+                if c.n_unique is not None and c.name in full.columns:
+                    mg = marginals.get(c.name)
+                    labels = getattr(mg, "labels", None)
+                    probs = getattr(mg, "probs", None)
+                    kept = (None if labels is None or probs is None or c.logical_type not in
+                            (LogicalType.CATEGORICAL, LogicalType.BOOLEAN)
+                            else int(sum(1 for x, q in zip(labels, probs)
+                                         if str(x) != OTHER and q > 0)))
+                    # of the values by rank only for numbers and dates (ADR-0031)
+                    k = stored_distinct(rank_only_frame(full.select(c.name), [c], policy)
+                                        .get_column(c.name), policy, kept)
+                    if c.n_unique > CATEGORICAL_MAX_LEVELS:          # as coarse as before
+                        k = _coarse_n_unique(k, policy)
+                    c = c.model_copy(update={"n_unique": k})
+                fixed.append(c)
+            columns = fixed
         cfg = self.config()
         manifest = Manifest(
             dataset=DatasetInfo(name=self.name, source_records=full.height,
@@ -1533,7 +1769,14 @@ class Profiler:
         if coord_plan.diagnostics["applied"] or coord_plan.diagnostics["not_selected"]:
             manifest.diagnostics["coordinates"] = _json_safe(coord_plan.diagnostics)
         if any(sums_diag[k] for k in ("applied", "not_enforced", "not_selected", "skipped")):
-            manifest.diagnostics["sums"] = _json_safe(sums_diag)
+            stored = _json_safe(sums_diag)
+            # the number of least-squares problems the search solved moves with a few empty
+            # cells and with nothing else (ADR-0031): it is not stored (stored as released
+            # under a minimum of 1, research)
+            if count_minimum(policy) > 1 and isinstance(stored.get("searched"), dict):
+                stored["searched"] = {k: v for k, v in stored["searched"].items()
+                                      if k != "least_squares_problems"}
+            manifest.diagnostics["sums"] = stored
         if budget.notes:
             # (only when a limit was applied: a fit within the budget is what it was before)
             manifest.diagnostics["budget"] = _json_safe(budget.record())
@@ -1576,7 +1819,7 @@ class Profiler:
 
         excluded = {c.name: c.notes for c in columns if c.role == Role.EXCLUDED}
         diagnostics = {
-            "marginal_selection": fit_diags,
+            "marginal_selection": stored_diagnostic_counts(fit_diags, full.height, policy),
             "associations": assoc,
             "excluded_columns": excluded,
         }
@@ -1673,9 +1916,15 @@ def merged_values_note(values: pl.Series, column: ColumnSchema, model: Any,
         kept = {str(x) for x in getattr(model, "labels", [])}
         lab = values.drop_nulls().cast(pl.String)
         rows = int((~lab.is_in(sorted(kept))).sum())
-        n = f"{rows} rows" if rows >= m else f"fewer than {m} rows"
-        return (f"{k} categories held by fewer than {m} rows each ({n} in all) are pooled "
-                f"into one '__other__' category and generated as it; {keep}")
+        # the counts in words are stored counts (ADR-0031): a pool below the minimum is not
+        # stored (its rows are counted in the kept labels), so it gets no note either
+        if rows < count_minimum(policy) or OTHER not in kept:
+            return None
+        k_s = stored_count(k, lab.len(), policy)
+        many = f"{k_s} categories" if k_s else f"fewer than {count_minimum(policy)} categories"
+        return (f"{many} held by fewer than {m} rows each ({stored_count(rows, lab.len(), policy)}"
+                f" rows in all) are pooled into one '__other__' category and generated as it; "
+                f"{keep}")
     if getattr(model, "kind", None) != "discrete_empirical" or not column.integer_valued:
         return None
     x = column_to_values(values, column)
@@ -1685,15 +1934,32 @@ def merged_values_note(values: pl.Series, column: ColumnSchema, model: Any,
         return None
     gone = ~np.isin(x, support)
     vals, counts = np.unique(x[gone], return_counts=True)
-    k = int(vals.size)
-    if not k:
+    if not vals.size:
         return None
     rows = int(gone.sum())
-    n = f"{rows} rows" if rows >= m else f"fewer than {m} rows"
-    why = (f"held by fewer than {m} rows each" if int(np.max(counts)) < m else
-           f"held by fewer than {m} rows each or beyond the {support.size} values the policy "
-           f"stores")
-    return (f"{k} distinct value(s) {why} ({n} in all) are merged into the nearest kept value "
+    mc = count_minimum(policy)
+    # stored counts (ADR-0031): fewer merged rows than the minimum get no note
+    if rows < mc:
+        return None
+    n = f"{stored_count(rows, x.size, policy)} rows"
+    if mc <= 1:                                   # research: exact, as released
+        why = (f"held by fewer than {m} rows each" if int(np.max(counts)) < m else
+               f"held by fewer than {m} rows each or beyond the {support.size} values the "
+               f"policy stores")
+        return (f"{int(vals.size)} distinct value(s) {why} ({n} in all) are merged into the "
+                f"nearest kept value and are not generated; {keep}")
+    # the number counts only the merged values held by at least the minimum: a value of
+    # fewer rows adds one of its own, so rows on new values of their own against the same
+    # rows on one value moved it (ADR-0031); below the minimum it says "fewer than"
+    if int(np.max(counts)) < m:
+        # every merged value is held by fewer than the minimum: no number of values and no
+        # count of rows (the release review's decision (a) of 2026-11-30)
+        return (f"values held by fewer than {m} rows each are merged into the nearest kept "
+                f"value and are not generated; {keep}")
+    k_s = stored_count(int((counts >= mc).sum()), x.size, policy)
+    many = f"{k_s} distinct value(s)" if k_s else f"fewer than {mc} distinct values"
+    return (f"{many} beyond the {support.size} values the policy stores, and any values held "
+            f"by fewer than {m} rows each, ({n} in all) are merged into the nearest kept value "
             f"and are not generated; {keep}")
 
 

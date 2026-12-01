@@ -20,7 +20,7 @@ class Role(StrEnum):
     IDENTIFIER = "identifier"      # regenerated, never copied
     PSEUDONYM = "pseudonym"        # modeled as a categorical; labels replaced by stand-in tokens
     REFERENCE = "reference"        # a repeating key: modeled by its group sizes, regenerated
-    CONSTANT = "constant"          # single value, emitted as-is (subject to policy)
+    CONSTANT = "constant"          # single value: in every row, or, with an empty-cell indicator (ADR-0031), in the rows it leaves filled
     DERIVED = "derived"            # computed from an expression
     EXCLUDED = "excluded"          # not generated (e.g. free text); reported in diagnostics
 

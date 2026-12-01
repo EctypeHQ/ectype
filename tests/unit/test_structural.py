@@ -62,9 +62,21 @@ def test_non_frame_raises():
         profile_structure({"a": [1, 2]}, policy="standard")
 
 
-def test_lazyframe_accepted():
-    out = profile_structure(pl.LazyFrame({"a": [1.5, 2.25]}), policy="standard")
+def test_lazyframe_accepted_under_research():
+    """A LazyFrame is accepted; under `research` the two decimals type the column as on 0.3.0."""
+    out = profile_structure(pl.LazyFrame({"a": [1.5, 2.25]}), policy="research")
+    assert [c.name for c in out] == ["a"]
     assert out[0].logical_type == LogicalType.CONTINUOUS
+
+
+def test_lazyframe_accepted_under_standard():
+    """A LazyFrame is accepted under `standard`: the fit returns and the column is there.
+
+    The type is not asserted here: two filled rows are fewer than the minimum, and the family
+    types such a column by its own rule for few rows (decimals of fewer than m rows are none).
+    """
+    out = profile_structure(pl.LazyFrame({"a": [1.5, 2.25]}), policy="standard")
+    assert [c.name for c in out] == ["a"]
 
 
 def test_unknown_policy_raises():
@@ -277,9 +289,13 @@ def test_iso_datetime_strings_parsed():
 
 
 def test_mostly_iso_strings_not_datetime():
+    # two values that do not parse are fewer than the minimum: empty cells of a date column
+    # (ADR-0031); ten or more that do not parse make it text
     v = [str(dt.date(2020, 1, 1) + dt.timedelta(days=i)) for i in range(N)]
     v[0] = "unknown"
     v[1] = "2020-02-30"
+    assert _one(pl.Series("when", v)).logical_type == LogicalType.DATETIME
+    v[2:10] = ["unknown"] * 8
     col = _one(pl.Series("when", v))
     assert col.logical_type != LogicalType.DATETIME
     assert any("ISO" in n for n in col.notes)
@@ -358,7 +374,17 @@ def test_identifier_n_unique_coarsened():
     ([dt.date(2020, 1, 1)] * 3, LogicalType.DATETIME),
 ])
 def test_constant(values, lt):
-    col = _one(pl.Series("k", values))
+    # a value held by fewer than m rows is no constant (ADR-0031; restated with the
+    # release review's word, 2026-11-28): the 3-row cases under research, and under standard the
+    # same value on m - 1 rows and an empty cell (no constant) and on m rows (a constant)
+    col = _one(pl.Series("k", values), policy="research")
+    assert col.role == Role.CONSTANT
+    assert col.logical_type == lt
+    assert col.n_unique == 1
+    v = next(x for x in values if x is not None)
+    few = _one(pl.Series("k", [v] * 9 + [None]))
+    assert few.role != Role.CONSTANT
+    col = _one(pl.Series("k", [v] * 10))
     assert col.role == Role.CONSTANT
     assert col.logical_type == lt
     assert col.n_unique == 1
@@ -537,11 +563,28 @@ def test_sparse_unique_integer_key_is_identifier_when_many_rows_never_repeat():
     assert "no repeated value" in col.notes[0]
 
 
-def test_dense_integer_key_with_stray_outliers_is_identifier():
+def _dense_keys(far_low: list[int], far_high: list[int]) -> np.ndarray:
     rng = np.random.default_rng(8)
     keys = rng.permutation(np.arange(5_000_000, 5_000_000 + 3_000))
-    keys[:5] = [1, 2, 3, 900_000_000, 900_000_001]            # a few keys far from the block
-    col = _one(pl.Series("ref", keys))
+    far = [*far_low, *far_high]
+    keys[: len(far)] = far                                   # keys far from the block
+    return keys
+
+
+def test_dense_integer_key_with_stray_outliers_is_identifier():
+    """Fewer far keys than the minimum per side are none (ADR-0031, R5: they enter the range
+    by rank only; R6: the note does not say that fewer than m rows lie outside the block).
+    Under research they decide, as before; at least m far keys per side (inside the 1% trim)
+    still give "dense range apart from outliers"."""
+    few_keys = _dense_keys([1, 2, 3], [900_000_000, 900_000_001])
+    col = _one(pl.Series("ref", few_keys))
+    assert col.role == Role.IDENTIFIER
+    assert "dense range" in col.notes[0] and "outlier" not in col.notes[0]
+    col = _one(pl.Series("ref", few_keys), policy="research")
+    assert col.role == Role.IDENTIFIER
+    assert "dense range apart from outliers" in col.notes[0]
+    many = _dense_keys(list(range(1, 26)), list(range(900_000_000, 900_000_025)))
+    col = _one(pl.Series("ref", many))
     assert col.role == Role.IDENTIFIER
     assert "dense range apart from outliers" in col.notes[0]
 

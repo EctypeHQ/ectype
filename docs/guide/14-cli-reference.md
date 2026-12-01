@@ -252,7 +252,7 @@ options:
   --seed SEED           random seed (default: the seed stored in the fingerprint)
   --chunk-size CHUNK_SIZE
                         rows per generated chunk (default: the fingerprint's setting); the same
-                        seed and chunk size give the same rows
+                        seed, chunk size and thread count give the same rows
   -o OUTPUT, --output OUTPUT
                         output (.parquet, .csv or .arrow)
   --manifest MANIFEST   write the run manifest JSON here

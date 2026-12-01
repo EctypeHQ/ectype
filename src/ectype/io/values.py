@@ -282,8 +282,38 @@ def _target_dtype(col: ColumnSchema) -> pl.DataType:
         return pl.Float64()
 
 
+def inward(v: np.ndarray, rounded: np.ndarray, bounds: tuple[float, float] | None,
+           step: float, origin: np.ndarray | float = 0.0) -> np.ndarray:
+    """``rounded`` (``v`` rounded to the lattice ``origin + k * step``) with every value that
+    rounding took beyond a hard bound of the model (``bounds``; ``v`` itself within it) put on
+    the lattice point next to the bound on the inside instead (ADR-0031: a generated value
+    never lies outside a bound the fit stored as hard; a stored bound is coarsened and need
+    not lie on the column's step). Where no lattice point lies within the bounds the value is
+    left as rounded."""
+    if bounds is None or not step > 0:
+        return rounded
+    lo, hi = float(bounds[0]), float(bounds[1])
+    v = np.asarray(v, dtype=np.float64)
+    out = np.array(rounded, dtype=np.float64, copy=True)
+    org = np.broadcast_to(np.asarray(origin, dtype=np.float64), v.shape)
+    with np.errstate(invalid="ignore"):
+        low = (out < lo) & (v >= lo) & (v <= hi)
+        high = (out > hi) & (v >= lo) & (v <= hi)
+    if low.any():
+        up = org[low] + np.ceil((lo - org[low]) / step - 1e-9) * step
+        out[low] = np.where(up <= hi, up, out[low])
+    if high.any():
+        down = org[high] + np.floor((hi - org[high]) / step + 1e-9) * step
+        out[high] = np.where(down >= lo, down, out[high])
+    return out
+
+
 def values_to_column(v: np.ndarray, col: ColumnSchema,
-                     categories: np.ndarray | None = None) -> pl.Series:
+                     categories: np.ndarray | None = None,
+                     bounds: tuple[float, float] | None = None) -> pl.Series:
+    """Generated model values as the column's values. ``bounds``: the hard bounds of the
+    marginal that generated ``v`` (``models.marginals.hard_bounds``); rounding to the column's
+    step never takes a value beyond them (``inward``)."""
     v = np.asarray(v, dtype=np.float64)
     null = np.isnan(v)
     lt = col.logical_type
@@ -319,13 +349,25 @@ def values_to_column(v: np.ndarray, col: ColumnSchema,
         if is_date_number_column(col):
             num = pl.Series(name, days_date_number(np.where(null, np.nan, v))).fill_nan(None)
             return num.cast(_target_dtype(col), strict=False)
+        # a last guard: every generated date is one a date can hold (years 1 to 9999, and
+        # the range of the column's time unit), so generation never returns a column that
+        # cannot be read or written; the models keep within the stored bounds before this
         if col.is_date or col.datetime_unit == "d":
-            ints = np.where(null, 0, np.rint(v)).astype(np.int64)
+            days = np.clip(v, *DATE_DAYS)
+            ints = np.where(null, 0, inward(days, np.rint(days), bounds, 1.0)).astype(np.int64)
             s = pl.Series(name, ints).cast(pl.Int32).cast(pl.Date)
         else:
-            ints = np.where(null, 0, np.rint(v)).astype(np.int64)
-            s = pl.Series(name, ints).cast(pl.Datetime("us"))
             target = _target_dtype(col)
+            unit = target.time_unit if isinstance(target, pl.Datetime) and target.time_unit \
+                else "us"
+            us = np.clip(v, *_datetime_us_range(unit))
+            ints = np.where(null, 0, inward(us, np.rint(us), bounds, 1.0))
+            if unit in ("ms", "s") and bounds is not None:
+                # the cast to a coarser unit below truncates: a value at a bound is put on
+                # that unit's step inside it
+                size = 1e3 if unit == "ms" else 1e6
+                ints = np.where(null, 0, inward(us, np.floor(ints / size) * size, bounds, size))
+            s = pl.Series(name, ints.astype(np.int64)).cast(pl.Datetime("us"))
             if isinstance(target, pl.Datetime) and target.time_unit not in (None, "us"):
                 s = s.dt.cast_time_unit(target.time_unit)
             if col.timezone:
@@ -340,9 +382,9 @@ def values_to_column(v: np.ndarray, col: ColumnSchema,
         return s
     vals = v.copy()
     if col.decimals is not None and not col.integer_valued:
-        vals = np.round(vals, col.decimals)
+        vals = inward(v, np.round(vals, col.decimals), bounds, 10.0 ** -int(col.decimals))
     if col.integer_valued:
-        vals = np.rint(vals)
+        vals = inward(v, np.rint(vals), bounds, 1.0)
     target = _target_dtype(col)
     if _is_numeric_string(col) and target == pl.String:
         return _numeric_strings(name, vals, null, col)
@@ -353,6 +395,28 @@ def values_to_column(v: np.ndarray, col: ColumnSchema,
             vals = np.clip(vals, *bounds)
     s = pl.Series(name, np.where(null, np.nan, vals)).fill_nan(None)
     return s.cast(target, strict=False)
+
+
+#: days since 1970-01-01 of 0001-01-01 and 9999-12-31: the dates Python and every writer read
+DATE_DAYS = (-719_162.0, 2_932_896.0)
+
+
+def _datetime_us_range(unit: str) -> tuple[float, float]:
+    """Microseconds since 1970 that a datetime of ``unit`` can hold and Python can read:
+    years 1 to 9999, and for nanoseconds the range of a 64-bit count (1677 to 2262)."""
+    lo, hi = DATE_DAYS[0] * 86_400e6, (DATE_DAYS[1] + 1) * 86_400e6 - 1.0
+    if unit == "ns":
+        lo, hi = max(lo, -9.2e15), min(hi, 9.2e15)
+    return lo, hi
+
+
+def datetime_value_range(col: ColumnSchema) -> tuple[float, float]:
+    """The values (day numbers, or microseconds) a date or datetime column's type can hold
+    and Python can read (``DATE_DAYS``, ``_datetime_us_range``)."""
+    if col.is_date or col.datetime_unit == "d":
+        return DATE_DAYS
+    unit = "ns" if "'ns'" in str(col.physical_dtype) or '"ns"' in str(col.physical_dtype)         else "us"
+    return _datetime_us_range(unit)
 
 
 def _int_bounds(dtype: pl.DataType) -> tuple[float, float] | None:

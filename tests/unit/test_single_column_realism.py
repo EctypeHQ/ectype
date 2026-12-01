@@ -286,7 +286,17 @@ def test_written_form_detected():
                                policy="standard")
     assert col.logical_type == LogicalType.CONTINUOUS
     width, decimals, na = numeric_style(col.pattern)
-    assert width == 12 and na == "-"
+    # five cells written "-" are fewer than the minimum: no missing-value token is stored
+    # (ADR-0031, third form; they are read as empty cells), from the minimum on it is
+    assert width == 12 and na is None
+    values = _fixed_width_numbers(4_000, 0).to_list()
+    plain = [i for i, v in enumerate(values) if v.strip() != "-"][:5]
+    for i in plain:
+        values[i] = "-".rjust(12)
+    (col10,) = profile_structure(pl.DataFrame({"value": pl.Series("value", values,
+                                                                  dtype=pl.String)}),
+                                 policy="standard")
+    assert numeric_style(col10.pattern)[2] == "-"
     assert decimals[0] == 1 and decimals[3] == 0 and decimals[5] == 0
     assert any("written as in the source" in note for note in col.notes)
     # plain numbers as text (no padding, one form): the pattern is the bare parse rule

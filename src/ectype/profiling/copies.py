@@ -80,7 +80,15 @@ import numpy as np
 import polars as pl
 from scipy import stats
 
-from ectype.fingerprint.disclosure import coarsen, resolve_policy
+from ectype.fingerprint.disclosure import (
+    coarsen,
+    count_minimum,
+    count_without,
+    distinct_kept,
+    resolve_policy,
+    stored_count,
+    stored_rate,
+)
 from ectype.fingerprint.expressions import Binary, Call, Column, Literal, Node, unparse
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec, TransformSpec
 from ectype.io.values import column_to_values
@@ -223,14 +231,17 @@ class Copy:
             if self.exceptions:
                 text += "; " + tolerance.note(self.verdict, pol, breaks="are not a copy")
             return text
-        share = float(coarsen(self.agreement, pol))
+        # stored counts (ADR-0031): the rows compared and the share that agrees
+        compared = stored_count(self.compared, self.rows, pol)
+        share = float(coarsen(stored_rate(self.agreement, self.compared, pol), pol))
         text = (f"a near-copy of {self.base!r} ({self.function_text()}): equal on "
-                f"{share:.1%} of the {self.compared} source rows where either is filled; "
+                f"{share:.1%} of the {compared} source rows where either is filled; "
                 f"where it differs its value is modeled (hidden column "
                 f"{self.transform().params['latent']}), and about that share of generated "
                 f"rows differ")
-        if self.target_only_nulls:
-            text += (f"; {self.target_only_nulls} rows where it is empty and "
+        empty = stored_count(self.target_only_nulls, self.rows, pol)     # R6
+        if empty:
+            text += (f"; {empty} rows where it is empty and "
                      f"{self.base!r} is not are generated as copies")
         return text
 
@@ -239,15 +250,15 @@ class Copy:
             "column": self.column, "base": self.base,
             "form": "computed" if self.computed else "near_copy",
             "function": self.expression,
-            "agreement": coarsen(self.agreement, policy),
+            "agreement": coarsen(stored_rate(self.agreement, self.compared, policy), policy),
             "chance_agreement": coarsen(self.chance, policy),
             "kappa": coarsen(self.kappa, policy),
-            "rows": self.compared,
+            "rows": stored_count(self.compared, self.rows, policy),
             **self.verdict.record(policy)}
         if not self.computed:
             out["latent"] = self.transform().params["latent"]
-        if self.target_only_nulls:
-            out["target_only_nulls"] = self.target_only_nulls
+        if stored_count(self.target_only_nulls, self.rows, policy):
+            out["target_only_nulls"] = stored_count(self.target_only_nulls, self.rows, policy)
         return out
 
 
@@ -359,8 +370,18 @@ def detect_copies(df: pl.DataFrame, columns: Sequence[ColumnSchema],
                if c.name in df.columns and c.role == Role.FEATURE
                and not c.name.startswith("__") and c.name not in skip
                and _family(c) is not None}
-    many = [name for name in schemas
-            if df.get_column(name).drop_nulls().n_unique() >= MIN_DISTINCT]
+    few = count_minimum(pol)
+
+    def n_distinct(s: pl.Series) -> int:
+        """Distinct values of ``s``; under a minimum above 1 with ``m - 1`` rows taken away,
+        the rarest first (ADR-0031, R3)."""
+        if few <= 1:
+            return int(s.drop_nulls().n_unique())
+        # (unique_counts: a bare series of counts, so no result column can meet the
+        # column's own name)
+        return distinct_kept(s.drop_nulls().unique_counts().to_numpy(), pol)
+
+    many = [name for name in schemas if n_distinct(df.get_column(name)) >= MIN_DISTINCT]
     if n < 2 or len(many) < 2:
         return [], diag
     vals = _Values(df, schemas)
@@ -404,16 +425,38 @@ def detect_copies(df: pl.DataFrame, columns: Sequence[ColumnSchema],
     found: list[Copy] = []
     refused: dict[tuple[str, str], str] = {}
     best: dict[tuple[str, str], Copy] = {}
+    none_of: dict[tuple[str, str], np.ndarray] = {}
     for base, tgt, scale, dec in screened:
         a, b = vals.get(base), vals.get(tgt)
         fa = _apply(a, scale, dec)
         same = _same(fa, b)
         either = ~(np.isnan(fa) & np.isnan(b))
+        # fewer differing rows than the minimum are none (ADR-0031, third form): every number
+        # of the candidate (agreement, chance agreement, kappa, distinct values, empty cells)
+        # reads the target as the copy on them
+        differ = either & ~same
+        none = np.zeros(n, dtype=bool)
+        if 0 < int(differ.sum()) < few:
+            none = differ
+        elif few > 1:
+            # so are fewer than m rows whose target is empty where f(base) is not (R1): read
+            # as copies, they decide neither the direction nor the numbers of the copy
+            empty = np.isnan(b) & ~np.isnan(fa)
+            if 0 < int(empty.sum()) < few:
+                none = empty
+        if none.any():
+            b = np.where(none, fa, b)
+            same = _same(fa, b)
+            either = ~(np.isnan(fa) & np.isnan(b))
         compared = int(either.sum())
         agreeing = int((same & either).sum())
         if compared == 0 or agreeing / compared < MIN_AGREEMENT:
             continue
-        distinct = int(np.unique(b[same & ~np.isnan(b)]).size)
+        kept_b = b[same & ~np.isnan(b)]
+        if few <= 1:
+            distinct = int(np.unique(kept_b).size)
+        else:                                      # R3, as for the columns above
+            distinct = distinct_kept(np.unique(kept_b, return_counts=True)[1], pol)
         chance = _chance(fa, b, either)
         cand = Copy(tgt, base, str(_family(schemas[tgt])), scale, dec, n, compared, agreeing,
                     chance, distinct, int((np.isnan(b) & ~np.isnan(fa)).sum()),
@@ -423,6 +466,7 @@ def detect_copies(df: pl.DataFrame, columns: Sequence[ColumnSchema],
         if key in best and best[key].agreeing >= cand.agreeing:
             continue
         best[key] = cand
+        none_of[key] = none
     contexts: list[tolerance.Context] = []
 
     def judge(wrong: np.ndarray | None, own: list[str]) -> tolerance.Verdict:
@@ -436,13 +480,15 @@ def detect_copies(df: pl.DataFrame, columns: Sequence[ColumnSchema],
                                lambda: contexts[0].scattered(wrong, own))
 
     for (base, tgt), cand in best.items():
-        why = _evidence(cand, tested)
+        why = _evidence(cand, tested, pol)
         if why:
             refused[(base, tgt)] = why
             continue
         wrong = None
         if cand.exceptions:
             wrong = ~_same(_apply(vals.get(base), cand.scale, cand.decimals), vals.get(tgt))
+            if none_of[(base, tgt)].any():
+                wrong &= ~none_of[(base, tgt)]       # the rows that are none (above)
         cand.verdict = judge(wrong, [base, tgt])
         if cand.computed:
             # a computed copy is checked with the generator's own arithmetic: the expression
@@ -450,6 +496,8 @@ def detect_copies(df: pl.DataFrame, columns: Sequence[ColumnSchema],
             wrong_x = _expression_wrong(cand, df, schemas)
             if wrong_x is None:
                 continue
+            if none_of[(base, tgt)].any():
+                wrong_x &= ~none_of[(base, tgt)]
             if wrong is None or int(wrong_x.sum()) != int(wrong.sum()):
                 verdict = judge(wrong_x, [base, tgt])
                 cand.verdict = verdict if verdict.holds else tolerance.Verdict(
@@ -475,7 +523,14 @@ def detect_copies(df: pl.DataFrame, columns: Sequence[ColumnSchema],
                     stack.append(nxt)
         return False
 
-    found.sort(key=lambda c: (-c.agreeing, c.target_only_nulls, -distinct_of[c.base],
+    def fineness(c: Copy) -> int:
+        """Distinct values of the base; two columns whose counts differ by fewer than the
+        minimum are equally fine (ADR-0031, third form: a few rows of new values decide no
+        direction), and the table's order decides."""
+        d_b, d_t = distinct_of[c.base], distinct_of.get(c.column, distinct_of[c.base])
+        return min(d_b, d_t) if abs(d_b - d_t) < few else d_b
+
+    found.sort(key=lambda c: (-c.agreeing, c.target_only_nulls, -fineness(c),
                               order.get(c.base, 0), order.get(c.column, 0)))
     for cand in found:
         key = (cand.base, cand.column)
@@ -496,16 +551,21 @@ def detect_copies(df: pl.DataFrame, columns: Sequence[ColumnSchema],
                             "which run before a computed column")
             continue
         if not cand.computed:
-            if cand.differing < floor:
-                refused[key] = (f"{cand.differing} rows differ: fewer than the "
-                                f"{floor} a near-copy needs under the "
+            # the floor holds with m - 1 rows taken away (ADR-0031, R3), the empty targets'
+            # allowance is never below m - 1 rows (R1), and the reasons quote stored counts
+            # (R6); under ``research`` all three are as released
+            if count_without(cand.differing, pol) < floor:
+                head = f"{cand.differing} rows differ" if few <= 1 else "too few rows differ"
+                refused[key] = (f"{head}: fewer than the {floor} a near-copy needs under the "
                                 f"{pol.profile} policy ({DIFFERING_SUPPORT} x "
                                 f"min_category_support)")
                 continue
-            if cand.target_only_nulls > tolerance.stray_limit(n):
-                refused[key] = (f"{cand.target_only_nulls} rows have an empty "
-                                f"{cand.column!r} where {cand.base!r} is filled: more than "
-                                f"a near-copy can keep ({tolerance.stray_limit(n)})")
+            allowed = max(tolerance.stray_limit(n), few - 1)
+            if cand.target_only_nulls > allowed:
+                head = (f"{cand.target_only_nulls} rows have" if few <= 1 else
+                        "more rows than that have")
+                refused[key] = (f"{head} an empty {cand.column!r} where {cand.base!r} is "
+                                f"filled: more than a near-copy can keep ({allowed})")
                 continue
         targets[cand.column] = cand
         bases.add(cand.base)
@@ -540,15 +600,22 @@ def _expression_wrong(c: Copy, df: pl.DataFrame, schemas: dict[str, ColumnSchema
     return np.asarray(a.ne_missing(b).to_numpy(), dtype=bool)
 
 
-def _evidence(c: Copy, tested: int) -> str:
-    """Why ``c`` is not evidence of a copy (empty when it is)."""
+def _evidence(c: Copy, tested: int, policy: DisclosurePolicySpec | None = None) -> str:
+    """Why ``c`` is not evidence of a copy (empty when it is). Under a ``policy`` whose count
+    minimum is above 1 the texts quote no count and the share of agreeing rows as the share of
+    its stored count (ADR-0031, R6); otherwise as released."""
+    stored = policy is not None and count_minimum(policy) > 1
+    agreement = (float(coarsen(stored_rate(c.agreement, c.compared, policy), policy))
+                 if stored and policy is not None else c.agreement)
     if c.agreement < MIN_AGREEMENT:
-        return f"a copy on {c.agreement:.1%} of the rows only"
+        return f"a copy on {agreement:.1%} of the rows only"
     if c.distinct < MIN_DISTINCT:
-        return (f"the agreeing rows hold {c.distinct} distinct values (fewer than "
-                f"{MIN_DISTINCT}): a dependence of few values is the joint model's")
+        held = ("fewer distinct values than " if stored else
+                f"{c.distinct} distinct values (fewer than ")
+        return (f"the agreeing rows hold {held}{MIN_DISTINCT}{'' if stored else ')'}: a "
+                f"dependence of few values is the joint model's")
     if c.kappa < MIN_KAPPA:
-        return (f"agreement {c.agreement:.1%} is close to what the marginals give by chance "
+        return (f"agreement {agreement:.1%} is close to what the marginals give by chance "
                 f"({c.chance:.1%})")
     p = float(stats.binom.sf(c.agreeing - 1, c.compared, min(max(c.chance, 1e-12), 1.0)))
     c.confidence = 1.0 - min(1.0, p * max(tested, 1))

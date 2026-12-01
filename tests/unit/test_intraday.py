@@ -68,11 +68,19 @@ def test_step_is_the_coarsest_that_holds_on_every_row(seconds, step):
     assert found.date_only == (step == D)
 
 
-def test_one_row_off_the_step_gives_the_finer_step():
+def test_rows_off_the_step_give_the_finer_step_from_the_minimum():
+    """Fewer rows than the policy minimum off the step do not decide it (ADR-0031): the
+    minute stays the step; from the minimum (10 under standard) the second is."""
     r = np.random.default_rng(1)
     sec = r.integers(0, 1_440, 2_000) * 60
-    sec[17] += 7
-    found = day.detect_column(_us(r.integers(0, 50, 2_000), sec), _stamp(), "us", STAN)
+    days = r.integers(0, 50, 2_000)
+    one = sec.copy()
+    one[17] += 7
+    found = day.detect_column(_us(days, one), _stamp(), "us", STAN)
+    assert found is not None and found.step == 60 * S
+    ten = sec.copy()
+    ten[:10] += 7
+    found = day.detect_column(_us(days, ten), _stamp(), "us", STAN)
     assert found is not None and found.step == S
 
 

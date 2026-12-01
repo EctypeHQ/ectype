@@ -176,7 +176,7 @@ Three defects in how copies and tails were drawn were found late, by the validat
 - **Bagging.** `n_trees=3` gains 0.01 to 0.02 in detection AUC for two and a half times the fit time and size; one tree is the default.
 
 ## Integration
-Not applied here (`plugins.py` and `profiler.py` belong to the coordinator). Until then `chain_copula` is not registered, and `Profiler(joint="chain_copula")` fails as an unknown joint. The measurements above applied exactly these lines in memory.
+Not applied in this record (registering the model in `plugins.py` and `profiler.py` is a separate change). Until then `chain_copula` is not registered, and `Profiler(joint="chain_copula")` fails as an unknown joint. The measurements above applied exactly these lines in memory.
 
 `src/ectype/plugins.py`, in `_BUILTIN`, after `"ectype.models.forest",`:
 

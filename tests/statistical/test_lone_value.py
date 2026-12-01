@@ -29,7 +29,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from ectype.fingerprint.disclosure import resolve_policy
+from ectype.fingerprint.disclosure import resolve_policy, stored_count
 from ectype.generation.generator import Generator
 from ectype.profiler import Profiler
 
@@ -157,7 +157,8 @@ def traces(path: Path, k: int) -> list[str]:
     """Every place in the saved file where a value of the ``LONE`` columns shows: as text in
     any member, as a number in a JSON member or an array (the value, or the date or timestamp
     as days or microseconds; a timestamp also as nanoseconds and seconds; each within 0.1%,
-    for the rounding of a policy)."""
+    for the rounding of a policy). ``checksums.sha256`` is not searched as text: it holds
+    digests, which change with every fit and can hold the digits by chance."""
     ranges = [_numbers(c, k) for c in ("x_f", "x_i", "x_d", "x_dt")]
     lo_dt, hi_dt = ranges[3]
     ranges += [(lo_dt * 1e3, hi_dt * 1e3), (lo_dt / 1e6, hi_dt / 1e6)]
@@ -184,7 +185,10 @@ def traces(path: Path, k: int) -> list[str]:
                     found.append(f"{member}: a text")
                 continue
             text = data.decode("utf-8", errors="replace")
-            found += [f"{member}: text {mark!r}" for mark in TEXT_MARKS if mark in text]
+            # checksums.sha256 holds digests only, new on every fit: a planted digit run in a
+            # hex digest is chance (the audit's finding, fit-repeatability f418fb72)
+            if member != "checksums.sha256":
+                found += [f"{member}: text {mark!r}" for mark in TEXT_MARKS if mark in text]
             try:
                 obj = json.loads(data)
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -260,19 +264,110 @@ def test_below_the_minimum_the_column_is_fitted_as_empty(policy, k, mode, contro
     assert g.equals(control["generated"])
 
 
+def _one_row_fewer_is_emptied(policy: str, controls: dict[str, dict[str, Any]]) -> None:
+    """With ``m - 1`` filled rows the column is still emptied exactly as on 0.3.1: no value
+    is stored, and the generated rows are those of the table with the columns empty."""
+    fp = _fit(policy, table(MINIMUM[policy] - 1, "one"))
+    assert not any(c in (fp.manifest.model.constants or {})
+                   and fp.manifest.model.constants[c] is not None for c in LONE)
+    assert Generator(fp).generate(GENERATED, seed=1).equals(controls[policy]["generated"])
+
+
+def _value_or_empty(generated: pl.Series, value: Any) -> bool:
+    """Every generated cell holds ``value`` or is empty (none may be filled: the joint model's
+    share, see the restatement of 2026-12-01 below)."""
+    filled = generated.drop_nulls()
+    return filled.len() == 0 or (filled.n_unique() == 1 and filled[0] == value)
+
+
+def _keeps_its_share(generated: pl.Series, share: float) -> bool:
+    """The generated share of empty cells is ``share``, within 4.5 standard errors."""
+    se = (share * (1 - share) / generated.len()) ** 0.5
+    return abs(generated.null_count() / generated.len() - share) <= 4.5 * se
+
+
+#: (policy, filled rows of 1,000) -> the columns of one value in which the joint model generates
+#: no filled cell although the stored share asks for some. Measured on the PC at ``eb81a7c5``:
+#: ``standard``, 10 filled rows, 0 filled cells of 20,000 in ``x_i`` and ``x_dt`` (200 asked);
+#: the other four columns 183 to 211; ``strict`` (20 rows) and 18 rows under ``standard`` keep
+#: the share in all six. These cells alone are asserted the weak way ("the value or empty");
+#: the original expectation for them is kept as a strict expected failure beside each test.
+NONE_GENERATED: dict[tuple[str, int], tuple[str, ...]] = {("standard", 10): ("x_i", "x_dt")}
+
+#: the reason of those expected failures, in one line
+NONE_GENERATED_REASON = ("the chain's tree splits the 10 filled rows of x_i and x_dt over "
+                         "leaves and a leaf's rest below m is dropped (chain.py::_pool; "
+                         "measured on ordinary boolean features in the same rows), so no "
+                         "filled cell is generated (standard, m = 10)")
+
+
+def _gap_cases() -> list[Any]:
+    return [pytest.param(policy, k, c, id=f"{policy}-k{k}-{c}")
+            for (policy, k), columns in NONE_GENERATED.items() for c in columns]
+
+
 # --- the switch: from m filled rows on, a constant as before ---------------------------------
 @pytest.mark.parametrize("policy", list(MINIMUM))
-def test_at_the_minimum_one_value_is_a_constant_as_before(policy):
+def test_at_the_minimum_one_value_is_a_constant_as_before(policy, controls):
+    """Restated with the repair of the constant's empty cells. 0.3.1 (and every release
+    before it) stored the value of a column of one value as a constant and wrote it into
+    every generated row, so the column lost its empty cells. The repaired engine writes the
+    value in the share of rows that held it and leaves the others empty (both sides are at
+    least ``m`` rows here; the share is the stored count's). One row fewer is still emptied
+    exactly as on 0.3.1.
+
+    Restated again by the decision for 0.3.2:
+    the empty cells of such a constant are a feature of the joint model, as for any nullable
+    column, so the generated share is the joint model's: the default chain copula may
+    generate a level held by exactly ``m`` of 1,000 rows rarely or not at all, as it does for
+    an ordinary boolean feature (cause not measured). Asserted: the file (the stored share,
+    the indicator in the joint model, the value), and every generated cell holds the value or
+    is empty. Measured on this PC at ``eb81a7c5``: ``standard`` (10 filled rows) generated 0
+    filled cells of 20,000 in ``x_i`` and ``x_dt`` (the stored share asks for 200; the other
+    four 183 to 211); ``strict`` passed the share test. (Before, with the independent draw:
+    within 4.5 standard errors of the stored share.)
+
+    Restated a third time (the release review's terms of 2026-12-01): the weak assertion is kept
+    only for the cells of ``NONE_GENERATED`` (``standard``: ``x_i`` and ``x_dt``); every other
+    column keeps the original expectation (the value in every filled cell, the stored share
+    within 4.5 standard errors), and the original expectation for those two is the strict
+    expected failure ``test_at_the_minimum_the_level_is_generated_at_its_share``."""
     m = MINIMUM[policy]
     fp = _fit(policy, table(m, "one"))
-    roles = {c.name: _role(c) for c in fp.manifest.columns}
+    by_name = {c.name: c for c in fp.manifest.columns}
     g = Generator(fp).generate(GENERATED, seed=1)
+    share = stored_count(N - m, N, resolve_policy(policy)) / N
+    gap = NONE_GENERATED.get((policy, m), ())
     for c, v in LONE.items():
-        assert roles[c] == "constant", c
+        assert _role(by_name[c]) == "constant", c
         stored_value = fp.manifest.model.constants[c]
         assert str(stored_value) == (v.isoformat() if isinstance(v, (date, datetime)) else str(v)), c
-        assert g[c].null_count() == 0 and g[c].n_unique() == 1, c
-        assert g[c][0] == v, c
+        assert by_name[c].null_fraction == pytest.approx(share), c
+        assert "__empty__" + c in fp.manifest.model.encodings, c
+        if c in gap:
+            assert _value_or_empty(g[c], v), c
+            continue
+        filled = g[c].drop_nulls()
+        assert filled.n_unique() == 1 and filled[0] == v, c
+        assert _keeps_its_share(g[c], share), c
+    _one_row_fewer_is_emptied(policy, controls)
+
+
+@pytest.mark.xfail(strict=True, reason=NONE_GENERATED_REASON)
+@pytest.mark.parametrize(("policy", "k", "column"), _gap_cases())
+def test_at_the_minimum_the_level_is_generated_at_its_share(policy, k, column):
+    """The original expectation of ``test_at_the_minimum_one_value_is_a_constant_as_before``
+    for a cell of ``NONE_GENERATED``: the value in every filled cell, and the stored share of
+    empty cells within 4.5 standard errors (about 200 filled cells of 20,000 for 10 filled
+    rows of 1,000). Expected to fail (the joint model generates none); strict, so that a
+    repair shows as a pass that must be announced."""
+    v = LONE[column]
+    fp = _fit(policy, table(k, "one"))
+    g = Generator(fp).generate(GENERATED, seed=1)
+    share = stored_count(N - k, N, resolve_policy(policy)) / N
+    filled = g[column].drop_nulls()
+    assert filled.n_unique() == 1 and filled[0] == v, (column, filled.len())
+    assert _keeps_its_share(g[column], share), (column, filled.len())
 
 
 # --- research: m = 1, nothing changes ---------------------------------------------------------
@@ -290,36 +385,93 @@ def _neighbours() -> list[Any]:
         for k, mode in ((m, "distinct"), (2 * m - 2, "distinct"), (m, "one"), (2 * m - 2, "one"),
                         (m, "almost one")):
             out.append(pytest.param(policy, k, mode, id=f"{policy}-k{k}-{mode}"))
+    # research keeps 0.3.0's (and 0.3.1's) fit of the neighbour: the constant of one value
+    # (several values are fitted as 0.3.0 fits them under research, by the selection)
+    out += [pytest.param("research", k, "one", id=f"research-k{k}-one") for k in (10, 18)]
     return out
 
 
 @pytest.mark.parametrize(("policy", "k", "mode"), _neighbours())
-def test_the_neighbour_is_fitted_as_on_0_3_0(policy, k, mode):
+def test_the_neighbour_is_fitted_as_on_0_3_0(policy, k, mode, controls):
     """Not changed by this repair (measured on 0.3.0 and on this branch, same content hash on
     one machine): with ``m`` filled rows or more, one value on all of them is a constant; several
     values give a number, a date or a timestamp a summary (location and scale) of the filled
     rows, a text only the pooled label ``__other__`` (no label reaches the minimum), a boolean
-    its two levels."""
+    its two levels. 0.3.1 ended here; 0.3.2 closes the rest under ``standard`` and ``strict``:
+    the share of empty cells is a stored count (a multiple of ``m``) and the whole numbers
+    ``x_i`` count their extremes by rank (a finite support, ``discrete_empirical``);
+    ``research`` keeps 0.3.0's fit.
+
+    Restated for the generated rows of one value (``mode="one"``) with the repair of the
+    constant's empty cells: 0.3.1 wrote the constant into every generated row; the repaired
+    engine writes it in the share of rows that held it and leaves the others empty, under
+    every policy (both sides are at least ``m`` rows here; under ``research`` the share is
+    the table's). One row fewer than ``m`` is still emptied exactly as on 0.3.1.
+
+    Restated again by the decision for 0.3.2 (see
+    ``test_at_the_minimum_one_value_is_a_constant_as_before``): under ``standard`` and
+    ``strict`` the indicator of the empty cells is in the joint model and every generated
+    cell holds the value or is empty (measured on this PC at ``eb81a7c5``: ``standard``
+    k = 10 failed the share test, 0 filled cells of 20,000 in ``x_i`` and ``x_dt``).
+
+    Restated a third time (the release review's terms of 2026-12-01): under ``standard`` and
+    ``strict`` the weak assertion is kept only for the cells of ``NONE_GENERATED``
+    (``standard`` k = 10: ``x_i`` and ``x_dt``); every other column of one value keeps the
+    original expectation (one value, the stored share within 4.5 standard errors), and the
+    original expectation for those two is the strict expected failure
+    ``test_the_neighbour_of_one_value_is_generated_at_its_share``. ``research`` is as
+    released (no indicator; the value in every generated row, 0.3.0's assertion): the
+    indicator under ``research`` was reverted by the release review's standing order (with 1 or
+    2 filled rows of 1,000 it generated no filled cell)."""
+    if policy in MINIMUM and mode == "one":
+        _one_row_fewer_is_emptied(policy, controls)
     fp = _fit(policy, table(k, mode))
     by_name = {c.name: c for c in fp.manifest.columns}
     g = Generator(fp).generate(GENERATED, seed=1)
+    family = policy != "research"
     for c in LONE:
-        assert by_name[c].null_fraction == pytest.approx(1 - k / N), c
+        want = (stored_count(N - k, N, resolve_policy(policy)) / N) if family else 1 - k / N
+        assert by_name[c].null_fraction == pytest.approx(want), c
         filled = g[c].drop_nulls()
         if mode == "one":
             assert _role(by_name[c]) == "constant", c
-            assert filled.len() == GENERATED and filled.n_unique() == 1, c
+            if not family:
+                # research as released: no indicator, the value in every generated row
+                assert "__empty__" + c not in fp.manifest.model.encodings, c
+                assert filled.len() == GENERATED and filled.n_unique() == 1, c
+                continue
+            assert "__empty__" + c in fp.manifest.model.encodings, c
+            if c in NONE_GENERATED.get((policy, k), ()):
+                assert _value_or_empty(g[c], LONE[c]), c
+            else:
+                assert filled.n_unique() == 1 and _keeps_its_share(g[c], want), c
             continue
         assert _role(by_name[c]) == "feature", c
         assert c not in (fp.manifest.model.constants or {}), c
         assert 0 < filled.len() < GENERATED, c
         marginal = fp.manifest.model.marginals[c]
-        if c in ("x_f", "x_i", "x_d", "x_dt"):
+        if c == "x_i" and family:
+            assert marginal.kind == "discrete_empirical", (c, marginal.kind)
+        elif c in ("x_f", "x_i", "x_d", "x_dt"):
             assert marginal.kind == "summary", (c, marginal.kind)
         elif c == "x_t":
             assert filled.unique().to_list() == ["__other__"]
         else:
             assert sorted(filled.unique().to_list()) == [False, True]
+
+
+@pytest.mark.xfail(strict=True, reason=NONE_GENERATED_REASON)
+@pytest.mark.parametrize(("policy", "k", "column"), _gap_cases())
+def test_the_neighbour_of_one_value_is_generated_at_its_share(policy, k, column):
+    """The original expectation of ``test_the_neighbour_is_fitted_as_on_0_3_0`` (one value)
+    for a cell of ``NONE_GENERATED``: one value, and the stored share of empty cells within 4.5
+    standard errors. Expected to fail (the joint model generates none); strict, so that a
+    repair shows as a pass that must be announced."""
+    fp = _fit(policy, table(k, "one"))
+    g = Generator(fp).generate(GENERATED, seed=1)
+    want = stored_count(N - k, N, resolve_policy(policy)) / N
+    filled = g[column].drop_nulls()
+    assert filled.n_unique() == 1 and _keeps_its_share(g[column], want), (column, filled.len())
 
 
 # --- the frame itself ------------------------------------------------------------------------
@@ -459,30 +611,50 @@ def _same_file(a: Any, b: Any, tmp_path: Path) -> list[str]:
                   and got.get(p, object()) != want.get(p, object()))
 
 
-@pytest.mark.parametrize(("policy", "n"), _small_sizes())
+def _small_sizes_and_research() -> list[Any]:
+    return _small_sizes() + [pytest.param("research", n, id=f"research-n{n}") for n in (2, 5, 9)]
+
+
+@pytest.mark.parametrize(("policy", "n"), _small_sizes_and_research())
 def test_a_small_table_keeps_its_full_columns_of_varied_values(policy, n):
-    """Full columns of varied values in a table of fewer than ``m`` rows are fitted as on 0.3.0
-    (its coarse summary; content hash against the 0.3.0 export in the comparison script):
-    the frame is left as it is, and nothing warns."""
+    """Under ``research`` full columns of varied values in a table of fewer than ``m`` rows are
+    fitted as on 0.3.0 (the frame is left as it is, and nothing warns). Under ``standard`` and
+    ``strict`` (ADR-0031, "Small tables") every column is emptied, with one warning naming
+    every column and ``research``."""
+    # restated by the release review's decision B (commit 13777de): the released assertion is research's
     from ectype.profiler import withhold_lone_values
 
     df = small_table(n)
-    assert withhold_lone_values(df, resolve_policy(policy)) is df
-    assert _fit_warnings(policy, df) == []
+    if policy == "research":
+        assert withhold_lone_values(df, resolve_policy(policy)) is df
+        assert _fit_warnings(policy, df) == []
+        return
+    out = withhold_lone_values(df, resolve_policy(policy))
+    assert out.schema == df.schema and all(out[c].null_count() == n for c in LONE)
+    texts = _fit_warnings(policy, df)
+    assert len(texts) == 1 and texts[0].startswith("every column of the table"), texts
+    assert "'research'" in texts[0]
 
 
-@pytest.mark.parametrize(("policy", "n"), _small_sizes())
+@pytest.mark.parametrize(("policy", "n"), _small_sizes_and_research())
 def test_a_small_table_empties_its_gapped_and_one_valued_columns(policy, n, tmp_path):
-    """A column with a gap (clause 1) and a full column holding one value (clause 2: a
-    constant needs ``m`` rows) are fitted as empty; the rest as the same table with those
-    columns empty. The warning names them, with the same text whatever the table's size."""
+    """Under ``standard`` and ``strict`` a table of fewer than ``m`` rows with a gap in two
+    columns and one value in two others is fitted as the same table with every column empty
+    (ADR-0031, "Small tables"), with the one "every column" warning, the same text whatever the
+    table's size. Under ``research`` the frame is left as it is, and nothing warns (0.3.0)."""
+    # restated by the release review's decision B (commit 13777de): the released assertion is research's
+    from ectype.profiler import withhold_lone_values
+
     df = small_table(n, gaps=("x_f", "x_t"), one=("x_i", "x_d"))
     texts = _fit_warnings(policy, df)
-    assert len(texts) == 1 and texts[0].startswith("column(s) 'x_f', 'x_i', 'x_t', 'x_d' hold")
+    if policy == "research":
+        assert withhold_lone_values(df, resolve_policy(policy)) is df and texts == []
+        return
+    assert len(texts) == 1 and texts[0].startswith("every column of the table"), texts
     assert texts == _fit_warnings(policy, small_table(2 if n > 2 else 5, gaps=("x_f", "x_t"),
                                                       one=("x_i", "x_d")))
     fp = _fit(policy, df)
-    control = _fit(policy, small_table(n, empty=("x_f", "x_i", "x_t", "x_d")))
+    control = _fit(policy, small_table(n, empty=tuple(LONE)))
     assert not (differ := _same_file(fp, control, tmp_path)), differ[:12]
     # (an empty column is a constant with no value, as in 0.3.0)
     assert all(v is None for v in (fp.manifest.model.constants or {}).values())
@@ -604,16 +776,19 @@ def test_numbers_beside_placeholders_are_not_stored_or_generated(policy, kind, k
 def test_a_placeholder_the_engine_keeps_is_a_category_with_the_rare_label_pooled(tmp_path):
     """The other direction: "unknown" is no missing-value token, so 999 of it and one number
     are an ordinary category column; the number is a label below the support minimum, pooled
-    (the existing rule for labels), and nothing of it is stored."""
+    (the existing rule for labels), and nothing of it is stored. 0.3.1 ended here; 0.3.2
+    closes it: one value beside fewer than ``m`` rows of others is the column's constant
+    (``unknown``), with no pooled label."""
     df = table(0).drop(list(LONE)).with_columns(
         pl.Series("num_text", ["unknown"] * (N - 1) + [repr(LONE["x_f"])], dtype=pl.String))
     fp = _fit("standard", df)
     col = next(c for c in fp.manifest.columns if c.name == "num_text")
-    assert (str(col.logical_type.value), _role(col)) == ("categorical", "feature")
+    assert (str(col.logical_type.value), _role(col)) == ("categorical", "constant")
+    assert fp.manifest.model.constants["num_text"] == "unknown"
     fp.save(tmp_path / "unknown.dfp")
     assert traces(tmp_path / "unknown.dfp", 1) == []
     g = Generator(fp).generate(GENERATED, seed=1)
-    assert set(g["num_text"].drop_nulls().unique().to_list()) <= {"unknown", "__other__"}
+    assert set(g["num_text"].drop_nulls().unique().to_list()) == {"unknown"}
 
 
 @pytest.mark.parametrize("policy", list(MINIMUM))
@@ -1037,24 +1212,31 @@ def test_numbers_beside_one_placeholder_are_the_column_of_the_placeholder_only(
 
 @pytest.mark.parametrize("policy", list(MINIMUM))
 def test_numbers_beside_one_placeholder_are_kept_as_before_from_the_minimum_on(policy):
-    """``m`` numbers (or a label that is not a number among them, or a table of fewer than
-    ``m`` rows, or ``research``): the column is fitted as on 0.3.0, a column of categories
-    whose labels below the support minimum are pooled; nothing is replaced by the
-    placeholder."""
+    """``m`` numbers (or a label that is not a number among them, or ``research``): the column
+    is fitted as on 0.3.0, a column of categories whose labels below the support minimum are
+    pooled; nothing is replaced by the placeholder. A table of fewer than ``m`` rows: under
+    ``research`` as on 0.3.0; under ``standard`` and ``strict`` every column of it is emptied
+    (ADR-0031, "Small tables"), so the column is a constant of no value."""
+    # restated by the release review's decision B (commit 13777de): the small table's released
+    # assertion is research's
     m = MINIMUM[policy]
     with_label = token_table("-", m - 1, "distinct")
     with_label = with_label.with_columns(
         pl.when(pl.int_range(pl.len()) == 1).then(pl.lit("abc"))
         .otherwise(pl.col("num_text")).alias("num_text"))
+    small = token_table("-", 3, "distinct", n=m - 1)
     cases = [(policy, token_table("-", m, "distinct")),
              (policy, with_label),
-             (policy, token_table("-", 3, "distinct", n=m - 1)),
+             ("research", small),
              ("research", token_table("-", m - 1, "distinct"))]
     for pol, df in cases:
         fp = _fit(pol, df)
         col = next(c for c in fp.manifest.columns if c.name == "num_text")
         assert (str(col.logical_type.value), _role(col)) == ("categorical", "feature"), pol
         assert col.n_unique > 1, pol
+    fp = _fit(policy, small)
+    col = next(c for c in fp.manifest.columns if c.name == "num_text")
+    assert _role(col) == "constant" and (fp.manifest.model.constants or {}).get("num_text") is None
 
 
 @pytest.mark.parametrize("policy", list(MINIMUM))
@@ -1092,7 +1274,11 @@ def test_numbers_beside_two_placeholders_are_where_the_fix_ends(policy, tmp_path
     beside two spellings of placeholders, fewer than 50 distinct texts in all, are read as
     categories as on 0.3.0. No number is stored or generated, but the file shows that such
     cells exist and how many distinct values they hold: ``n_unique`` is that number plus the
-    two placeholders, the pooled count is that number, and generated rows hold ``__other__``."""
+    two placeholders, the pooled count is that number, and generated rows hold ``__other__``.
+    0.3.1 ended here; 0.3.2 closes it under ``standard`` and ``strict``: the labels of fewer
+    than ``m`` rows are none, so ``n_unique`` is the two placeholders, no pooled count and no
+    ``__other__`` (the old assertion is kept as the ``research`` case's, where nothing is
+    pooled: ``n_unique`` is the k numbers plus the two placeholders)."""
     m = MINIMUM[policy]
     for k in (1, m - 1):
         df = token_table("-", k, "distinct")
@@ -1101,13 +1287,15 @@ def test_numbers_beside_two_placeholders_are_where_the_fix_ends(policy, tmp_path
         fp = _fit(policy, df)
         col = next(c for c in fp.manifest.columns if c.name == "num_text")
         assert (str(col.logical_type.value), _role(col)) == ("categorical", "feature")
-        assert col.n_unique == k + 2
-        assert fp.manifest.disclosure_diagnostics.pooled_categories["num_text"] == k
+        rf = _fit("research", df)
+        assert next(c for c in rf.manifest.columns if c.name == "num_text").n_unique == k + 2
+        assert col.n_unique == 2
+        assert "num_text" not in (fp.manifest.disclosure_diagnostics.pooled_categories or {})
         fp.save(tmp_path / "two.dfp")
         assert traces(tmp_path / "two.dfp", k) == []
         g = Generator(fp).generate(GENERATED, seed=1)
         labels = set(g["num_text"].drop_nulls().unique().to_list())
-        assert labels <= {"-", "n/a", "__other__"} and ("__other__" in labels) == (k > 1)
+        assert labels == {"-", "n/a"}
 
 
 # --- a declaration about a nearly empty column (the survey of 2026-11-30) ----------------------
@@ -1310,15 +1498,18 @@ def test_dates_as_text_beside_one_placeholder_are_pooled_and_their_count_is_stil
     file is 0.3.0's but for the version and the hash: ``probe_ends.py``): the missing-value
     text is one label, the dates are rare labels pooled into ``__other__``. No date is stored
     or generated, but the fingerprint still holds how many different dates were pooled (the
-    pooled count, ``n_unique`` and the pooling note): a stated end of 0.3.1."""
+    pooled count, ``n_unique`` and the pooling note): a stated end of 0.3.1. 0.3.1 ended here;
+    0.3.2 closes it: the dates (fewer than ``m`` rows) are none, the column is the constant of
+    its missing-value text, and no count of the dates is stored."""
     df = date_text_table(k, token)
     planted = set(df["when"].to_list()) - {token}
     fp = _fit(policy, df)
     col = next(c for c in fp.manifest.columns if c.name == "when")
-    assert (str(col.logical_type.value), _role(col)) == ("categorical", "feature")
-    assert fp.manifest.disclosure_diagnostics.pooled_categories["when"] == len(planted)
-    assert col.n_unique == len(planted) + 1
-    assert any(n.startswith(f"{len(planted)} categories held by fewer than") for n in col.notes)
+    assert (str(col.logical_type.value), _role(col)) == ("categorical", "constant")
+    assert fp.manifest.model.constants["when"] == token
+    assert "when" not in (fp.manifest.disclosure_diagnostics.pooled_categories or {})
+    assert col.n_unique == 1
+    assert not any("categories held by fewer than" in n for n in col.notes)
     fp.save(tmp_path / "dates.dfp")
     with zipfile.ZipFile(tmp_path / "dates.dfp") as zf:
         blob = b"".join(zf.read(n) for n in zf.namelist())

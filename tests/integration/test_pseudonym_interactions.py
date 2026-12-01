@@ -6,7 +6,8 @@ tested alone:
 * ``contractor_name`` / ``contractor_phone``: 400 fabricated contractors with power-law
   frequencies, a third of the rows empty (pseudonymised by default);
 * ``applied -> issue -> completed``: date gaps that do not depend on their base (adopted as
-  ``difference`` transforms; a few ``issue`` rows are out of order, so that one is signed);
+  ``difference`` transforms; six ``issue`` rows are out of order, fewer than the policy
+  minimum, so that one is not signed, ADR-0031);
 * ``status = max(issue, 2007-03-15) + lag``: never before ``issue``, with a gap made of its
   base (kept as a modeled column, the ordering enforced by redraw: ``model.orderings``);
 * ``parent_ref``: a unique reference that 40% of the rows lack (an identifier with empty cells);
@@ -161,7 +162,8 @@ def test_every_feature_is_applied_to_its_columns(fp):
     model = fp.manifest.model
     differences = {t.target: t for t in model.transforms if t.kind == "difference"}
     assert differences["issue"].inputs == ["applied"]
-    assert differences["issue"].params.get("signed") is True     # a few rows are out of order
+    # six rows out of order, fewer than the policy minimum: none (ADR-0031), not signed
+    assert differences["issue"].params.get("signed") is None
     assert differences["completed"].inputs == ["issue"]
     [ordering] = model.orderings                                  # status keeps its marginal
     assert ordering.target == "status" and ordering.lower == ["issue"]
@@ -187,10 +189,11 @@ def test_generated_rows_hold_all_three_properties(fp, source, synthetic):
     tokens = len(set(synthetic["contractor_name"].drop_nulls().to_list())
                  & (stored - {"__other__"}))
     assert 0.8 * kept <= tokens <= kept
-    # the enforced ordering holds in every row; the signed difference keeps a few out of order
+    # the enforced ordering holds in every row, and so does the difference: the six source
+    # rows out of order are fewer than the policy minimum and are not reproduced
     assert float(np.nanmin(_days(synthetic, "status") - _days(synthetic, "issue"))) >= 0
     gap = _days(synthetic, "issue") - _days(synthetic, "applied")
-    assert 0 < np.mean(gap < 0) < 0.005
+    assert np.mean(gap < 0) == 0
     done = _days(synthetic, "completed") - _days(synthetic, "issue")
     assert float(np.nanmin(done)) >= 0
     assert abs(synthetic["completed"].null_count() / N - 0.18) < 0.02

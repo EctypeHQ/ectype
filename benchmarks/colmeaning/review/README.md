@@ -13,7 +13,7 @@ The review had two analysts working one after the other:
    `76fa506ecd084fd6e5eb63ea4ae5b1a0aa97fa2b`). Only after that commit did they read the
    proposals. Every disagreement was recomputed, and the final ruling per proposal row was
    written to `check_rulings.tsv` (commit 3ae86e6).
-3. The coordinator, acting for the owner, approved the 90 rulings with the reviewer's
+3. The maintainer approved the 90 rulings with the reviewer's
    amendments. The approved rulings were then applied to `../labels_src.tsv`. The confidence
    of each ruled field is the lower of the two analysts': `sure` only where both were high.
 

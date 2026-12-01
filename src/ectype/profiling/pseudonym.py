@@ -19,7 +19,11 @@ Tokens
   unrelated assignment; equal tokens in two fingerprints mean nothing. Only someone who
   already holds every value of the column with its count can recompute the assignment, and
   they learn nothing from it. No token is a hash, an encryption or any other function of the
-  single value it stands for.
+  single value it stands for. Under a policy with a minimum ``m`` above 1 (ADR-0031) the
+  digest is of what the fingerprint stores for the column (its counts after pooling, the row
+  count) and of the values held by at least ``m`` rows, without their counts
+  (``_stored_streams``): fewer than ``m`` rows of any value then decide no token, and the
+  file alone still cannot rebuild the stream.
 * **Visibly different in every fingerprint.** Numbered tokens carry a four-character tag
   drawn from the same stream (``company_k7q2_0042``). Two fingerprints, or one table fitted
   with two seeds, therefore never share a token by accident: nobody joins synthetic tables on
@@ -60,7 +64,13 @@ import numpy as np
 import polars as pl
 
 from ectype.errors import ProfilingError
-from ectype.fingerprint.disclosure import OTHER
+from ectype.fingerprint.disclosure import (
+    OTHER,
+    count_minimum,
+    pool_categories,
+    stored_count,
+    stored_partition,
+)
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec
 from ectype.generation.identifiers import size_law_mean
 from ectype.io.values import category_labels
@@ -231,18 +241,30 @@ def _int_limit(dtype: pl.DataType) -> float:
 
 
 def _shape_tokens(name: str, levels: pl.Series, n: int, taken: set[str], min_levels: int,
-                  rng: np.random.Generator, dtype: pl.DataType | None) -> list[str] | None:
+                  rng: np.random.Generator, dtype: pl.DataType | None, *,
+                  n_values: int | None = None, extra: int = 0,
+                  positional: bool = False, room_for: int | None = None
+                  ) -> list[str] | None:
     """``n`` distinct shape-preserving tokens, none of them in ``taken``; ``None`` when the
-    column's shapes have too little room (text columns then use indexed tokens)."""
+    column's shapes have too little room (text columns then use indexed tokens).
+    ``n_values`` (default: ``len(taken)``) is the number of the column's values the shapes
+    must have room for; ``extra`` tokens drawn in another call count for the fallback width.
+    ``positional`` (ADR-0031, a minimum above 1): a token drawn again (it met a source value
+    or an earlier token) is drawn from a stream of its own position and attempt, so a
+    collision changes that token only, not the other tokens drawn again with it.
+    ``room_for`` (a minimum above 1): the count the fallback width is sized for, in place of
+    the values and tokens counted one by one."""
     numeric = dtype is not None
-    shapes, weights = _common_shapes(levels, min_levels, len(taken), numeric)
+    n_values = len(taken) if n_values is None else n_values
+    shapes, weights = _common_shapes(levels, min_levels, n_values, numeric)
     limit = _int_limit(dtype) if dtype is not None else math.inf
     if numeric:
         fits = [i for i, s in enumerate(shapes) if 10.0 ** max(s.count("9") - 1, 0) <= limit]
         shapes, weights = [shapes[i] for i in fits], weights[fits]
         if not shapes:
             # no common digit count has room: use the shortest width that does
-            d = max(2, math.ceil(math.log10(CAPACITY_FACTOR * (len(taken) + n + 1) / 9.0)) + 1)
+            count = n_values + n + extra if room_for is None else room_for
+            d = max(2, math.ceil(math.log10(CAPACITY_FACTOR * (count + 1) / 9.0)) + 1)
             if 10.0 ** (d - 1) > limit:
                 raise ProfilingError(
                     f"cannot pseudonymise column {name!r}: its integer dtype {dtype} has no "
@@ -252,6 +274,7 @@ def _shape_tokens(name: str, levels: pl.Series, n: int, taken: set[str], min_lev
     if not shapes:
         return None
     roomiest = max(range(len(shapes)), key=lambda i: _capacity(shapes[i], numeric))
+    retry_base = int(rng.integers(0, 2 ** 63)) if positional else 0
     picks = rng.choice(len(shapes), size=n, p=weights)
     out = np.empty(n, dtype=object)
     todo = np.arange(n)
@@ -262,9 +285,15 @@ def _shape_tokens(name: str, levels: pl.Series, n: int, taken: set[str], min_lev
         # after repeated collisions the remaining tokens take the roomiest shape
         k = picks[todo] if attempt < _MAX_DRAWS // 2 else np.full(todo.size, roomiest)
         drawn = np.empty(todo.size, dtype=object)
-        for i in np.unique(k):
-            rows = np.flatnonzero(k == i)
-            drawn[rows] = _fill_many(shapes[int(i)], rows.size, rng, numeric)
+        if positional and attempt > 0:
+            for j, pos in enumerate(todo.tolist()):
+                drawn[j] = _fill_many(shapes[int(k[j])], 1,
+                                      stream(retry_base, "retry", int(pos), attempt),
+                                      numeric)[0]
+        else:
+            for i in np.unique(k):
+                rows = np.flatnonzero(k == i)
+                drawn[rows] = _fill_many(shapes[int(i)], rows.size, rng, numeric)
         retry = []
         for pos, tok in zip(todo.tolist(), drawn.tolist()):
             if tok in used or (numeric and float(tok) > limit):
@@ -313,6 +342,47 @@ def _stream(seed: int, name: str, levels: list[str], counts: list[int]) -> np.ra
     return stream(int.from_bytes(h.digest()[:16], "little"), "pseudonym", name)
 
 
+def _stored_parts(levels: list[str], counts: list[int], rows: int,
+                  policy: DisclosurePolicySpec) -> tuple[list[str], list[int], int]:
+    """The counts the categorical marginal stores for a column with these levels (ADR-0031):
+    the levels pooled as ``pool_categories`` does (``__other__`` last), then a partition of
+    the stored count of the filled rows, as ``profiling.univariate`` stores them. Returns the
+    pooled labels, their stored counts and the stored count of the filled rows."""
+    kept, kc, _ = pool_categories(np.asarray(levels, dtype=str),
+                                  np.asarray(counts, dtype=np.int64), policy)
+    filled = stored_count(int(sum(counts)), int(rows), policy)
+    parts = stored_partition(kc, filled, policy) if len(kc) else np.zeros(0)
+    return ([str(x) for x in kept.tolist()], [int(round(float(c))) for c in parts.tolist()],
+            int(filled))
+
+
+def _stored_streams(seed: int, name: str, levels: list[str], counts: list[int], rows: int,
+                    policy: DisclosurePolicySpec
+                    ) -> tuple[np.random.Generator, np.random.Generator]:
+    """The token streams under a policy with a minimum above 1 (ADR-0031): seeded from the fit
+    seed, the column name, the counts the categorical marginal stores for the column (the
+    levels pooled as ``pool_categories`` does, then a partition of the stored count of the
+    filled rows, as ``profiling.univariate`` stores them) and a digest of the values held by
+    at least ``m`` rows (sorted, without their counts). So two tables whose stored counts and
+    whose values of at least ``m`` rows are equal draw the same tokens, fewer than ``m`` rows
+    of any value decide none of them, and the file alone cannot rebuild the stream (a holder
+    of the fingerprint could otherwise replay it and read a source value off a token the fit
+    skipped because it equals one). Returns the stream of the kept levels and the pool, and a
+    stream of its own for the rare levels (their number is not stored)."""
+    m = count_minimum(policy)
+    kept, parts, _ = _stored_parts(levels, counts, rows, policy)
+    h = hashlib.sha256()
+    h.update(f"ectype.pseudonym.stored\x1f{int(seed)}\x1f{name}\x1f{int(rows)}\x1f"
+             .encode("utf-8", "surrogatepass"))
+    for lab, c in zip(kept, parts):
+        h.update(f"{'o' if lab == OTHER else 'k'}{c}\x1f".encode())
+    h.update(b"\x1d")
+    for label in sorted(lv for lv, c in zip(levels, counts) if c >= m):
+        h.update(label.encode("utf-8", "surrogatepass") + b"\x1f")
+    entropy = int.from_bytes(h.digest()[:16], "little")
+    return stream(entropy, "pseudonym", name), stream(entropy, "pseudonym-rare", name)
+
+
 def _describe(style: str, tokens: list[str], levels: pl.Series) -> str:
     if style == "shape":
         shapes = sorted(set(_shapes(pl.Series(levels.name, tokens[:1000], dtype=pl.String))
@@ -352,7 +422,12 @@ def _pseudonymise_column(s: pl.Series, col: ColumnSchema, policy: DisclosurePoli
     vc = labels.drop_nulls().value_counts(name="__n__")
     all_levels = [str(x) for x in vc[:, 0].to_list()]
     all_counts = [int(x) for x in vc[:, 1].to_list()]
-    rng = _stream(seed, col.name, all_levels, all_counts)
+    if count_minimum(policy) > 1:
+        # seeded from what the fingerprint stores, not from the values (ADR-0031)
+        rng, rare_rng = _stored_streams(seed, col.name, all_levels, all_counts, s.len(), policy)
+    else:
+        rng = _stream(seed, col.name, all_levels, all_counts)
+        rare_rng = rng
 
     support = max(1, int(policy.min_category_support))
     real = sorted((lv, c) for lv, c in zip(all_levels, all_counts) if not _is_blank(lv))
@@ -360,18 +435,50 @@ def _pseudonymise_column(s: pl.Series, col: ColumnSchema, policy: DisclosurePoli
     rare = [lv for lv, c in real if c < support]
     # kept levels first, each group in an order drawn from the stream
     ordered = ([kept[i] for i in rng.permutation(len(kept))]
-               + [rare[i] for i in rng.permutation(len(rare))])
+               + [rare[i] for i in rare_rng.permutation(len(rare))])
     level_series = pl.Series(col.name, [lv for lv, _ in real], dtype=pl.String)
+    if count_minimum(policy) > 1 and kept:
+        # the style and the stand-ins' shapes are decided on the levels held by at least the
+        # minimum of rows: a rare value's shape decides nothing (ADR-0031, R2/R4). With no
+        # kept level, every level as before (the support side).
+        level_series = pl.Series(col.name, kept, dtype=pl.String)
     taken = set(all_levels)
     style = "shape" if numeric else token_style(level_series)
     pooled_rows = sum(c for _, c in real if c < support)
-    n_pool = pool_size(pooled_rows, support) if expand else 0
+    filled = sum(c for _, c in real)
+    if count_minimum(policy) > 1:
+        # the pool and its note follow the pooled rows as the marginal stores them (ADR-0031):
+        # the stored count of ``__other__`` in the stored partition, not the exact rows
+        labs, parts, filled_stored = _stored_parts(all_levels, all_counts, s.len(), policy)
+        pooled_rows = sum(c for lab, c in zip(labs, parts) if lab == OTHER)
+        filled = filled_stored
+    # fewer pooled rows than the policy's count minimum are none (ADR-0031): no stand-in pool
+    # and no note say that rare values exist
+    few_pooled = pooled_rows < count_minimum(policy)
+    n_pool = pool_size(pooled_rows, support) if expand and not few_pooled else 0
     tokens: list[str] | None = None
     pool: dict[str, Any] | None = None
     if style == "shape":
         n_stored = min(n_pool, POOL_TOKENS_MAX)
-        drawn = _shape_tokens(col.name, level_series, len(ordered) + n_stored, taken, support,
-                              rng, dtype if numeric else None)
+        shape_dtype = dtype if numeric else None
+        if rare_rng is rng:
+            drawn = _shape_tokens(col.name, level_series, len(ordered) + n_stored, taken,
+                                  support, rng, shape_dtype)
+        else:
+            # the kept levels' and the pool's tokens first, the rare levels' from their own
+            # stream: the number of rare levels draws none of the stored tokens. The room is
+            # sized for the kept levels and the stored count of the pooled rows (at least as
+            # many as the rare levels), not for the rare levels counted one by one
+            n_values = len(kept) + pooled_rows
+            room = n_values + len(kept) + n_stored + pooled_rows
+            drawn = _shape_tokens(col.name, level_series, len(kept) + n_stored, taken, support,
+                                  rng, shape_dtype, n_values=n_values, positional=True,
+                                  room_for=room)
+            if drawn is not None and rare:
+                more = _shape_tokens(col.name, level_series, len(rare), taken | set(drawn),
+                                     support, rare_rng, shape_dtype, n_values=n_values,
+                                     positional=True, room_for=room)
+                drawn = None if more is None else drawn + more
         if drawn is not None:
             k = len(kept)
             tokens = drawn[:k] + drawn[k + n_stored:]
@@ -405,8 +512,8 @@ def _pseudonymise_column(s: pl.Series, col: ColumnSchema, policy: DisclosurePoli
     note = (f"pseudonymised: every value replaced by {_describe(style, tokens, level_series)}; "
             f"no source value of this column is stored or generated")
     notes = [*col.notes, note]
-    if rare:
-        share = pooled_rows / max(sum(c for _, c in real), 1)
+    if rare and not few_pooled:
+        share =stored_count(pooled_rows, filled, policy) / max(filled, 1)
         if pool is not None:
             notes.append(
                 f"values held by fewer than {support} rows ({share:.1%} of the filled rows) "

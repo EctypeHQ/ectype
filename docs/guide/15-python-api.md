@@ -46,7 +46,7 @@ The fingerprint: manifest, arrays, calibration targets and the committed seal. C
 | --- | --- |
 | `load(path: 'str \| os.PathLike[str]') -> 'Fingerprint'` | Load and fully validate a `.dfp` (same as `ectype.load`). |
 | `save(self, path: 'str \| Path') -> 'Path'` | Write a deterministic `.dfp`; returns the path. |
-| `content_hash(self) -> 'str'` | Identity of the fingerprint's content (ignores creation timestamp and arrays that nothing references, which are not saved). |
+| `content_hash(self) -> 'str'` | Identity of the fingerprint's content (ignores creation timestamp and arrays that nothing references, which are not saved; covers the library versions the fit recorded in `provenance.dependencies`). |
 | `confirm_constraint(self, constraint_id: 'str') -> 'Fingerprint'` | Promote a suggested constraint to a confirmed hard constraint (returns a copy). |
 | `suggested_constraints  (property)` | Inferred constraints with evidence; never enforced until confirmed. |
 | `quality  (property)` | The data quality analysis of the source table stored in the fingerprint (`ectype.quality.QualityReport`: six pillar scores and the findings; ADR-0027), or `None` when it holds none. See [Data quality](21-data-quality.md). |
@@ -370,7 +370,7 @@ The `.dfp` format version this engine writes.
 ### `__version__`
 
 ```text
-__version__ = '0.3.1'
+__version__ = '0.3.2'
 ```
 
 The package version.

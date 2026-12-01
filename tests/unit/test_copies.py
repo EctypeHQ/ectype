@@ -587,3 +587,37 @@ def test_inspect_and_the_profile_report_show_the_relationship(fitted, tmp_path, 
     assert comp.exceptions == pytest.approx(1 - float(rec["agreement"]))
     # the hidden column is not reported as a column the manifest does not list
     assert not [u for u in view.unread if t.params["latent"] in (u.where or "")]
+
+
+def _copied(n: int, k: int) -> pl.DataFrame:
+    """``current`` is ``amount`` on every row but ``k``, where it is 10% higher."""
+    r = np.random.default_rng(2)
+    amount = np.round(np.exp(r.normal(5, 0.8, size=n)), 2)
+    current = amount.copy()
+    current[:k] = np.round(amount[:k] * 1.1, 2)
+    return pl.DataFrame({"amount": amount, "current": current,
+                         "other": np.round(r.normal(0, 1, n), 3)})
+
+
+@pytest.mark.parametrize("policy", ["standard", "strict"])
+@pytest.mark.parametrize("n", [200, 4000])
+def test_fewer_differing_rows_than_the_minimum_leave_the_copy_as_without_them(n, policy):
+    """A copy with 1 or m - 1 differing rows (ADR-0031, third form): they are none, so every
+    stored number of the copy (agreement, chance agreement, kappa, rows) and its note are those
+    of the copy without them. Before, kappa and the chance agreement came from the exact
+    agreement (200 rows, one row: kappa 0.995)."""
+    pol = resolve_policy(policy)
+    m = {"standard": 10, "strict": 20}[policy]
+
+    def seen(k):
+        token = tolerance.MINIMUM.set(m)                 # as Profiler.fit sets it
+        try:
+            found, _ = _detect(_copied(n, k), policy)
+        finally:
+            tolerance.MINIMUM.reset(token)
+        [c] = [c for c in found if {c.column, c.base} == {"amount", "current"}]
+        return c.record(pol), c.note(pol), c.expression
+
+    none = seen(0)
+    for k in (1, m - 1):
+        assert seen(k) == none, k

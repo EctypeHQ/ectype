@@ -86,7 +86,8 @@ def test_a_repeated_entity_is_found_with_all_its_attributes():
 
 
 def test_a_few_dirty_rows_are_tolerated_and_counted():
-    plan, _ = _plan(_shops(dirty=0.002))
+    # 0.3% of 6,000 rows, 18: at least the policy minimum (fewer would be none, ADR-0031)
+    plan, _ = _plan(_shops(dirty=0.003))
     assert "shop_street" in _groups(plan)["shop"]
     assert "hold another value" in plan.notes["shop_street"]
     rec = next(a for a in plan.diagnostics["applied"][0]["attributes"]
@@ -123,15 +124,21 @@ def _directory(n: int = 12_000, k: int = 150, seed: int = 0, *, shared: float = 
 PHONE = {"firm_phone": {"logical_type": "categorical", "role": "feature"}}
 
 
-def test_dirt_confined_to_a_few_keys_is_tolerated_up_to_two_percent():
+@pytest.mark.parametrize("policy", ["research", "standard", "strict"])
+def test_dirt_confined_to_a_few_keys_is_tolerated_up_to_two_percent(policy):
     """A few firms that share a switchboard: more rows than the stray-row tolerance, but
     nearly every firm is consistent on its own."""
     df = _directory(shared=0.05)
-    plan, _ = _plan(df, overrides=PHONE)
+    cols = profile_structure(df, policy=policy, overrides=PHONE)
+    plan = plan_entities(df, cols, resolve_policy(policy))
     assert _groups(plan) == {"firm": ["firm_phone"]}
     rec = plan.diagnostics["applied"][0]["attributes"][0]
     assert MAX_EXCEPTIONS < rec["exception_rate"] <= MAX_DIRTY
-    assert MIN_CONSISTENT_KEYS <= rec["consistent_keys"] < 1.0
+    if policy == "research":
+        assert MIN_CONSISTENT_KEYS <= rec["consistent_keys"] < 1.0
+    else:
+        # decision F2: the 8 firms that share a switchboard are fewer than m inconsistent keys
+        assert rec["consistent_keys"] == 1.0
     # the table holds the own number of every firm, also of the firms that share one
     table = plan.tables[0]
     assert dict(zip(table.keys.tolist(), table.attributes[0].values.tolist())) == {

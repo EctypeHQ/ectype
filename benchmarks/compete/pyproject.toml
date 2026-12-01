@@ -7,13 +7,16 @@
 #   uv sync                        # Windows: CPU-only torch; Linux: CUDA 12.6 torch
 #   uv run python run.py --help
 #
-# Synthcity pins torch<2.3 and numpy<2, which cannot coexist with mostlyai, so it lives in its
+# Synthcity pins torch<2.3 and numpy<2, which cannot coexist with mostlyai, so it runs from its
 # own project under envs/synthcity/ (the harness runs those methods with that venv's python).
+# That project is not in the repository: the published arf and synthcity-ddpm rows were made
+# on the machine of the first benchmark. Without it, arf runs through arfpy directly and
+# synthcity-ddpm is reported as unavailable.
 #
 # Licences (local benchmarking only, nothing is vendored or redistributed):
-#   SDV, ctgan, rdt, copulas, sdmetrics: Business Source License 1.1 (DataCebo)
+#   SDV, ctgan, rdt, copulas: Business Source License 1.1 (DataCebo)
 #   mostlyai, mostlyai-engine: Apache-2.0
-#   arfpy: MIT;  lightgbm: MIT;  scikit-learn: BSD-3-Clause;  torch: BSD-3-Clause
+#   sdmetrics: MIT;  arfpy: MIT;  lightgbm: MIT;  scikit-learn: BSD-3-Clause;  torch: BSD-3-Clause
 
 [project]
 name = "ectype-compete"

@@ -164,9 +164,11 @@ def test_the_table_shows_the_phenomenon(real):
 def test_the_representation_is_chosen_by_dependence(fitted):
     _, fp, _ = fitted
     model = fp.manifest.model
+    # signed only from the minimum of out-of-order rows (ADR-0031): issue has 6 of 20,000, fewer
+    # than the minimum, so they are none and its gap is clamped like a confirmed ordering's
     assert {t.target: (t.kind, t.inputs, t.params["sign"], t.params.get("signed"))
             for t in model.transforms} == {
-        "issue": ("difference", ["applied"], 1, True),
+        "issue": ("difference", ["applied"], 1, None),
         "completed": ("difference", ["issue"], 1, True),
         "expires": ("difference", ["issue"], 1, True)}
     # status keeps its marginal; its ordering is enforced by a truncated redraw
@@ -181,14 +183,21 @@ def test_the_representation_is_chosen_by_dependence(fitted):
     # with its base at +0.65 ...
     assert all(r["target_ks"] < 0.02 for r in applied.values())
     assert applied["issue"]["gap_spearman"] > 0.5
-    assert all(0 < r["violation_rate"] <= AUTO_MAX_VIOLATION for r in applied.values())
-    # ... and large for status, in both directions
+    assert "violation_rate" not in applied["issue"]      # as for an ordering no row breaks
+    assert all(0 < r["violation_rate"] <= AUTO_MAX_VIOLATION for t, r in applied.items()
+               if t != "issue")
+    # ... and large for status (one direction measured, the other blocked by a transform)
     [enforced] = diag["enforced"]
     assert enforced["target"] == "status" and enforced["lower"] == ["issue"]
-    assert enforced["no_transform"].count("would distort") == 2
+    # (issue's ordering, with fewer out-of-order rows than the minimum, is now an exact
+    # suggestion and is planned first, so the other direction meets a transform target)
+    assert enforced["no_transform"].count("would distort") == 1
+    assert "'issue' is already the target of a transform" in enforced["no_transform"]
     # the longer orderings follow from the adjacent ones
+    # (with applied <= issue exact, applied <= status follows from the enforced status >= issue)
     assert {r["expression"] for r in diag["implied"]} == {"applied <= completed",
-                                                          "applied <= expires"}
+                                                          "applied <= expires",
+                                                          "applied <= status"}
     assert diag["skipped"] == []
 
 
@@ -267,7 +276,12 @@ def test_no_rare_gap_is_stored(fitted, real):
         for q in quantiles[quantiles < 0]:
             assert np.sum(gaps < q) >= k - 1 and q not in gaps, (t.target, q)
         tails = spec.params["slab"]["params"] if spec.kind == "mixed" else spec.params
-        assert tails["lower_bound"] is None            # no stored minimum either
+        if t.params.get("signed"):
+            assert tails["lower_bound"] is None        # no stored minimum either
+        else:
+            # issue's gap is clamped (fewer out-of-order rows than the minimum, ADR-0031): its
+            # bound is 0, less the half-day rounding pad of the slab
+            assert tails["lower_bound"] == pytest.approx(-0.5), t.target
     # the gap with eight out-of-order rows stores no negative value at all
     issue = fp.manifest.model.marginals["__delta__issue"]
     assert all((np.asarray(fp.arrays.get(ref), dtype=float) >= 0).all()
@@ -287,7 +301,11 @@ def test_a_confirmed_ordering_is_guaranteed_not_reproduced():
     assert by["issue"].params["source"] == "confirmed" and "signed" not in by["issue"].params
     rec = next(r for r in fp.manifest.diagnostics["structure"]["applied"]
                if r["target"] == "issue")
-    assert rec["clamped_rows"] == int(np.sum(_gap(real, "applied", "issue") < 0)) > 0
+    # the clamped rows as a stored count (ADR-0031): 2 of 6,000 here, fewer than the minimum,
+    # so none; the key stays, with 0 (review item 4)
+    out_of_order = int(np.sum(_gap(real, "applied", "issue") < 0))
+    assert 0 < out_of_order < 10
+    assert rec["clamped_rows"] == 0
     # the dependent gap is not modeled, confirmed or not: status is redrawn, not rejected
     assert "status" not in by
     [o] = fp.manifest.model.orderings
@@ -343,3 +361,44 @@ def test_the_redraw_moves_less_mass_than_the_alternatives(separate, real):
     ties = np.mean(status == issue)
     assert np.mean(reflected == issue) - ties < 0.01
     assert np.mean(np.maximum(status, issue) == issue) - ties > 0.05
+
+
+def _in_order(k: int, n: int = 6000) -> pl.DataFrame:
+    """``issue = applied + gap``, gap >= 0 (half of them 0); ``k`` of the first 20 rows, which
+    have a gap of 0, are made out of order by 1 to 400 days."""
+    r = np.random.default_rng(0)
+    applied = 14000 + r.integers(0, 6000, n)
+    zero = r.random(n) < 0.5
+    gap = np.where(zero, 0, np.minimum(np.ceil(r.lognormal(3.0, 1.3, n)), 3000)).astype(np.int64)
+    gap[:20] = 0
+    gap[:k] = -r.integers(1, 400, 20)[:k]
+    return pl.DataFrame({"applied": _dates(applied), "issue": _dates(applied + gap),
+                         "x": r.normal(0, 1, n)})
+
+
+@pytest.mark.parametrize("policy", ["standard", "strict"])
+def test_fewer_out_of_order_rows_than_the_minimum_give_the_in_order_model(policy, tmp_path):
+    """1 and m - 1 out-of-order rows (ADR-0031, review items 2/3): the ordering is not signed,
+    no generated gap is below 0 days (nor with none), and the stored model and the generated
+    rows are those of the table with the same rows in order. What differs are statistics over
+    all rows of ``issue`` (targets, association diagnostics, the gap's Spearman), which move a
+    little with any row."""
+    from fingerprint_diff import VOLATILE, _same, flatten
+
+    m = {"standard": 10, "strict": 20}[policy]
+    fps = {}
+    for k in (0, 1, m - 1):
+        fp = Profiler(policy=policy, seed=0).fit(_in_order(k))
+        assert [(t.target, t.params.get("signed")) for t in fp.manifest.model.transforms] == [
+            ("issue", None)], k
+        syn = Generator(fp).generate(20_000, seed=1)
+        assert (_gap(syn, "applied", "issue") >= 0).all(), k
+        fps[k] = flatten(fp.save(tmp_path / f"k{k}.dfp")), Generator(fp).generate(5000, seed=3)
+    none, rows = fps[0]
+    for k in (1, m - 1):
+        got, got_rows = fps[k]
+        diff = [p for p in set(none) | set(got) if not VOLATILE.search(p)
+                and not _same(none.get(p), got.get(p))]
+        model = [p for p in diff if p.endswith(".npy") or p.startswith("manifest.json:.model")]
+        assert not model, (k, sorted(model)[:10])
+        assert got_rows.equals(rows), k

@@ -381,10 +381,13 @@ def test_one_base_per_column_and_no_cycles():
         if f.base in found:
             assert names.index(f.base) < names.index(f.column)
     # excluded columns are neither computed nor used
-    # (without the date, a month is still a step function of the day number, as a year is)
+    # without the date, a month is no longer found as a step function of the day number:
+    # each of its eleven breakpoints is cut in the gap between the segments' m-th most extreme
+    # days (ADR-0031), so the rows of the last and first days of a month fall on either side,
+    # more than the minimum of them in all (a measured cost of the fourth form)
     found, _ = _detect(df, exclude=["when"])
     assert {f.base for f in found.values()} == {"day"}
-    assert found["month"].family == "step" and found["weekday"].family == "periodic"
+    assert "month" not in found and found["weekday"].family == "periodic"
 
 
 def test_expressions_stay_within_the_grammars_length():

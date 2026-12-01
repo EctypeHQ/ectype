@@ -63,8 +63,9 @@ the profiler does not test your rules against the data. If a rule is a formula, 
 derived column instead.
 
 **Same seed, different rows.** Output is byte-identical only for the same fingerprint content,
-seed, **chunk size**, engine version and dependency versions. A different `chunk_size`, or an
-upgraded NumPy, gives statistically equivalent but different rows. See
+seed, **chunk size**, engine version, dependency versions and number of threads. A different
+`chunk_size`, or an upgraded NumPy, gives statistically equivalent but different rows; with
+some models another thread count gives different rows too. See
 [Concepts](03-concepts.md#the-reproducibility-contract).
 
 **Parallel generation hangs or fails in a script.** Workers start with `spawn`. Put the call
@@ -141,7 +142,7 @@ This is the full list for this release, each with what to do about it. The
 Ectype is and is not for.
 
 **Pooled `__other__` labels appear in output.** Categories rarer than the policy's minimum
-support are stored only as `__other__`, so generated data contains that literal label. For a
+support are stored only as `__other__`, so generated data can contain that literal label. For a
 categorical column whose dtype cannot hold the string (integer codes), pooled values become
 null instead, counted in the generation manifest's `pooled_to_null`. A pseudonymised column
 writes its pooled rows as fresh stand-in tokens instead.

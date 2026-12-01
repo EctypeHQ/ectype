@@ -144,9 +144,17 @@ def test_panel_generation_between_entity_variance(panel) -> None:
     src_lvl = df.group_by("store").agg(pl.col("sales").mean())["sales"].std()
     syn_lvl = out.group_by("store").agg(pl.col("sales").mean())["sales"].std()
     assert syn_lvl == pytest.approx(src_lvl, rel=0.25)
-    # the planted regime shift is reproduced in the cross-sectional mean
-    mean = out.group_by("date").agg(pl.col("sales").mean()).sort("date")["sales"].to_numpy()
-    jump = mean[CP: CP + 30].mean() - mean[CP - 30: CP].mean()
+    # the planted regime shift is reproduced in the cross-sectional mean, read by date (the
+    # generated window need not start at the source's first day: ADR-0031, its window starts
+    # at the period of the m-th earliest row)
+    mean = out.group_by("date").agg(pl.col("sales").mean())
+    cp, days = dt.date(2020, 1, 1) + dt.timedelta(days=CP), dt.timedelta(days=30)
+
+    def _mean(lo: dt.date, hi: dt.date) -> float:
+        return float(mean.filter((pl.col("date") >= lo) & (pl.col("date") < hi))["sales"]
+                     .mean())
+
+    jump = _mean(cp, cp + days) - _mean(cp - days, cp)
     assert jump == pytest.approx(SHIFT + 0.02 * 30, abs=1.2)
 
 

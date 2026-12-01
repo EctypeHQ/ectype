@@ -21,12 +21,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import polars as pl
 
 from ectype.errors import ProfilingError
+
+if TYPE_CHECKING:
+    from ectype.fingerprint.schema import DisclosurePolicySpec
 
 Shape = Literal["series", "panel", "events", "cross_sectional"]
 
@@ -287,7 +290,14 @@ def _time_candidates(df: pl.DataFrame) -> list[str]:
     return [c for c in df.columns if is_temporal_dtype(df.schema[c])]
 
 
-def _entity_candidates(df: pl.DataFrame, exclude: set[str]) -> list[str]:
+def _entity_candidates(df: pl.DataFrame, exclude: set[str],
+                       policy: DisclosurePolicySpec | None = None) -> list[str]:
+    """Key columns with 2 to ``n // 3`` distinct values. With a policy (ADR-0031, R3 and R4)
+    the distinct count is read with the policy's ``m - 1`` rows taken away, the rarest values
+    first (``distinct_kept``), so that fewer rows than the minimum neither add nor refuse a
+    candidate."""
+    from ectype.fingerprint.disclosure import distinct_kept
+
     out = []
     n = df.height
     for c in df.columns:
@@ -297,7 +307,8 @@ def _entity_candidates(df: pl.DataFrame, exclude: set[str]) -> list[str]:
         if not (dt in (pl.String, pl.Categorical) or isinstance(dt, pl.Enum)
                 or dt.is_integer()):
             continue
-        k = df[c].n_unique()
+        k = (int(df[c].n_unique()) if policy is None
+             else distinct_kept(df[c].value_counts(name="__n")["__n"].to_numpy(), policy))
         if 2 <= k <= max(2, n // 3):
             out.append(c)
     return out
@@ -327,8 +338,11 @@ def _entity_stats(df: pl.DataFrame, time_col: str, entity_col: str) -> dict[str,
 
 
 def detect_temporal_shape(df: pl.DataFrame, time_col: str | None = None,
-                          entity_col: str | None = None) -> TemporalShape:
-    """Classify the temporal shape of ``df``; ``time_col`` / ``entity_col`` override detection."""
+                          entity_col: str | None = None,
+                          policy: DisclosurePolicySpec | None = None) -> TemporalShape:
+    """Classify the temporal shape of ``df``; ``time_col`` / ``entity_col`` override detection.
+    ``policy`` (ADR-0031): the entity candidates are read with the policy's minimum (see
+    ``_entity_candidates``); without it, as before."""
     for name, what in ((time_col, "time"), (entity_col, "entity")):
         if name is not None and name not in df.columns:
             raise ProfilingError(f"{what} column {name!r} not found; columns are "
@@ -374,7 +388,8 @@ def detect_temporal_shape(df: pl.DataFrame, time_col: str | None = None,
 
     # ---- panel: an entity column whose groups each form a regular series ----------------
     ent_cands = ([entity_col] if entity_col is not None
-                 else (_entity_candidates(df, {tc}) if dup_frac > SERIES_MAX_DUP_FRACTION
+                 else (_entity_candidates(df, {tc}, policy)
+                       if dup_frac > SERIES_MAX_DUP_FRACTION
                        else []))
     best: tuple[str, dict[str, float]] | None = None
     for e in ent_cands:

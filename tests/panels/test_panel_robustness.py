@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,12 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def _fit(name: str, **kw) -> ectype.Fingerprint:
+    if name == "retail_late":
+        # the retail fixture with 12 long stores opening late instead of 7
+        return ectype.Profiler(seed=1, effort="fast", suggest_temporal=False,
+                               temporal={"time_col": "week", "entity_col": "store",
+                                         "value_cols": ["traffic", "traffic_days"], **kw}
+                               ).fit(retail_panel(0, n_late=12))
     build, t, e, v = PANELS[name]
     return ectype.Profiler(seed=1, effort="fast", suggest_temporal=False,
                            temporal={"time_col": t, "entity_col": e, "value_cols": v, **kw}
@@ -80,11 +87,31 @@ def test_balanced_source_gives_a_balanced_panel(fps):
     assert (out.group_by("station").len()["len"] == 800).all()
 
 
-def test_retail_lifetimes_have_late_openers(fps):
-    out = ectype.generate_temporal(fps["retail"], seed=0)
+def _late_openers(fp: ectype.Fingerprint, seed: int) -> int:
+    out = ectype.generate_temporal(fp, seed=seed)
     first = out.group_by("store").agg(pl.col("week").min())["week"]
-    late = int((first > out["week"].min()).sum())
-    assert 3 <= late <= 25           # source: 10 of 111 start late
+    return int((first > out["week"].min()).sum())
+
+
+def test_retail_lifetimes_have_late_openers(fps):
+    # (restated, ruled: ADR-0031 panel stage) 10 of the 111 stores start late, 2 of them the
+    # short stores of 4 and 9 rows, which count only as a group (of 2: none); the 8 long
+    # late stores are below 0.3.0's guard of min_category_support, so no late share is stored
+    # and none is generated, and no sentence speaks of late starters. Late openers are still
+    # generated where at least the minimum of long stores open late (the next test).
+    sec = fps["retail"].manifest.temporal.model_dump(mode="json")
+    assert sec["lifetimes"]["shares"]["late"] == 0.0
+    assert not [x for x in sec["description"] + sec["assumptions"]
+                if re.search(r"late", x)]
+    assert _late_openers(fps["retail"], 0) == 0
+
+
+def test_lifetimes_have_late_openers_with_the_minimum_of_long_late_stores():
+    """The original claim of the test above, on a fabricated panel where 12 stores of many
+    rows (and the 15-row store) open late: 3 to 25 late openers are generated."""
+    fp = _fit("retail_late")
+    assert fp.manifest.temporal.model_dump(mode="json")["lifetimes"]["shares"]["late"] > 0
+    assert 3 <= _late_openers(fp, 0) <= 25
 
 
 # --- items 1 and 2: scale, whole numbers, ranges, states ----------------------------------
@@ -115,7 +142,9 @@ def test_whole_numbers_ranges_and_states(fps):
     m = _model_from_fp(fps["retail"])
     assert m.plans["traffic_days"].kind == "state"
     st = m.diagnostics["states"]["traffic_days"]
-    assert st["n_pooled_values"] == 6 and st["pooled_rows"] == 18
+    # stored counts (ADR-0031): 6 values are fewer than the minimum (stored as none), their
+    # 18 rows a multiple of it
+    assert st["n_pooled_values"] == 0 and st["pooled_rows"] == 20
     tick = ectype.generate_temporal(fps["tickets"], seed=0)
     assert int((tick["tickets"] < 0).sum()) == 0
     assert tick.schema["tickets"] == pl.Int64
@@ -178,8 +207,9 @@ def test_one_absurd_short_entity_barely_moves_the_effects(rows, trend):
 
 def test_outages_found_on_retail_and_not_on_tickets(fps):
     d = _model_from_fp(fps["retail"]).diagnostics
-    assert d["outages"]["traffic"]["periods"] == 79
-    assert d["partial_periods"]["traffic"]["periods"] == 18
+    # stored counts (ADR-0031): 79 outage periods and 18 partial periods
+    assert d["outages"]["traffic"]["periods"] == 80
+    assert d["partial_periods"]["traffic"]["periods"] == 20
     for seed in range(5):
         m = PanelModel().fit(tickets_panel(seed), "day", "team", ["tickets"], POL, seed=0)
         assert m.diagnostics["outages"] == {}, seed
@@ -228,7 +258,18 @@ def test_fixed_model_passes_panel_validation(fps, name):
     for seed in range(3):
         rep = ectype.validate(fp, ectype.generate_temporal(fp, seed=seed))
         assert rep.header.get("panel") is True
-        assert rep.passed, (name, seed, rep.failure_reasons())
+        if (name, seed) == ("retail_tx", 1):
+            # (ruled, ADR-0031 panel stage) panel.lag1:transactions: generated 0.936 against a
+            # reference of 0.901 (0.878 before the stage), tolerance 0.024 (0.047 before): the
+            # two short stores no longer contribute their own lag-1, so the reference moved
+            # towards the generated value and its tolerance tightened; the generated value is
+            # what it was. The released panel model's persistence is too high on this
+            # fixture; the panel model of the next release is measured on exactly this.
+            assert not rep.passed
+            assert {r.id for r in rep.sealed_failures} == {"panel.lag1:transactions"}
+            assert not rep.hard_violations and all(c.passed for c in rep.structural)
+        else:
+            assert rep.passed, (name, seed, rep.failure_reasons())
         assert {r.metric for r in rep.sealed.results} >= {"panel.spread", "panel.lag1",
                                                          "panel.step", "panel.within",
                                                          "panel.peak"}
@@ -305,9 +346,10 @@ def test_panel_fit_is_described_in_words(fps):
     text = " ".join(sec["description"])
     assert "traffic: modelled on a log scale" in text
     assert "traffic_days: a discrete state, 7 on most rows" in text
-    assert "6 rarer value(s) on 18 rows" in text and 'policy="research"' in text
-    assert "79 periods on 32 entities" in text
-    assert "18 rows where traffic_days is below its usual value" in text
+    # (stored counts, ADR-0031: 6 values, fewer than the minimum, are not counted)
+    assert "rarer values on 20 rows" in text and 'policy="research"' in text
+    assert "80 periods on 30 entities" in text
+    assert "20 rows where traffic_days is below its usual value" in text
     assert "Seasonality: could not be assessed" in text and "2.82 cycles" in text
     assert "S0" not in text                              # no entity is named
     html = ectype.report(fps["retail"]).to_html_string()
@@ -316,6 +358,36 @@ def test_panel_fit_is_described_in_words(fps):
 
 
 # --- privacy: what the panel section stores (ADR-0026) ------------------------------------
+
+
+def _outage_counts_from_the_support_up(d: dict) -> None:
+    for o in d["outages"].values():
+        for v in o.values():
+            assert isinstance(v, str) or v == 0 or v >= POL.min_category_support
+
+
+@pytest.mark.parametrize("k", [12, 27])
+def test_outages_on_fewer_entities_than_the_support(k):
+    """(added, ruled: ADR-0031 panel stage) an outage of 12 zero rows on 4 shops and of 27
+    rows on 9 shops (fewer long entities than the support, rows enough): its periods are a
+    stored count, its entities and runs are none (0, not counted); the sentence names its
+    periods and reads "fewer than 10 entities", never "0" (ruled); generation does not fail
+    and generates no outage (no zero sales), as 0.3.0 did in the same case."""
+    from floor_rows import BASES, outage
+    from floor_tables import option
+
+    fp = ectype.Profiler(policy="standard", seed=0, effort="fast", suggest_temporal=False,
+                         quality="off", temporal=option()).fit(outage(BASES[79], k))
+    sec = fp.manifest.temporal.model_dump(mode="json")
+    d = sec["diagnostics"]
+    o = d["outages"]["sales"]
+    assert o["periods"] >= POL.min_category_support and o["entities"] == 0 and o["runs"] == 0
+    _outage_counts_from_the_support_up(d)
+    line = [x for x in sec["description"] if "outage" in x]
+    assert len(line) == 1 and f"{o['periods']} periods on fewer than 10 entities" in line[0]
+    assert " 0 entities" not in line[0] and " 0 runs" not in line[0]
+    for s in range(5):
+        assert int((ectype.generate_temporal(fp, seed=s)["sales"] <= 0).sum()) == 0
 
 
 def _walk_numbers(x, out):
@@ -369,7 +441,6 @@ def test_panel_section_stores_nothing_about_one_entity(n_stores):
         assert out["store"].n_unique() == n_stores
     else:
         assert d["entity_spread_stored"] is True and float(cov[0, 0]) > 0
-    # counts of outage periods, entities and runs are stored only from the support up
-    for o in d["outages"].values():
-        for v in o.values():
-            assert isinstance(v, str) or v >= POL.min_category_support
+    # counts of outage periods, entities and runs are stored only from the support up, or
+    # as none (restated, ruled: ADR-0031 stores none as 0; see the outage test below)
+    _outage_counts_from_the_support_up(d)

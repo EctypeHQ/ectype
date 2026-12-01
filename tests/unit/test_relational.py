@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 
 import numpy as np
@@ -230,6 +231,30 @@ def test_infeasible_cross_constraint_raises(shop: dict[str, pl.DataFrame]) -> No
     rfp.fingerprints["orders"].manifest.generation.max_rejection_rounds = 3
     with pytest.raises(GenerationError, match="rejection rounds"):
         RelationalGenerator(rfp).generate(n_root=50, seed=1)
+
+
+@pytest.mark.parametrize("op", [">=", ">", "<=", "<"])
+def test_a_simple_cross_constraint_is_kept_like_a_confirmed_ordering(
+        shop: dict[str, pl.DataFrame], op: str) -> None:
+    """``child_col op parent.col``: rows still violating it after the rejection rounds take the
+    parent's value (one step beyond it for a strict inequality), and the number of rows set so
+    is in the generation's diagnostics, not in the file (ADR-0031, review item 8)."""
+    rfp = RelationalProfiler(SCHEMA, seed=0, per_table_kwargs={
+        "orders": {"suggest_constraints": False}}).fit(shop)
+    rfp.section.cross_constraints.append(CrossTableConstraint(
+        id="c", child="orders", expression=f"order_day {op} parent.signup_day"))
+    rfp.fingerprints["orders"].manifest.generation.max_rejection_rounds = 1
+    gen = RelationalGenerator(rfp)
+    out = gen.generate(n_root=200, seed=1)
+    diag = gen.last_diagnostics["orders"]
+    assert diag["child_rows"] == out["orders"].height
+    j = out["orders"].join(out["customers"], on="customer_id", how="left")
+    od, sd = j["order_day"].to_numpy(), j["signup_day"].to_numpy()
+    held = {">=": od >= sd, ">": od > sd, "<=": od <= sd, "<": od < sd}[op]
+    assert held.all()
+    step = {">=": 0, ">": 1, "<=": 0, "<": -1}[op]
+    assert 0 < diag["cross_constraint_rows_set"] <= int((od == sd + step).sum())
+    assert "cross_constraint_rows_set" not in json.dumps(rfp.section.model_dump(mode="json"))
 
 
 def test_multi_parent_and_reserved_names_rejected(shop: dict[str, pl.DataFrame]) -> None:

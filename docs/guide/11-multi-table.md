@@ -143,7 +143,8 @@ True
 
 `n_root` is the row count of each root table (an int for all roots, or a dict per table); the
 default is the source sizes. Child sizes follow from the generated counts. Output is
-deterministic for a fingerprint, `n_root` and seed.
+deterministic for a fingerprint, `n_root` and seed (on one platform with the same versions and
+thread count).
 
 ## Validate
 

@@ -1,5 +1,408 @@
 # Changelog
 
+## 0.3.2 (2026-12-01)
+
+0.3.2 closes 198 of the 314 places where fewer rows than the policy's minimum changed what a
+fingerprint stores or what is generated from it, measured against 0.3.0 by a differential test
+of 5,408 fabricated cases (a table shape, a kind of planted rows, fewer planted rows than the
+minimum, both policies, 150 and 1,000 rows); no new place appears. In each of the 2,536 cases
+judged by whether a fit with the planted rows stores the same file as one without them, it
+does (on 0.3.0, 2,515 of 2,600 did not). The four ways in which a few rows reached the file
+are in every released version, 0.1.0 to 0.3.1, and are closed by one rule, stated in
+[ADR-0031](docs/adr/0031-remainders-below-the-minimum.md): fewer rows than the policy's
+minimum are to decide nothing that is stored or generated. Two costs come with the rule: a
+label held by exactly the minimum number of rows is not always generated, and a numeric
+column whose values pass a family's acceptance test is generated from that family. The 116
+places still open are named by class under "Known limits"; ADR-0031 ("Open places") lists
+them with their counts, and "Outside the rule, by design" lists what the rule leaves out on
+purpose. The fix changes what a fit stores and
+generates; see "What changes in your output" below. The fingerprint format version is
+unchanged; one feature name is added to `requires` (see "Fixed").
+
+### Privacy fixes
+- **A combination of two labels held by fewer rows than the minimum left a trace**
+  ([ADR-0031](docs/adr/0031-remainders-below-the-minimum.md)). The policy promises that a
+  combination held by fewer than `rare_cell_min` rows (10 under `standard`, 20 under
+  `strict`) is not stored. Two stored objects broke that promise for combinations of labels
+  that are each common: the conditional table of a categorical column rounded the rows of its
+  suppressed cells *up* to the minimum and put them on those cells, and the chain copula (the
+  default model) did the same from half the minimum. A reader of a fingerprint could see, from
+  one row on, that a combination of two labels exists which fewer rows hold than the minimum;
+  the generated rows showed it too (from one row with `effort="fast"` and the other copulas,
+  from half the minimum with the default model). On a fabricated table of 5,000 rows, one row of a pair made
+  its stored share 0.0078 instead of 0.0001 and gave 209 rows of the pair per 100,000
+  generated with `effort="fast"`; it now gives 0.0001 and 3, as without that row. Such rows
+  are now dropped where they are fewer than the minimum together; a pool of at least the
+  minimum is still spread as before. The same fix applies to the transition tables of event
+  marks, and a coordinate cell that is one exact location no longer stores the spread of the
+  few rows beside it.
+- **Stored numbers gave back counts below the minimum.** With 3 empty cells in a column of
+  10,000 rows, a fingerprint stored the share of empty cells as 0.0003 and the row count as
+  10,000, so a reader got the 3. The same held for the number of rows holding rare labels
+  (through `__other__`, which was stored even for one such row), the number of distinct values
+  of a column, the number of pooled labels, a rare boolean level, and the number of rows
+  breaking a suggested rule. Now one rule, applied in one place, governs every stored count:
+  a count below the minimum is stored as none, a count that falls short of its total by less
+  than the minimum is stored as the total, and every other count is a multiple of the minimum.
+  The number of rows of the table is treated as known and stored as it is. Fewer empty cells
+  in a column than the minimum are left out and not counted: the column gets no share of
+  empty cells, no missingness model and no missing-value target, and rules, sums, orderings
+  and entity groups are judged on the rows that have a value. In the same way, fewer rows
+  than the minimum that break a sum, an ordering, a dependency, an entity group or a suggested
+  rule are counted as none: the relationship is stored as exact, and generated so.
+
+- **A few rows beyond the range of the others decided a bound.** A whole-number column whose
+  values run from 18 to 89 had its maximum stored as a hard bound; with one row at 90 the
+  bound was dropped and about 0.8% of the generated rows came out above 89, and from 9 such
+  rows a stored target held the value 90 itself. The same held at the lower end (one negative
+  value made negative values appear) and for other properties a few rows could break: the
+  number of decimals, whole numbers, the step of the time of day (one timestamp at 13:37
+  among midnights), a value outside the unit interval, and the box of a pair of coordinates
+  (one far point set it, and so told roughly where that point is). A reader could learn that
+  a few rows lie outside what the others keep, and sometimes their value. Now fewer rows than
+  the minimum that break such a property are treated as none: the bound or property holds,
+  and such rows are not generated.
+- **One extreme value's magnitude reached the file.** On a small table (60 rows) one value
+  of 1,000,000 among values around 50 turned the stored summary of the column into one from
+  which that value can be read back to within about 20%, and made the generated maximum
+  11,524; on a larger table it changed the model family. Now the most extreme values of a
+  column (one fewer than the minimum on each side) enter every fitted moment, family and score
+  only by their rank: a value of 1,000,000 has the same effect as a value just beyond the
+  others.
+
+- **Also under the rule.** The rows of a rare combination are fitted, by every joint model,
+  as rows of the combinations the table keeps (the forest and mixture copulas could otherwise
+  still reproduce a few); a few rare values of a pseudonymised column leave no stand-in pool
+  and no note; notes and diagnostics that quote a share of rows quote it as a stored count;
+  a temporal suggestion (ADR-0020) says nothing of a few short-lived entities, repeated or
+  off-grid rows; a step function's breakpoint is not moved by a few rows deep in the gap;
+  which pair targets a fingerprint holds no longer depends on a level held by a few rows;
+  label counts with a few rows of a withheld label are rounded as if those rows held kept
+  labels; the share of round values in a column is a stored count; a few rows no longer
+  decide whether a column is a boolean, a number or a date written as text, a date written as
+  a number, an identifier, or how its missing values are written; a few empty cells no longer
+  change which model a column gets.
+- **Two known defects of 0.3.0's quality record are repaired by the rule.** One text value
+  among numbers written as text no longer turns the column into a text column in the record.
+  A relation measured on the rows where a sparse key is filled no longer changes in the record
+  when fewer rows than the minimum break it.
+
+### Crash fixed
+- **Generation could return dates no date can hold, or fail.** On a table with sentinel dates
+  such as 9999-12-31 ("no end date"), generation could place half of a small table's dates
+  centuries away, return years beyond 9999 that raised an error when the column was used
+  ("year 66120 is out of range"), or fail while writing the column. A date column is now
+  generated within its stored range and a small margin beyond it, and never outside the
+  years 1 to 9999 (or the range of its time unit).
+- **A fit could fail to return on a count column of huge, widely spread values.** Under
+  `standard` and `strict` a whole-number column of mostly zeros and a few values in the tens
+  of billions (2,000 rows, 5% between 10^10 and 10^11) asked scipy's negative binomial
+  quantile at parameters where it does not return. Such a quantile is now computed by the
+  engine itself where the library's was measured not to return.
+
+### Fixed
+- **A column of one value plus empty cells was generated without its empty cells.** Such a
+  column is stored as a constant, and the generator wrote the value in every row: on a
+  fabricated table with 840 empty cells in 1,000 rows, none of 4,000 generated cells was
+  empty. Under `standard` and `strict`, where its empty cells and its filled cells both
+  number at least the policy's minimum, a fit now models whether such a cell is empty in the
+  joint model, as for any column with empty cells, and writes the value in the other rows:
+  the empty cells go with the other columns (a column that is empty exactly where another
+  column holds one label is generated so). With fewer empty cells than the minimum the value
+  is written in every row; with fewer filled cells the column is fitted empty.
+  A fingerprint written by an earlier version has no such model and generates as before
+  (with the same dependency versions): the fix needs a new fit. A fingerprint written by this
+  version that holds it names the feature `constant_empty_indicator` in `requires`; version
+  0.3.1 refuses to load it, with an error that names the feature and the version that wrote
+  the file.
+
+### Known limits of `research`
+- `research` keeps the released computations, including this one: a fit under `research` of
+  one whole-number column of 2,000 rows, 90% zeros and 10% values between 10^12 and
+  2 x 10^12, does not return in 0.3.0, 0.3.1 or this version (in 0.3.0 it stopped in scipy's
+  negative binomial quantile at p = 2e-14 and u = 1 - 1e-12). It is one column's case: another
+  column of the same description returned in about two seconds. Which columns of this kind
+  reach that call is not characterised further. Under `standard` and `strict` the same column
+  fits in about two seconds.
+- Under `research` a column of one value plus empty cells is generated as released: the
+  value in every row, without its empty cells (see "Fixed", which covers `standard` and
+  `strict`).
+- Under `research` a fit fails with polars' `DuplicateError` when a text column is named
+  `__n`, as in 0.3.1 (under `standard` and `strict` such a column now fits), or when a column
+  is named `__n__`, as in 0.3.0.
+
+### Known limits
+- A fit fails with polars' `DuplicateError`, under every policy, when the engine tests the
+  table for a panel or a series (a date column, with or without an entity column) and a value
+  column is named `t`, or, beside a panel, `k`. Measured on 0.3.1 and on this version;
+  renaming the column avoids it.
+- Labels not generated. Under `standard` and `strict`, a label held by the minimum number of
+  rows, or a little more, is stored; it is generated where the model's groups each hold at
+  least the minimum of its rows, and otherwise it is not. Over the 30 development tables
+  (a label is counted when no row of nine generated samples holds it although its stored
+  share expects at least five rows in each), under `standard` 61 of 18,290 stored labels, in
+  41 columns of 16 tables, are generated in no row; they hold 10 to 83 rows, in the median
+  table such labels are held by 0.02% of the rows, and on a table of 148 rows one label held
+  by 11 rows is generated in no row. Under `strict`, 75 of 15,232 stored labels in 47 columns
+  of 15 tables (20 to 176 rows; median 0.02%, at most 180 of 5,488 rows). Released 0.3.1
+  already generates some stored labels in no row on the same tables: 35 of 18,293 under
+  `standard` (19 columns of 8 tables; labels of 1 to 83 rows) and 44 of 15,224 under `strict`
+  (25 columns of 10 tables). Under `research`, 41 of 37,552 stored labels in 25 columns of 6
+  tables are generated in no row, on 0.3.1 and on this version alike (labels of 1 to 26
+  rows). The cause of 0.3.1's and of `research`'s has not been traced.
+- Under `standard` and `strict`, a numeric column whose values pass the family's acceptance
+  test is generated from the fitted family and not from its observed values; `research` keeps
+  the observed values. Measured on two of the 30 development tables by detection AUC (how well
+  a classifier tells generated rows from source rows; 0.5 is best; median of 9 runs), from
+  0.3.1 to this version: NOAA's monthly CO2 at Mauna Loa (`noaa-mauna-loa-co2-monthly`) 0.5721
+  to 0.959 under `standard` and 0.6532 to 0.911 under `strict`; the Census county population
+  by age and sex (`census-county-agesex-2023`) 0.76 to 0.8534 under `standard` and 0.7649 to
+  0.856 under `strict`. Under `research` both versions read the same (0.5389 and 0.7441).
+- A model choice that fewer rows than the minimum can tip: the acceptance test of a
+  parametric family, the distinct count of the held-out split on a step, a count family
+  against a column's observed shares, a few fractions in a count column, and a panel's scale
+  chosen by skew (in the differential test: 63 cases in 20 places); see ADR-0031's open places.
+- The default model's tree can split differently because of fewer rows than the minimum: one
+  row of a new label changed the tree of another column (in the differential test: 35 cases
+  in 21 places); see
+  ADR-0031's open places.
+- Stored numbers the rule has not reached yet: the distinct count of columns with more than 20
+  values, suggested rules, column notes, the selection's diagnostics, temporal suggestions, and
+  rows that break an entity group, a sum or an ordering beyond the suggested rules (in the
+  differential test: 304 cases in 86 places); see ADR-0031, "Not done in ADR-0031" and "Open places".
+- Far rows: fewer far rows than the minimum change numbers of the default model (its cells,
+  atoms and tilt) and of the association diagnostics and targets, which a control with the
+  same rows at the edge of the column's range does not (in the differential test: 148 cases in
+  18 places).
+- Fresh keys start at the next power of ten above the largest source key, so one row decides
+  how many digits fresh keys have; a fresh key never equals a source key.
+- A stand-in of a pseudonym column is never a source value: a drawn stand-in that equals one is
+  drawn again, so a value held by fewer rows than the minimum can change one generated
+  stand-in; the change cannot be traced back from the fingerprint.
+- Where stored counts tie, the order of identical columns in the default model is decided by
+  their label names: three identical pseudonym columns differ in their stored gains by 5.3e-6.
+- Eight checks of the quality record take a decision that one or two rows can turn (the named
+  missing-value word, sentinels, a column's type from a few codes or numbers, the day/month
+  order of dates kept as text, the ordering screen's sampled rate); see ADR-0027.
+- A null row of a categorical column is coded as `__other__` when the column has a pooled
+  level and as missing when it has none.
+- A panel's number of entities and steps is stored as known, like the row count; under a
+  minimum above 1, in a panel of fewer than the minimum of entities each entity decides what
+  its rows may decide (counting entities is a later level; see ADR-0031, the panel stage).
+- Not met: zero-heavy count columns of 100 rows under `standard` and 200 under `strict` are
+  generated wider than their source (1.37 and 1.13 times its spread on average over 40
+  tables), and a count column offset from 0 is generated wider, with 1.6% to 1.7% of its rows
+  below its origin (see ADR-0031, "Count columns").
+- The same file, seed, version, platform and thread count give the same rows. Generating from
+  7 fingerprints of fabricated test tables (the largest of 20,000 rows) at 1, 3, 8 and 20
+  threads, 5 of the 7 gave the same rows at every count, and the two fitted with the forest and
+  Gaussian copulas differed between some counts in one or two decimal columns (on Linux; each
+  count repeated exactly). On one development table (7,524 rows, `research`), the default chain
+  copula generated from one file at 3 and at 8 threads gave, for one of three seeds, two cells
+  that differed by 1.0e-09; at each count the rows repeated exactly. See the guide, the
+  reproducibility contract.
+- A fit and the thread count. The 30 development tables were each fitted under the three
+  policies (90 pairs) four times at 3 threads and four times at 8: in 7 pairs (3 under
+  `standard`, 1 under `strict`, 3 under `research`; five tables) a fit stored other content at
+  8 threads than at 3, and no choice of the fit differed in any of them; on the `standard` and
+  `strict` pairs, read member by member, the differences are fitted numbers of the default
+  joint model and, on one table, the shape of its tree. Each fit repeats exactly at its own
+  thread count; 0.3.1 does the same on the pairs compared. See the guide, the reproducibility
+  contract.
+- Under `standard`, the event process of a panel with events reads the values of its smallest
+  and largest gaps, so fewer than the minimum of closely spaced pairs of events move its
+  stored shape and scale slightly (measured: shape 0.793609 against 0.795984 with 9 pairs);
+  under `strict` they are equal.
+- Validation has no target for the share of empty cells of a column of one value. On a
+  fabricated table of 6,000 rows (the value in 1,242), the validation report was the same
+  whether the generated column was filled in 1,290 or in 6,000 of 6,000 rows.
+
+### What changes in your output
+- A fit with nothing below the minimum still changes where counts are now rounded to a
+  multiple of the minimum: label frequencies of categorical and boolean columns, shares of
+  empty cells and missing rates, the stored targets that count labels, cells and empty cells,
+  the support of suggested rules, `n_unique` of columns with up to 20 values, and
+  `pooled_categories`. With `research` (minimum 1) nothing changes.
+- A column whose rare labels together hold fewer rows than the minimum no longer has an
+  `__other__` level; its rare rows are generated as kept labels.
+- A column with fewer empty cells than the minimum is generated without empty cells; a
+  boolean level held by fewer rows than the minimum is not generated.
+- A boolean written as text keeps a spelling only when at least the minimum of rows write it,
+  otherwise its lower-case form or, with fewer rows still, `False` / `True`: a small table's
+  yes/no column may now be generated as `False` / `True`.
+- A few rows that write a boolean's level in another spelling ("NO" beside "Yes" / "No") are
+  read as that level and generated in the column's own spelling.
+- At `standard` and `strict`, every stand-in token of a pseudonym column changes (another tag,
+  numbering and codes, in the same style, width and number): the tokens are now drawn from what
+  the fingerprint stores and the values of at least the minimum of rows, so a few rows of rare
+  values no longer change them. With `research` nothing changes. The number of fresh
+  stand-ins for a pseudonym column's rare values follows the stored count of those rows (a
+  multiple of the minimum), so it may change slightly (110 to 100 on a fabricated table).
+- E-mail identifiers keep a local-part form only when its share holds without the minimum's
+  worth of rows, and weight the forms by rounded counts: a form near 0.5% of the addresses may
+  no longer be generated, and the weights move by about 0.001.
+- Bounds that a few rows broke are hard; the most extreme values of a numeric column are
+  modelled by rank, which narrows the stored scale of small tables slightly (the summary of a
+  small table is corrected for it).
+- Fresh keys of reference and identifier columns start at the next power of ten above the
+  largest source key (a key column up to 1,200 gets fresh keys from 10,000, not 1,200; a
+  formatted `CUST-005100` becomes `CUST-010000`): one source key then decides only how many
+  digits fresh keys have.
+- A suggested rule that fewer rows than the minimum break reads as exact; its description
+  says so ("holds on all rows, or on all but fewer than 10"). A step function whose boundary
+  values are held by fewer rows than the minimum each may no longer be found.
+- At `standard` and `strict`, a text column of numbers or dates with a few stray values (an
+  "abc" among numbers, a "not a date" among dates) is now read as numbers or dates, with those
+  cells empty; the column's notes say so. Before, one such value made it a text column.
+- Dates are generated within the column's stored range and a margin of stored size beyond
+  it: on a daily series of two years, up to about 19 days beyond the last and first day under
+  `standard` (about 0.5% of generated rows after the last day), up to about 41 under
+  `strict`.
+- A column of shares (values between 0 and 1) is no longer modelled by a family that can
+  exceed 1. A column on a step (multiples of 5) keeps its step when fewer rows than the
+  minimum are off it. A column whose outer stored quantiles are tied now has a tail instead of
+  piling those rows on one value.
+- A table with fewer rows than twice the minimum (20 under `standard`, 40 under `strict`)
+  generates each numeric and date column as one value, and a table with fewer rows than the
+  minimum generates every column as one value. Such a table is still fitted, with a warning
+  that names `Profiler(policy="research")` (CLI `--policy research`) as the level that keeps
+  the values of tables this small; its fingerprint is then sensitive. From
+  twice the minimum on, the spread of a normal column is right on average over many tables,
+  while that of one small table varies widely (at 25 rows under `standard`, from half to one
+  and a half times the source's in nine tables of ten); a skewed column of fewer than six
+  times the minimum of rows is generated narrower than the source (about 0.8 of its spread on
+  average), and the fit warns about it from twice to six times the minimum (see ADR-0031,
+  "Small tables").
+- Count columns (small whole numbers) keep the spread of their source as before when the
+  values are Poisson-like, negative binomial or on a step of 2, from four times the minimum
+  of rows on (measured over 40 fabricated tables per size, see ADR-0031, "Count columns").
+  The default model now generates such a column's values beyond its most extreme ones from
+  the column's fitted family. A count column that starts near 0 keeps 0 as its origin, and
+  a count family must fit the column's body where its observed shares cannot be compared; a
+  whole-number column whose values a finite support cannot hold may get the spike-and-slab
+  model. A generated value never lies beyond a bound the fit stored as hard, also after
+  rounding to the column's step.
+  Under `standard` and `strict`, whether a whole-number column has few values (at most 50)
+  is read on its values with the most extreme ones counted by rank (ADR-0031, "Count
+  columns", item 7), so a column with somewhat more than 50 distinct values can now be given
+  a count family: a column of whole numbers from 18 to 79 is stored as a negative binomial
+  where 0.3.1 stored a normal. Under `research` nothing changes.
+- Validation and calibration measure the mean and spread, the quantile distance, the Pearson
+  correlation and the correlation ratio of generated rows the way the file measured them on
+  the source: on each side of a numeric column the most extreme values count as the next
+  value (on the source one fewer than the minimum, 9 under `standard`; on generated rows the
+  same share of their number). Before, generated rows were measured as they
+  are against references measured that way, so a model that reproduced the source exactly
+  could fail those targets. How far beyond the others a generated value lies is still seen
+  by the tail targets. The tolerance of a spread target is now tighter, so a small error of a
+  model that passed before can now fail: a validation report of an unchanged model can read
+  differently.
+- The benchmark as a whole: on the 30 development tables under `standard` and `strict`, seven
+  readings per table and policy (structural failures, the two-sample classifier test, the
+  energy distance, detection AUC, feature-column detection AUC, membership AUC and the
+  exact-match excess; 420 readings), 9 runs each of 0.3.1 and this version. A reading counts as
+  better or worse when this version's median lies outside 0.3.1's range over its nine runs: 31
+  are better, 45 worse, 296 within 0.3.1's range, and 48 are not judged by the protocol
+  (`standard` 13, 17, 157, 23; `strict` 18, 28, 139, 25); 14 tables have a better reading, 19
+  a worse one, 9 both. The largest moves are of the detection AUC (0.5 means a classifier
+  cannot tell generated rows from source rows) and are improvements: `bls-laus-states-monthly`
+  (its series file) 0.9999 to 0.509 under `standard`; `ghcn-daily-nyc-central-park` 1.00 to
+  0.636 and 0.662 (`standard`, `strict`); the person file of `acs2022-pums-vermont` 1.00 to
+  0.664 and 0.677; `sf-registered-businesses` 0.994 to 0.719 and 0.997 to 0.877. The first,
+  second and fourth are the three tables of the next item. Of the 45 worse readings, 13 are on
+  the two tables named under "Known limits" for the family that replaces observed values, 6 are
+  the privacy readings of the three tables of the next item, and for the other 26, on 15
+  tables, which rule of this release moves them has not been traced. Among those 26 the largest
+  move of a detection reading is the feature-column detection AUC of the housing file of
+  `acs2022-pums-vermont`, 0.640 to 0.674 under `standard` (its detection AUC on the same table
+  is better, 0.721 to 0.674); two are membership readings, `montgomery-food-inspections` under
+  `strict` (see the next item) and `bts-ontime-2023-01` under `strict`, 0.497 on 0.3.1 and
+  0.502 on this version, where every run's 95% interval of both versions contains 0.5. Under
+  `research` the readings are unchanged from 0.3.1 on the tables measured.
+- A privacy report can read higher on a table that has a column of one value plus empty cells:
+  0.3.1 wrote the value into every generated row, so such rows equalled few rows of the table,
+  and 0.3.2 generates the column's empty cells (see "Fixed"). Measured on three of the 30
+  development tables (median of 9 runs). On the series file of `bls-laus-states-monthly`
+  (`la.series.tsv`, `standard`), whose `footnote_codes` holds 11 filled cells in 27,188
+  fitted rows, the exact-match excess (the share of generated rows equal to a training row
+  minus the share equal to a held-out row) is 0.00035 on 0.3.1 and 0.0030 on 0.3.2: 0.04%
+  and 0.01% of the generated rows equalled a training and a held-out row on 0.3.1, 89.5% and
+  89.3% on 0.3.2. With that column left out of the comparison, 0.3.1 reads 0.0032 and 0.3.2
+  reads 0.0031. Both are below the report's first threshold for that measure (0.01); in one
+  of the nine runs on 0.3.2 the count of generated rows equal to a training row is
+  significant at the report's 0.1% level (z 3.90, median z 2.45), and with the column left
+  out on 0.3.1 in none (median z 2.33, largest 3.01). On `ghcn-daily-nyc-central-park`,
+  where 48 columns (43 under `strict`) hold one value plus empty cells, the membership AUC
+  (0.5 means members and non-members are not told apart) is 0.50 on 0.3.1 under both
+  policies and 0.516 and 0.515 on 0.3.2 (`standard`, `strict`); with those columns left out,
+  0.3.1 reads 0.515 under both policies and 0.3.2 reads 0.515 and 0.516 (one run each). On
+  the same table under `strict` the exact-match excess reads 0 on 0.3.1, which generated no
+  row equal to a row of the table, and 0.000015 on 0.3.2: 3 to 10 of 46,130 generated rows
+  equal a training row and 0 or 1 a held-out row, in no run significant at the report's 0.1%
+  level (z at most 1.32). On `sf-registered-businesses`, whose `administratively_closed` holds one value plus empty cells,
+  the membership AUC is 0.5025 on 0.3.1 and 0.5069 on 0.3.2 under `standard` (higher in 9 of 9
+  runs with the same seeds) and 0.5024 and 0.5067 under `strict` (8 of 9); with that column,
+  and one column 0.3.1 does not generate, left out, 0.3.1 reads 0.5067 and 0.3.2 reads 0.5077
+  under `standard`, and both read 0.5062 under `strict`. On the three tables the two versions
+  read alike once those columns are left out: the difference between the versions is in those
+  columns. Where the remaining difference between training and held-out rows comes from in the
+  model has not been traced. Not of this kind: on `montgomery-food-inspections` under
+  `strict`, where both versions generate the same columns, the membership AUC reads 0.5093 on
+  0.3.1 and 0.5132 on 0.3.2 (0.3.2 higher in 7 of 9 seed pairs); no column that carries it was
+  found.
+- The same table, settings and seed therefore give different rows than 0.3.0 and 0.3.1.
+
+### Changed behaviour
+- A declared coordinate pair (`Profiler(coordinates=...)`) is no longer refused when fewer
+  rows than the minimum hold one half without the other: those rows are left out of the pair,
+  as empty cells are. From the minimum on it is refused as before, and the reason quotes
+  stored counts. Under `research` as before (one such row refuses the pair).
+- A count column with fewer rows than the minimum below its lowest well-held value (for
+  example a few zeros in a column of counts around 6) is no longer modelled as a Poisson
+  when that value is above 0: it is stored as a negative binomial starting at that value,
+  and no smaller value is generated. Measured on a Poisson(6) column of 1,000 rows: no 0 is
+  generated under `standard` (0.25% of the source), no 0 or 1 under `strict` (about 1.7%);
+  mean and variance stay within 0.12 and 0.06 of the source's. Under `research` as before.
+
+### Outside the rule, by design
+- The number of rows of the table, the column names and the declared types are stored as
+  they are.
+- Statistics over at least the minimum of rows that move a little with any row: quantiles,
+  correlations, the moments of the model's leaves and components (not where a tree splits,
+  which is a known limit). A few rows beyond the others move a stored quantile as ordinary
+  rows in the tail do, by their rank and not by how far out they lie.
+- Not yet closed: the counts a column's model stores are multiples of the minimum, but the
+  shares the joint model stores are not rounded. A reader who combines them can read a count
+  of at least the minimum back to within a row or so (on a fabricated table, a label held by
+  39 rows read back as 39.02, where the column's model stores 40). Rows below the minimum
+  are not affected.
+
+### What to do
+- Validation reports of files made with this version are to be read with this version or
+  later. An earlier version loads such a file (unless it names `constant_empty_indicator` in
+  `requires`, see "Fixed"), generates from it and validates against it, but measures the targets above on the generated values as they are (on a fabricated table,
+  17 of 18 such targets gave another distance, the largest by 0.020, and no target changed
+  its verdict).
+- Fit again with this version to get a fingerprint without these traces. A fingerprint
+  written by an earlier version keeps the numbers it was written with, loads and generates
+  exactly as before with the same dependency versions (a column of one value plus empty
+  cells too: its empty cells need a new fit). The engine version that wrote a file is in its manifest
+  (`provenance.engine_version`; `ectype inspect FILE` shows it).
+
+### Benchmark and documentation
+- The README's head-to-head summary uses the report's ranking of 11 methods (Ectype's four
+  configurations included): Ectype is "second of 11 ranked methods", and the table's mean
+  ranks of ARF, TVAE, CTGAN and the SDV Gaussian copula are the report's (6.9, 8.7, 8.4,
+  9.9). It said "second of ten" and ranked without the independent-marginals baseline.
+- The README counts 30 further public tables, the number of the development set; it said 29.
+- The benchmark report says that its `arf` and `synthcity-ddpm` rows come from a synthcity
+  environment that is not in the repository: from a clone, TabDDPM is unavailable and ARF
+  runs through arfpy. The privacy reference README lists what a clone can and cannot rerun.
+- [ADR-0027](docs/adr/0027-data-quality.md) names the publishers of the 14 public development
+  tables it reports on.
+- The comment in `benchmarks/compete/pyproject.toml` listed sdmetrics under the Business
+  Source License; sdmetrics 0.33.1, the pinned version, is MIT, as the report says.
+
 ## 0.3.1 (2026-11-30)
 
 Version 0.3.1 repairs three faults in what a fingerprint stores. In the first, a column with

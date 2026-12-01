@@ -9,7 +9,7 @@ NumPy script, runs it and checks nothing. Ectype gives the agent a better path:
   enforced at generation, and validation confirms it on every row.
 - **The result is checked against what was asked.** Validation reports structure, rules and
   sealed targets, so the agent writes no checking code.
-- **Same seed, same file.** The same spec, row count and seed give the same rows.
+- **Same seed, same file.** The same spec, row count and seed give the same rows on one platform with the same versions and thread count.
 - **Local.** Authoring, generation and validation run on the machine, with no network.
 
 An agent with a shell calls the library or the CLI directly: see

@@ -248,6 +248,22 @@ def _validation_counts(rep: Any) -> dict[str, Any]:
     return out
 
 
+def failing_targets(rep: Any) -> list[dict[str, Any]]:
+    """Every target of the report's sections (calibration, sealed, holdout) that did not pass:
+    section, id, metric, family, columns, distance, tolerance and the reference and candidate
+    values the verdict used. For the ``--failing-targets`` read-out only."""
+    out: list[dict[str, Any]] = []
+    for name, sec in rep.sections.items():
+        for r in sec.results:
+            if r.passed:
+                continue
+            out.append({"section": name, "id": r.id, "metric": r.metric, "family": r.family,
+                        "columns": list(r.columns), "distance": r.distance,
+                        "tolerance": r.tolerance, "reference": r.reference,
+                        "candidate": r.candidate, "error": r.error})
+    return out
+
+
 def run_one(job_path: Path) -> int:
     """Worker: one table, one result JSON (rewritten after every stage, so a timeout still
     leaves the stages it finished)."""
@@ -319,6 +335,12 @@ def run_one(job_path: Path) -> int:
         rep = ectype.validate(fp, syn, holdout=hold)
         rec["validate_s"] = round(time.perf_counter() - t, 2)
         rec.update(_validation_counts(rep))
+        if job.get("failing_targets"):
+            # a read-out beside the results line, which it does not change
+            atomic_write_json(Path(job["failing_targets"]),
+                              {"table": job["table"], "targets": failing_targets(rep),
+                               "marginals": {c: str(m.kind) for c, m in
+                                             fp.manifest.model.marginals.items()}})
 
         stage("detection")
         common = [c for c in train.columns if c in syn.columns]
@@ -425,7 +447,7 @@ def _log_tail(path: Path, limit: int = 1500) -> str:
 def run_tables(*, tables: list[Table], root: Path, out: Path | None, threads: int,
                timeout_min: float, priority: str, engine_src: str | None,
                retry_failed: bool, allow_mixed: bool, split_seed: int,
-               generate_seed: int) -> int:
+               generate_seed: int, failing_targets: Path | None = None) -> int:
     from harness.devset_report import load_results
 
     identity = engine_identity()
@@ -481,9 +503,13 @@ def run_tables(*, tables: list[Table], root: Path, out: Path | None, threads: in
         result_path = DEVSET_WORK / f"{safe}.result.json"
         log_path = logs / f"{safe}.log"
         result_path.unlink(missing_ok=True)
-        atomic_write_json(job_path, {"table": t.id, "path": str(path), "threads": threads,
-                                     "priority": priority, "result": str(result_path),
-                                     "protocol": proto, "comment_prefix": t.comment_prefix})
+        job: dict[str, Any] = {"table": t.id, "path": str(path), "threads": threads,
+                               "priority": priority, "result": str(result_path),
+                               "protocol": proto, "comment_prefix": t.comment_prefix}
+        if failing_targets is not None:
+            failing_targets.mkdir(parents=True, exist_ok=True)
+            job["failing_targets"] = str((failing_targets / f"{safe}.failing.json").resolve())
+        atomic_write_json(job_path, job)
         t0 = time.perf_counter()
         with log_path.open("wb") as log:
             proc = subprocess.Popen([sys.executable, str(run_py), "devset", "_one",

@@ -231,3 +231,22 @@ def test_the_feature_column_score_is_the_headline():
     assert R.top_columns(rows["a"], features_only=False)[0] == ("id", 1.0)
     text, code = R.compare(rows, {"a": row("a", 1.0, feature=0.55), "b": row("b", 0.70)})
     assert "1 better, 0 worse" in text and code == R.EXIT_PASS
+
+
+# ------------------------------------------------------------------- failing-targets read-out
+
+def test_failing_targets_lists_what_did_not_pass():
+    from types import SimpleNamespace as NS
+
+    def res(i, passed):
+        return NS(id=f"t{i}", metric="univariate.ks", family="univariate.ks", columns=["a"],
+                  distance=0.2, tolerance=0.1, passed=passed, reference={"q": 1},
+                  candidate={"q": 2}, error=None)
+
+    rep = NS(sections={"sealed": NS(results=[res(1, True), res(2, False)]),
+                       "calibration": NS(results=[res(3, False)])})
+    out = devset.failing_targets(rep)
+    assert [(r["section"], r["id"]) for r in out] == [("sealed", "t2"), ("calibration", "t3")]
+    assert out[0]["reference"] == {"q": 1} and out[0]["candidate"] == {"q": 2}
+    assert set(out[0]) == {"section", "id", "metric", "family", "columns", "distance",
+                           "tolerance", "reference", "candidate", "error"}

@@ -24,6 +24,7 @@ KNOWN_FEATURES: Final[dict[str, str]] = {
     "ratio_sum": "ADR-0023",
     "structured_mixture": "ADR-0025",
     "panel_format_2": "ADR-0026",
+    "constant_empty_indicator": "ADR-0031",
 }
 
 
@@ -43,6 +44,11 @@ def required_features(manifest: Any) -> list[str]:
         out.add("ratio_sum")
     if m.joint is not None and m.joint.kind == "mixture_of_structured_fingerprints":
         out.add("structured_mixture")
+    # a constant's empty-cell indicator, a hidden column of the joint model (ADR-0031): a
+    # reader without it cannot match the joint model's columns to its own
+    from ectype.profiling.structural import empty_name
+    if any(empty_name(c) in m.encodings for c in m.constants):
+        out.add("constant_empty_indicator")
     temporal = manifest.temporal
     extra = (temporal.model_extra or {}) if temporal is not None else {}
     fmt = extra.get("format")

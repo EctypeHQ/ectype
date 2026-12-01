@@ -43,10 +43,9 @@ def test_rare_boolean_level_is_raised_to_support_minimum():
     flag[17] = True
     s = pl.Series("flag", flag)
     col = profile_structure(pl.DataFrame({"flag": s}), policy=pol)[0]
-    m = fit_categorical(s, col, pol)
-    # stored as if 20 of the rows were True (count raised to the support minimum, renormalised)
-    assert m.probs[1] / m.probs.sum() == pytest.approx(20 / (499 + 20), rel=1e-3)
-    assert m.n_pooled == 1
+    # one True is fewer than the minimum: none, so the flag is the constant False it then is
+    # (ADR-0031; before, its count was raised to the support minimum)
+    assert col.role == "constant"
 
 
 def test_common_boolean_unchanged():
@@ -67,7 +66,7 @@ def test_pooled_categories_diagnostic_populated():
         pl.DataFrame({"city": city, "flag": flag, "x": rng.normal(size=n)}))
     pooled = fp.manifest.disclosure_diagnostics.pooled_categories
     assert pooled.get("city", 0) > 0
-    assert pooled.get("flag") == 1
+    assert "flag" not in pooled           # one True is none: the flag is a constant (ADR-0031)
 
 
 # --- 2. natural support of non-negative columns -------------------------------------------------
@@ -193,7 +192,8 @@ def test_numeric_strings_parse_as_numbers():
     assert numeric_style(cols["num"].pattern)[2] == "N/A"
     assert cols["num"].null_fraction > 0.02
     assert cols["num"].physical_dtype == "String"
-    assert cols["mixed"].pattern != NUMERIC_PARSE
+    # one "abc" is fewer than the minimum: an empty cell of a numeric column (ADR-0031)
+    assert cols["mixed"].pattern == NUMERIC_PARSE
     s = pl.Series([" 1.5", "N/A", None, "2%", "-", "null"])
     assert parse_numeric_strings(s, NUMERIC_PARSE_PERCENT).to_list() == [1.5, None, None, 2.0,
                                                                           None, None]
@@ -236,7 +236,10 @@ def test_true_bound_on_large_table_is_high_confidence():
     df = pl.DataFrame({"amount": np.round(rng.exponential(10.0, 20000), 2) + 0.01})
     cols = profile_structure(df, policy="standard")
     sug = {s.expression: s for s in suggest_constraints(df, cols, "standard", seed=0)}
+    # fewer violating rows than the minimum are none: an exact rule reads as exact (ADR-0031),
+    # and its text says it may have fewer than the minimum of exceptions
     assert sug["amount > 0"].confidence >= 0.99
+    assert "all but fewer than 10" in sug["amount > 0"].evidence["description"]
 
 
 # --- 7. profiler edge tables ------------------------------------------------------------------

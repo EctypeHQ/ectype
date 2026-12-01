@@ -1,9 +1,26 @@
 # Outside reference points for the privacy evidence
 
 Ectype's benchmark reports its own attack suite (`ectype.privacy.run_privacy_suite`). This folder
-measures the same samples with tools other people already use, and keeps the code, the
-environments and the results needed to rerun everything. The findings are in
+measures the same samples with tools other people already use. It keeps the code, the
+commands that build its two tool environments (the tools' own versions pinned) and the
+results. The baseline samples it scores (seed 0: CART, SDV Gaussian copula, ARF) were kept on
+the machine that made the benchmark and are not in the repository. The findings are in
 [RESULTS.md](RESULTS.md).
+
+A clone of the repository can rerun:
+
+- the benchmark's splits (`run.py prep`) and Ectype's samples on them;
+- the attack suite's exact-match checks, on fabricated tables and on Ectype's samples;
+- Anonymeter and SDNist on Ectype's samples, in environments built with the commands below
+  (Anonymeter 1.1.0 and SDNist 2.4 pinned; their dependencies are resolved when installed);
+- the tables of RESULTS.md from the result files.
+
+It cannot rerun:
+
+- any measurement of the baseline samples (CART and SDV Gaussian copula on four tables, ARF
+  on adult): those samples are not in the repository, only the results measured on them;
+- ARF as the benchmark ran it: the synthcity environment that made its rows is not in the
+  repository either.
 
 | File | Environment | What it does |
 | --- | --- | --- |

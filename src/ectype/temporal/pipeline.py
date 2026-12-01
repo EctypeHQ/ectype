@@ -18,6 +18,7 @@ import polars as pl
 
 from ectype.errors import FingerprintError, ProfilingError
 from ectype.fingerprint.core import ArrayStore, Fingerprint
+from ectype.fingerprint.disclosure import count_minimum, few, rank_only, stored_share
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec
 from ectype.rng import stream
 from ectype.temporal.contract import TemporalRequest
@@ -66,6 +67,10 @@ def _temporal_targets(df: pl.DataFrame, shape: Any, value_cols: list[str],
             if col not in columns:
                 continue
             m = METRICS.get(kind)(time_col=shape.time_col)  # type: ignore[call-arg]
+            if shape.shape == "events" and count_minimum(policy) > 1:
+                # the gaps between events enter by rank only (ADR-0031, fourth form): their
+                # m - 1 largest and smallest count as the m-th, wherever they lie
+                _gaps_by_rank(m, policy)
             cs = [columns[col]]
             if not m.applies_to(tuple(cs)):
                 continue
@@ -84,13 +89,65 @@ def _temporal_targets(df: pl.DataFrame, shape: Any, value_cols: list[str],
     return targets
 
 
-def _constant_within(df: pl.DataFrame, entity_col: str, cols: list[str]) -> set[str]:
-    """Columns with at most one value (nulls aside) on every entity's rows."""
+def _gaps_by_rank(metric: Any, policy: DisclosurePolicySpec) -> None:
+    """Make an event metric read its gaps through ``disclosure.rank_only``."""
+    base = type(metric).gaps
+
+    def gaps(df: pl.DataFrame, columns: list[ColumnSchema]) -> np.ndarray:
+        g = base(metric, df, columns)
+        return rank_only(g, policy) if g.size else g
+
+    metric.gaps = gaps
+
+
+def _steps_on_cadence(frame: pl.DataFrame, time_col: str, entity_col: str | None,
+                      policy: DisclosurePolicySpec) -> float:
+    """The share of the steps between consecutive rows (of one entity) that lie within a tenth
+    of the median step, as a stored share (ADR-0031)."""
+    from ectype.temporal.detect import CADENCE_TOL, epoch_us
+
+    keys = [entity_col, time_col] if entity_col else [time_col]
+    d = frame.select(keys).drop_nulls().sort(keys)
+    t = epoch_us(d[time_col]).astype(np.float64)
+    step = np.diff(t)
+    if entity_col:
+        e = d[entity_col].rank("dense").to_numpy()
+        step = step[np.diff(e) == 0]
+    step = step[step > 0]
+    if not step.size:
+        return 1.0
+    med = float(np.median(step))
+    on = int(np.sum(np.abs(step - med) <= CADENCE_TOL * med))
+    return stored_share(on, int(step.size), policy)
+
+
+def _constant_within(df: pl.DataFrame, entity_col: str, cols: list[str],
+                     policy: DisclosurePolicySpec | None = None) -> set[str]:
+    """Columns with at most one value (nulls aside) on every entity's rows.
+
+    With a policy whose minimum ``m`` is above 1 (ADR-0031, R1 with the support side): a
+    column is constant within the entities when fewer than ``m`` rows hold a value other than
+    their entity's most frequent one and at least ``m`` rows hold that one; where both are
+    fewer than ``m`` the decision is the one without a policy."""
     if not cols:
         return set()
     g = df.group_by(entity_col).agg([pl.col(c).drop_nulls().n_unique().alias(c)
                                      for c in cols])
-    return {c for c in cols if g.height and int(cast(int, g[c].max()) or 0) <= 1}
+    raw = {c for c in cols if g.height and int(cast(int, g[c].max()) or 0) <= 1}
+    if policy is None or count_minimum(policy) <= 1:
+        return raw
+    out = set()
+    for c in cols:
+        vc = (df.select(entity_col, c).drop_nulls(c).group_by(entity_col, c).len()
+              .group_by(entity_col).agg(pl.col("len").max().alias("top"),
+                                        pl.col("len").sum().alias("all")))
+        support = int(vc["top"].sum()) if vc.height else 0
+        stray = int(vc["all"].sum()) - support if vc.height else 0
+        if few(stray, policy) and not few(support, policy):
+            out.add(c)
+        elif c in raw:
+            out.add(c)
+    return out
 
 
 def fit_temporal_section(df: pl.DataFrame, columns: list[ColumnSchema],
@@ -105,7 +162,17 @@ def fit_temporal_section(df: pl.DataFrame, columns: list[ColumnSchema],
     """
     from ectype.temporal import detect_temporal_shape, fit_temporal
 
-    shape = detect_temporal_shape(df, time_col=time_col, entity_col=entity_col)
+    det = df
+    if (time_col is not None and entity_col is None and time_col in df.columns
+            and count_minimum(policy) > 1):
+        # fewer repeated timestamps than the policy's minimum decide no shape (ADR-0031): the
+        # shape is detected as if each timestamp were held once (the series fit averages them)
+        t = df[time_col].drop_nulls()
+        rep = t.len() - t.n_unique()
+        if rep and few(rep, policy):
+            det = df.unique(subset=[time_col], keep="first", maintain_order=True)
+    shape = detect_temporal_shape(det, time_col=time_col, entity_col=entity_col,
+                                  policy=policy)
     if shape.shape == "cross_sectional" or shape.time_col is None:
         return None
     by_name = {c.name: c for c in columns}
@@ -124,7 +191,7 @@ def fit_temporal_section(df: pl.DataFrame, columns: list[ColumnSchema],
                 # A column with one value on every row of each entity (a station's latitude)
                 # has no course over time to model; with a seasonal scale per entity its
                 # regressors are degenerate and no entity could be fitted (ADR-0020).
-                constant = _constant_within(df, shape.entity_col, value_cols)
+                constant = _constant_within(df, shape.entity_col, value_cols, policy)
                 value_cols = [c for c in value_cols if c not in constant]
     if shape.shape in ("series", "panel") and not value_cols:
         raise ProfilingError(f"temporal shape {shape.shape!r} detected but no numeric value "
@@ -135,13 +202,27 @@ def fit_temporal_section(df: pl.DataFrame, columns: list[ColumnSchema],
     model = fit_temporal(df, shape, value_cols, policy, seed, **model_kwargs)
     section = dict(model.to_section(store))
     section["enabled"] = True
+    confidence = float(getattr(shape, "confidence", 1.0))
+    clean = getattr(model, "clean_frame", None)
+    if count_minimum(policy) > 1 and clean is not None and clean.height > 1:
+        # (ADR-0031) for a series or a panel: the share of the steps between consecutive
+        # rows of the model (of an entity) that are one step of the cadence, a stored share
+        confidence = _steps_on_cadence(clean, str(shape.time_col),
+                                       shape.entity_col if shape.shape == "panel" else None,
+                                       policy)
     section["shape"] = {
         "shape": shape.shape, "time_col": shape.time_col, "entity_col": shape.entity_col,
         "cadence": getattr(shape, "cadence", None),
-        "confidence": float(getattr(shape, "confidence", 1.0)),
+        "confidence": confidence,
     }
     section["value_cols"] = list(value_cols)
-    section["targets"] = _temporal_targets(df, shape, list(value_cols), by_name, policy, seed)
+    # the temporal targets read the rows as the model reads them (ADR-0031: the window, rows
+    # on the cadence, values by rank where the rule says so)
+    frame = getattr(model, "clean_frame", None)
+    if frame is None or count_minimum(policy) <= 1:
+        frame = df
+    section["targets"] = _temporal_targets(frame, shape, list(value_cols), by_name, policy,
+                                           seed)
     from ectype.temporal.panel import PanelModel
 
     if isinstance(model, PanelModel) and model.fit_frame is not None:

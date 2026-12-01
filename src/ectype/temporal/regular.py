@@ -30,14 +30,25 @@ from scipy import signal, special
 
 from ectype.errors import GenerationError, ProfilingError
 from ectype.fingerprint.core import ArrayStore
-from ectype.fingerprint.disclosure import coarsen, coarsen_array, resolve_policy
+from ectype.fingerprint.disclosure import (
+    coarsen,
+    coarsen_array,
+    count_minimum,
+    rank_only,
+    resolve_policy,
+    stored_count,
+    stored_share,
+)
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec, ModelSpec
 from ectype.models.base import MarginalModel, marginal_from_spec
 from ectype.models.copulas import GaussianCopula
 from ectype.profiling.univariate import fit_marginal
 from ectype.rng import stream
+from ectype.temporal._counting import entities_counted
 from ectype.temporal.contract import TemporalRequest, TimeUnit, time_index
 from ectype.temporal.detect import (
+    CADENCE_TOL,
+    DAY_US,
     detect_periods,
     duration_us,
     epoch_us,
@@ -304,6 +315,9 @@ class RegularSeriesModel:
         self.assumptions: list[str] = []
         self.diagnostics: dict[str, Any] = {}
         self.last_generation: dict[str, Any] = {}
+        #: the series as the model reads it (one row per timestamp; ADR-0031: values by rank
+        #: where the rule says so), for the temporal targets of the pipeline; never serialised
+        self.clean_frame: pl.DataFrame | None = None
 
     # -- time helpers --------------------------------------------------------------------------
     def _steps(self, ts: pl.Series) -> np.ndarray:
@@ -372,7 +386,24 @@ class RegularSeriesModel:
         n_dup = d0.height - d0[time_col].n_unique()
         d0 = d0.group_by(time_col).agg([pl.col(c).cast(pl.Float64).mean() for c in cols]) \
             .sort(time_col)
+        m_cnt = count_minimum(pol)
+        if m_cnt > 1:
+            # the m - 1 most extreme values on each side enter by rank only (ADR-0031)
+            d0 = d0.with_columns([pl.Series(c, _by_rank(d0[c].to_numpy(), pol)).fill_nan(None)
+                                  for c in cols])
         cad = infer_cadence(epoch_us(d0[time_col]))
+        if m_cnt > 1 and cad.cadence is not None and not entities_counted():
+            # the m - 1 earliest and latest rows enter by rank (ADR-0031, rows counted): a row
+            # further than one step from its neighbour towards the middle is placed one step
+            # from it, so that a row far before (after) the others counts as the row one step
+            # out; no row is left out, and a regular series is unchanged. (With entities
+            # counted, the first round's series is kept whole: the window as it is.)
+            ts = _ends_by_rank(d0[time_col], cad.cadence, m_cnt)
+            if ts is not None:
+                d0 = d0.with_columns(ts.alias(time_col))
+                cad = infer_cadence(epoch_us(d0[time_col]))
+        if m_cnt > 1:
+            self.clean_frame = d0
         if cad.cadence is None or d0.height < MIN_STEPS:
             raise ProfilingError(f"{time_col!r} is not a regular series with >= {MIN_STEPS} "
                                  f"steps (regularity {cad.regularity:.2f}, {d0.height} "
@@ -432,7 +463,8 @@ class RegularSeriesModel:
                                                     for k, v in scores.items()},
                              "ar_aic": {k: coarsen(v, pol) for k, v in aic.items()},
                              "innovation_marginal": mdiag.get("chosen"),
-                             "n_filled": n_filled[c]})
+                             "n_filled": (stored_count(n_filled[c], self.n_steps, pol)
+                                          if m_cnt > 1 else n_filled[c])})
 
         # ---- innovation copula -----------------------------------------------------------
         self.copula = None
@@ -446,6 +478,13 @@ class RegularSeriesModel:
                             "regularity": coarsen(cad.regularity, pol),
                             "n_gaps": cad.n_gaps,
                             "periods_source": "supplied" if periods is not None else "fft"}
+        if m_cnt > 1:
+            # stored counts (ADR-0031): none below the minimum, a multiple of it otherwise
+            nd = max(d0.height - 1, 1)
+            self.diagnostics.update(
+                n_duplicate_timestamps=stored_count(int(n_dup), int(df.height), pol),
+                regularity=stored_share(int(round(cad.regularity * nd)), nd, pol),
+                n_gaps=stored_count(int(cad.n_gaps), nd, pol))
         self.assumptions = self._assumptions()
         return self
 
@@ -651,6 +690,48 @@ def _coarsen_trend(tr: Trend, pol: DisclosurePolicySpec) -> Trend:
     return Trend(tr.kind, coarsen(tr.intercept, pol), coarsen(tr.slope, pol),
                  [float(round(c)) for c in tr.changepoints],
                  [coarsen(d, pol) for d in tr.deltas])
+
+
+def _ends_by_rank(ts: pl.Series, cadence: str, m: int) -> pl.Series | None:
+    """The sorted distinct timestamps ``ts`` with the ``m - 1`` earliest and the ``m - 1``
+    latest entering by rank (ADR-0031): from the middle outwards, a timestamp more than one
+    step of ``cadence`` (and a tenth) from its neighbour towards the middle is placed exactly
+    one step from it. ``None`` when nothing moves."""
+    n = ts.len()
+    k = min(m - 1, (n - 1) // 2)
+    if k <= 0:
+        return None
+    tol = CADENCE_TOL * (months_of(cadence) * 28 * DAY_US if is_calendar(cadence)
+                         else duration_us(cadence))
+    us = epoch_us(ts).astype(np.int64)
+    out = ts.clone()
+    moved = False
+
+    def step(x: pl.Series, sign: str) -> pl.Series:
+        return x.dt.offset_by(sign + cadence)
+
+    for i in range(k - 1, -1, -1):                         # the earliest, inwards first
+        lim = step(out.slice(i + 1, 1), "-")
+        if us[i] < int(epoch_us(lim)[0]) - tol:
+            out = out.scatter(i, lim)
+            us[i] = int(epoch_us(lim)[0])
+            moved = True
+    for i in range(n - k, n):                              # the latest
+        lim = step(out.slice(i - 1, 1), "")
+        if us[i] > int(epoch_us(lim)[0]) + tol:
+            out = out.scatter(i, lim)
+            us[i] = int(epoch_us(lim)[0])
+            moved = True
+    return out if moved else None
+
+
+def _by_rank(y: np.ndarray, policy: DisclosurePolicySpec) -> np.ndarray:
+    """``y`` with its finite values through ``disclosure.rank_only``."""
+    out = np.asarray(y, dtype=np.float64).copy()
+    ok = np.isfinite(out)
+    if ok.any():
+        out[ok] = rank_only(out[ok], policy)
+    return out
 
 
 def _cast_values(y: np.ndarray, dtype: str, name: str) -> pl.Series:

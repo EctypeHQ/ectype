@@ -25,7 +25,8 @@ comparison, what-if scenarios and stand-ins for personal columns.
 - **Reproducible bug reports.** Share a table that triggers the problem instead of a customer's
   data.
 - **Continuous integration.** Keep a small fingerprint file in the repository and generate
-  fresh test data on every run. The same seed gives the same rows.
+  fresh test data on every run. The same seed gives the same rows on one platform with the same
+  versions and thread count.
 
 ### Develop analytics and models
 - **Prototype before access is granted.** Start building features, queries and dashboards while

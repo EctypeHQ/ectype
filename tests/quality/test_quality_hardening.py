@@ -127,9 +127,8 @@ def test_day_month_order_of_text_dates():
     _same(a, _swap(a, "when", v2.astype(str)))
 
 
-@pytest.mark.xfail(strict=True, reason="one text row turns a column of numbers written as "
-                                       "text into a text column")
 def test_one_text_row_in_numbers_as_text():
+    # Repaired in 0.3.2 (ADR-0031, R1): a strict xfail until 0.3.0.
     rng = np.random.default_rng(41)
     x = np.round(rng.lognormal(3, 0.3, N), 2)
     x[:40] = x[:40] * 1e4
@@ -140,9 +139,8 @@ def test_one_text_row_in_numbers_as_text():
     _same(a, _swap(a, "price", v2.astype(str)))
 
 
-@pytest.mark.xfail(strict=True, reason="a relation measured on the rows where a sparse key is "
-                                       "filled is scaled to all the fit's rows")
 def test_sparse_key_scaled_to_all_rows():
+    # Repaired in 0.3.2 (ADR-0031, stored counts): a strict xfail until 0.3.0.
     rng = np.random.default_rng(21)
     n, filled, stores, k = 12_000, 1_200, 40, 3
     store = np.full(n, None, dtype=object)

@@ -1,4 +1,4 @@
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 #: Version of the on-disk fingerprint format written by this engine (semver, independent
 #: of the package version). Readers refuse unknown major versions.

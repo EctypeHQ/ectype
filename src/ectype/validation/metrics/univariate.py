@@ -36,8 +36,12 @@ from scipy import special
 from ectype.fingerprint.disclosure import (
     OTHER,
     coarsen,
+    extreme_level,
     pool_categories,
     quantile_levels,
+    stored_count,
+    stored_partition,
+    stored_share,
 )
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec
 from ectype.io.values import category_labels, column_to_values
@@ -79,6 +83,11 @@ def numeric_values(s: pl.Series, col: ColumnSchema) -> np.ndarray:
     if col.logical_type == LogicalType.BOOLEAN and s.dtype != pl.Boolean:
         lab = label_series(s)
         cats = np.array(sorted(x for x in lab.unique().to_list() if x is not None))
+        decided = col.bool_labels if col.bool_labels is not None else ("0", "1")
+        if cats.size > 2 and set(decided) <= set(cats):
+            # the two decided labels (a 0/1 flag's "0" and "1") are coded; a stray of fewer than
+            # the minimum of rows is none (ADR-0031; the release review's decision, 0.3.2)
+            cats = np.array(sorted(decided))
         if cats.size == 2 and set(cats.tolist()) <= {"0", "1", "False", "True", "false",
                                                     "true"}:
             cats = np.array(sorted(cats.tolist(), key=lambda v: v.lower() in ("1", "true")))
@@ -105,10 +114,14 @@ def category_codes_from_data(s: pl.Series, policy: DisclosurePolicySpec
         return [], np.full(len(s), np.nan), np.zeros(0, dtype=np.int64)
     names = vc[vc.columns[0]].to_numpy().astype(str)
     cnts = vc[vc.columns[1]].to_numpy().astype(np.int64)
-    labels, counts, _ = pool_categories(names, cnts, policy)
+    # ordered by the stored partition of the column's stored filled rows, as the marginal's
+    # labels are (``profiling.univariate.fit_categorical``; ADR-0031)
+    rows = stored_count(int(cnts.sum()), len(s), policy)
+    labels, counts, _ = pool_categories(names, cnts, policy, total=rows)
     labels_l = [str(x) for x in labels.tolist()]
     mapping = {lb: float(i) for i, lb in enumerate(labels_l)}
-    other = mapping.get(OTHER)
+    # rows of a pool too small to be stored (no "__other__", ADR-0031) get no code
+    other = mapping.get(OTHER, float("nan"))
     codes = lab.replace_strict(mapping, default=other, return_dtype=pl.Float64) \
         .fill_null(np.nan).to_numpy().astype(np.float64)
     return labels_l, codes, counts
@@ -255,10 +268,16 @@ def _finite(v: np.ndarray) -> np.ndarray:
     return v[np.isfinite(v)]
 
 
-def _quantile_summary(x: np.ndarray, policy: DisclosurePolicySpec) -> dict[str, Any]:
+def _quantile_summary(x: np.ndarray, policy: DisclosurePolicySpec,
+                      rows: int | None = None) -> dict[str, Any]:
+    """The quantile grid of the values ``x`` of a column of ``rows`` rows. The grid's levels,
+    and so its length, follow the stored count of the filled rows (ADR-0031: a length derived
+    from a count of rows is derived from the stored count), which under a minimum of 1 is
+    ``x.size`` itself."""
     if x.size == 0:
         return {"levels": [], "quantiles": [], "iqr": 0.0, "std": 0.0}
-    levels = quantile_levels(int(x.size), policy)
+    filled = stored_count(int(x.size), int(x.size if rows is None else rows), policy)
+    levels = quantile_levels(filled, policy)
     q = np.quantile(x, levels)
     iqr = float(np.subtract(*np.quantile(x, [0.75, 0.25])))
     return {"levels": [float(round(v, 10)) for v in levels], "quantiles": coarsen_list(q, policy),
@@ -295,6 +314,8 @@ class Wasserstein(_Univariate):
     kind = "univariate.wasserstein"
     family = "univariate.wasserstein"
     default_tolerance = 0.05
+    # the outermost stored quantiles lie among the values brought in by rank (ADR-0031)
+    rank_only = True
 
     @classmethod
     def applies_to(cls, columns: tuple[ColumnSchema, ...]) -> bool:
@@ -302,7 +323,7 @@ class Wasserstein(_Univariate):
 
     def measure(self, df: pl.DataFrame, columns: list[ColumnSchema],
                 policy: DisclosurePolicySpec) -> Any:
-        return _quantile_summary(self._numeric(df, columns), policy)
+        return _quantile_summary(self._numeric(df, columns), policy, df.height)
 
     def distance(self, reference: Any, candidate: Any) -> float:
         la, qa = np.asarray(reference["levels"], float), np.asarray(reference["quantiles"], float)
@@ -330,7 +351,7 @@ class KS(_Univariate):
 
     def measure(self, df: pl.DataFrame, columns: list[ColumnSchema],
                 policy: DisclosurePolicySpec) -> Any:
-        return _quantile_summary(self._numeric(df, columns), policy)
+        return _quantile_summary(self._numeric(df, columns), policy, df.height)
 
     @staticmethod
     def _cdf(x: np.ndarray, levels: np.ndarray, q: np.ndarray) -> np.ndarray:
@@ -365,6 +386,7 @@ class MeanStd(_Univariate):
     kind = "univariate.mean_std"
     family = "univariate.mean_std"
     default_tolerance = 0.05
+    rank_only = True
 
     @classmethod
     def applies_to(cls, columns: tuple[ColumnSchema, ...]) -> bool:
@@ -399,6 +421,10 @@ class Tail(_Univariate):
                 policy: DisclosurePolicySpec) -> Any:
         x = self._numeric(df, columns)
         lo, hi = max(0.01, policy.tail_clip[0]), min(0.99, policy.tail_clip[1])
+        # at least the policy's count minimum of rows at or beyond each stored quantile, over
+        # the stored count of the filled rows (ADR-0031)
+        rows = stored_count(int(x.size), df.height, policy) if x.size else 0
+        lo, hi = extreme_level(lo, rows, policy), extreme_level(hi, rows, policy)
         if x.size == 0:
             return {"levels": [lo, hi], "q_lo": 0.0, "q_hi": 0.0, "scale": 0.0}
         qlo, qhi = np.quantile(x, [lo, hi])
@@ -429,6 +455,11 @@ class Frequencies(_Univariate):
     def measure(self, df: pl.DataFrame, columns: list[ColumnSchema],
                 policy: DisclosurePolicySpec) -> Any:
         labels, _, counts = frame_categories(df, columns[0], policy)
+        # the label counts as a partition of the column's rows (ADR-0031)
+        s = df[columns[0].name]
+        # over the stored count of the filled rows, against the table's rows (ADR-0031)
+        rows = stored_count(int(s.len() - s.null_count()), s.len(), policy)
+        counts = stored_partition(counts, rows, policy) if counts.size else counts
         total = float(counts.sum())
         probs = counts / total if total > 0 else counts.astype(float)
         return {"labels": labels, "probs": coarsen_list(probs, policy)}
@@ -455,7 +486,7 @@ class MissingRate(_Univariate):
         nulls = s.null_count()
         if s.dtype.is_float():
             nulls = int(s.is_null().sum()) + int(s.is_nan().fill_null(False).sum())
-        return safe_float(nulls / len(s), policy)
+        return stored_share(nulls, len(s), policy)
 
     def distance(self, reference: Any, candidate: Any) -> float:
         return abs(float(reference) - float(candidate))
@@ -494,7 +525,8 @@ def rarefied_distinct(counts: np.ndarray, m: int) -> float:
     return float(np.sum(mult * (1.0 - absent)))
 
 
-def round_shares(values: np.ndarray, counts: np.ndarray, min_support: int
+def round_shares(values: np.ndarray, counts: np.ndarray, min_support: int,
+                 policy: DisclosurePolicySpec | None = None, rows: int | None = None
                  ) -> tuple[list[int], list[float]]:
     """For each power of ten ``10^e`` in ``GRANULARITY_EXPONENTS``: the share of the non-zero
     rows whose value is a multiple of it (0 is a multiple of everything, so it says nothing
@@ -514,6 +546,12 @@ def round_shares(values: np.ndarray, counts: np.ndarray, min_support: int
         whole = (nearest >= 1) & (ratio <= _ROUND_MAX_RATIO) \
             & (np.abs(ratio - nearest) <= 1e-6 + 1e-12 * ratio)
         hit = float(c[whole].sum())
+        if policy is not None:
+            # a stored count over the stored count of non-zero rows (ADR-0031)
+            t = stored_count(int(total), int(rows if rows is not None else total), policy)
+            h = stored_count(int(hit), int(total), policy)
+            shares.append(1.0 if h >= total else (min(h / t, 1.0) if t > 0 else 0.0))
+            continue
         if hit < min_support:
             hit = 0.0
         elif total - hit < min_support:
@@ -556,19 +594,28 @@ class Granularity(_Univariate):
         if n == 0:
             return {"sizes": [], "distinct": [], "atoms": [], "atom_shares": [],
                     "atom_mass": 0.0, "exponents": [], "round": []}
+        filled = stored_count(n, df.height, policy)
         vals, counts = np.unique(x, return_counts=True)
-        sizes = [m for m in GRANULARITY_SIZES if m <= GRANULARITY_SIZE_FRACTION * n]
+        # the sizes reported follow the stored count of the filled rows (ADR-0031: a size
+        # derived from a count of rows is derived from the stored count; ``n`` under research)
+        sizes = [m for m in GRANULARITY_SIZES if m <= GRANULARITY_SIZE_FRACTION * filled]
         distinct = [round(rarefied_distinct(counts, m) / m, 3) for m in sizes]
         k = max(int(policy.min_category_support), 1)
         sup = np.flatnonzero(counts >= k)
-        top = sup[np.argsort(-counts[sup], kind="stable")[:GRANULARITY_STORED_ATOMS]]
-        exponents, shares = round_shares(vals, counts, k)
+        # the most frequent by the count as it is stored (its share below), ties by value: two
+        # values of one stored count are never ordered, nor one of them stored and the other
+        # not, by fewer rows than the minimum (ADR-0031); under ``research`` the exact count
+        held = np.array([stored_count(int(c), filled, policy) for c in counts[sup]],
+                        dtype=np.int64)
+        top = sup[np.lexsort((vals[sup], -held))[:GRANULARITY_STORED_ATOMS]]
+        exponents, shares = round_shares(vals, counts, k, policy, df.height)
         return {
             "sizes": [int(m) for m in sizes],
             "distinct": [float(d) for d in distinct],
             "atoms": [float(v) for v in vals[top]],
-            "atom_shares": coarsen_list(counts[top] / n, policy),
-            "atom_mass": safe_float(float(counts[sup].sum()) / n, policy),
+            # stored counts over the stored count of filled rows (ADR-0031)
+            "atom_shares": [stored_share(int(c), filled, policy) for c in counts[top]],
+            "atom_mass": stored_share(int(counts[sup].sum()), filled, policy),
             "exponents": exponents,
             "round": coarsen_list(np.asarray(shares), policy),
         }

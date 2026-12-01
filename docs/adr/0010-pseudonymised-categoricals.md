@@ -27,7 +27,7 @@ The level structure of such a column is worth modeling; the labels are not worth
    - *Why not a fixed order?* Numbering levels in stored order (descending count, then label) would reveal the alphabetical order of every group of equally frequent values. A permutation seeded by the public fit seed alone could be recomputed and undone.
    - *Why not fresh randomness?* A fit would no longer be reproducible from data and seed, which the engine promises everywhere else. With the digest, the same table and seed give the same fingerprint, and any other table, sample, seed or column gives an unrelated assignment.
    - *What is left.* Someone who already holds every value of the column with its count can recompute the assignment, and learns nothing. Someone who holds all of them except a few low-entropy ones could test guesses for the rest against the fingerprint; if that adversary matters, do not share the fingerprint (no policy here is differential privacy).
-8. **Levels the policy keeps are numbered first.** Values below `min_category_support` are pooled into `__other__` by the model, as for any categorical. They are numbered after the kept ones, so the tokens that are stored and generated run from 1 to the number of kept levels and do not show how many rare values exist.
+8. **Levels the policy keeps are numbered first.** Values below `min_category_support` are pooled into `__other__` by the model, as for any categorical. They are numbered after the kept ones, so the tokens that are stored run from 1 to the number of kept levels (and those generated are among them) and do not show how many rare values exist.
 9. **Token style** is chosen from the column's values (`diagnostics.pseudonymised_columns`):
 
    | Style | When | Token |

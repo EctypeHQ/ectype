@@ -1,7 +1,5 @@
-"""Tests for ectype.io.values (coordinator-owned converters).
-
-Known bugs are pinned with ``xfail(strict=True)`` so that they turn into failures once fixed.
-"""
+"""Tests for ectype.io.values: the conversions between polars columns and the engine's numeric
+value domain."""
 
 from __future__ import annotations
 

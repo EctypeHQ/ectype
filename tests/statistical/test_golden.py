@@ -3,8 +3,9 @@
 A fixed small synthetic dataset is fitted with a fixed seed, 500 rows are generated with seed 7
 and the SHA-256 of the Parquet and CSV bytes is compared with ``tests/golden/generation.json``.
 
-The contract only covers the same engine version and pinned dependency versions, so the test
-is skipped when the stored versions differ from the installed ones. To (re)record the golden
+The contract only covers the same engine version and pinned dependency versions. The test
+fails when the stored engine version is not the installed one (a version bump re-records the
+golden values) and is skipped when only the library versions differ. To (re)record the golden
 values after an intentional change, run::
 
     ECTYPE_UPDATE_GOLDEN=1 .venv/Scripts/python -m pytest tests/statistical/test_golden.py
@@ -84,11 +85,16 @@ def test_golden_generation(tmp_path):
     if not GOLDEN.exists():
         pytest.fail(f"{GOLDEN} is missing; record it with ECTYPE_UPDATE_GOLDEN=1")
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
-    if (golden["engine_version"], golden["dependencies"]) != (current["engine_version"],
-                                                              current["dependencies"]):
-        pytest.skip("golden values were recorded for a different engine/dependency set "
-                    f"({golden['engine_version']}, {golden['dependencies']}); outside the "
-                    "bit-for-bit contract")
+    # A version bump re-records the golden values: a file recorded by another engine version
+    # is a stale record, not another environment, and fails (it skipped silently from the
+    # merge of 0.3.1 into the 0.3.2 work on, while the generated rows moved).
+    assert golden["engine_version"] == current["engine_version"], (
+        f"the golden values were recorded by engine {golden['engine_version']}, this is "
+        f"{current['engine_version']}: re-record them with ECTYPE_UPDATE_GOLDEN=1")
+    if golden["dependencies"] != current["dependencies"]:
+        pytest.skip("golden values were recorded with other library versions "
+                    f"({golden['dependencies']}, here {current['dependencies']}); outside "
+                    "the bit-for-bit contract")
     assert current["fingerprint_hash"] == golden["fingerprint_hash"], (
         "the fitted fingerprint changed (profiler/model change); if intended, re-record with "
         "ECTYPE_UPDATE_GOLDEN=1")

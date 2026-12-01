@@ -224,7 +224,8 @@ shape: (3, 2)
 730 2022-01-01 2023-12-31
 ```
 
-Output is deterministic for a seed, like cross-sectional generation.
+Output is deterministic for a seed, like cross-sectional generation (on one platform with the
+same versions and thread count).
 
 ### Panels
 

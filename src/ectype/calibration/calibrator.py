@@ -74,7 +74,7 @@ from ectype.calibration.adjustments import (
 )
 from ectype.errors import ConstraintError, FingerprintError, GenerationError
 from ectype.fingerprint.core import ArrayStore, CalibrationView, Fingerprint
-from ectype.fingerprint.disclosure import resolve_policy
+from ectype.fingerprint.disclosure import RANK_ONLY_PARAM, resolve_policy
 from ectype.fingerprint.schema import (
     ColumnSchema,
     DisclosurePolicySpec,
@@ -166,6 +166,21 @@ def _aim(measured: float, target: float, residual: float) -> float:
     return target + max(-residual, min(residual, measured - target))
 
 
+def _raw_aim(aim: dict[str, float], measured: dict[str, float],
+             moments: dict[str, float]) -> dict[str, float]:
+    """The aim of a ``mean_std`` target measured with values brought in by rank (ADR-0031),
+    in the raw moments that ``adjust_delta_affine`` solves with: the raw mean and standard
+    deviation of the column moved by what the measured ones must move (the same first-order
+    model as every step: the difference between the two measures is invariant to it). Solving
+    the raw moments for the rank-only aim itself would land short of it by that difference at
+    every step."""
+    out = dict(aim)
+    for k, raw in (("mean", "mean_target"), ("std", "std_target")):
+        if raw in moments and math.isfinite(float(moments[raw])):
+            out[k] = float(moments[raw]) + float(aim[k]) - float(measured[k])
+    return out
+
+
 def _key(x: float) -> float:
     return x if math.isfinite(x) else 1e300
 
@@ -173,7 +188,11 @@ def _key(x: float) -> float:
 def _measure_targets(targets: list[Target], df: pl.DataFrame,
                      columns: dict[str, ColumnSchema], policy: DisclosurePolicySpec,
                      tolerance_scale: float) -> dict[str, TargetEval]:
-    """Same semantics as ``fingerprint.targets.evaluate_target``, keeping the measurement."""
+    """Same semantics as ``fingerprint.targets.evaluate_target``, keeping the measurement: a
+    target of the fourth form measures ``df`` as its reference was measured (ADR-0031)."""
+    from ectype.fingerprint.targets import CandidateFrames
+
+    frames = CandidateFrames(df, columns)
     out: dict[str, TargetEval] = {}
     for t in targets:
         try:
@@ -188,7 +207,7 @@ def _measure_targets(targets: list[Target], df: pl.DataFrame,
             d = math.inf
         else:
             try:
-                cand = metric.measure(df, [columns[c] for c in t.columns], policy)
+                cand = metric.measure(frames.get(t), [columns[c] for c in t.columns], policy)
                 d = float(metric.distance(t.value, cand))
             except Exception:  # a metric failure is a failed target, not a crash
                 d = math.inf
@@ -224,6 +243,11 @@ def _gap_moments(df: pl.DataFrame, manifest: Manifest, columns: dict[str, Column
         ok = np.isfinite(x) & np.isfinite(y)
         rec = {"n": float(ok.sum()),
                "null_base": float(np.mean(~np.isfinite(x))) if x.size else 0.0}
+        yf = y[np.isfinite(y)]
+        if yf.size:
+            # the target column's own raw moments: a target measured by rank (ADR-0031) is
+            # aimed at through them (``_raw_aim``)
+            rec.update(mean_target=float(yf.mean()), std_target=float(yf.std()))
         if ok.sum() >= 3:
             delta = float(t.params.get("sign", 1)) * (y[ok] - x[ok])  # type: ignore[arg-type]
             c = np.cov(x[ok], delta, bias=True)
@@ -383,6 +407,8 @@ def _proposals(state: State, cal: Evaluation, ev: Evaluation, targets: dict[str,
                     r = band(ms.id) * sref
                     tval = {k: _aim(float(meas[k]), float(ms.value[k]), r)
                             for k in ("mean", "std")}
+                    if RANK_ONLY_PARAM in ms.params:
+                        tval = _raw_aim(tval, meas, moments)
 
                     def apply_delta(s: State, step: float, t: TransformSpec = transform,
                                     tv: dict[str, float] = tval,

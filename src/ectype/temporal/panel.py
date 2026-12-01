@@ -44,40 +44,57 @@ from ectype.fingerprint.disclosure import (
     clip_bounds,
     coarsen,
     coarsen_array,
+    count_minimum,
+    few,
+    rank_only,
     resolve_policy,
+    stored_count,
 )
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec, ModelSpec
 from ectype.models.base import MarginalModel, marginal_from_spec
 from ectype.models.copulas import GaussianCopula
 from ectype.profiling.univariate import fit_marginal
 from ectype.rng import stream
+from ectype.temporal._counting import entities_counted
 from ectype.temporal.contract import TemporalRequest
 from ectype.temporal.detect import (
     KNOWN_PERIODS,
     _calendar_cadence,
     detect_periods,
+    duration_us,
     epoch_us,
     format_duration,
+    is_calendar,
     is_temporal_dtype,
 )
 from ectype.temporal.panel_parts import (
     DEVIATION_WIDEN,
     EFFECT_TRUNCATION,
+    MAX_NEGATIVE_SHARE,
     MIN_LEVEL_HISTORY,
     MIN_TREND_HISTORY,
     NOISE_SCALE_MIN_SD,
     StateSpec,
     ar_inflation,
     choose_scale,
+    counted_entities,
     discrete_state,
+    discrete_state_by_rule,
     dl_tau2,
+    entity_clip_bounds,
+    entity_guard_bounds,
+    entity_rank_only,
     exposure_rows,
+    few_in_panel,
     guard_bounds,
     hard_bounds,
     is_whole,
     lifetime_summary,
     mean_sampling_var,
     outage_mask,
+    panel_window,
+    rows_rank_only,
+    rows_window,
     safe_log,
     shrunk_effects,
 )
@@ -375,6 +392,15 @@ def _sqrtm(c: np.ndarray) -> np.ndarray:
     return v * np.sqrt(np.maximum(w, 0.0))
 
 
+def _mean(c: str) -> pl.Expr:
+    """The mean of column ``c`` over a group's filled cells, as their sum over their count
+    (null where none is filled, as polars' mean gives). Not polars' grouped mean: that adds a
+    group's rows in an order that changes from call to call, at any thread count, so the
+    average of duplicate rows differed in its last bits from fit to fit."""
+    x = pl.col(c).cast(pl.Float64)
+    return pl.when(x.count() > 0).then(x.sum() / x.count()).alias(c)
+
+
 # ---------------------------------------------------------------------------------------------
 # Model
 # ---------------------------------------------------------------------------------------------
@@ -468,6 +494,12 @@ class PanelModel:
         #: the rows the continuous model was fitted on (outage and partial periods blanked),
         #: for the validation targets of the pipeline; never serialised
         self.fit_frame: pl.DataFrame | None = None
+        #: one row per (entity, period) of the window as the model reads it (ADR-0031: rows
+        #: off the cadence and outside the window left out, values by rank where the rule
+        #: says so), for the temporal targets of the pipeline; never serialised
+        self.clean_frame: pl.DataFrame | None = None
+        #: the table's row count (treated as known), the total of stored row counts
+        self.source_rows = 0
 
     # convenience accessors ---------------------------------------------------------------
     @property
@@ -525,8 +557,13 @@ class PanelModel:
         d0 = (df.select([entity_col, time_col, *cols])
               .filter(pl.col(time_col).is_not_null() & pl.col(entity_col).is_not_null())
               .group_by([entity_col, time_col])
-              .agg([pl.col(c).cast(pl.Float64).mean() for c in cols])
+              .agg([_mean(c) for c in cols])
               .sort([entity_col, time_col]))
+        m_cnt = count_minimum(pol)
+        #: (ADR-0031) whether entities are counted as well as rows: the internal switch,
+        #: off (rows) at every level of this release
+        by_ent = entities_counted()
+        self.source_rows = int(df.height)
         tus = epoch_us(d0[time_col])
         ent_codes = d0[entity_col].rank("dense").cast(pl.Int64).to_numpy() - 1
         diffs = np.diff(tus)[np.diff(ent_codes) == 0]
@@ -540,12 +577,58 @@ class PanelModel:
         if isinstance(tdt, pl.Datetime):
             ck.time_unit, ck.time_zone = tdt.time_unit or "us", tdt.time_zone
         ck.cadence = _calendar_cadence(step) or format_duration(step)
+        if m_cnt > 1:
+            # rows off the cadence (ADR-0031): fewer than the policy's minimum (with entities
+            # counted, or rows of fewer entities) are left out (as missing periods); more stop
+            # the fit, as before
+            off = _off_cadence(tus, ck.cadence)
+            if off.any() and few(int(off.sum()), pol) and (not by_ent or few(
+                    int(np.unique(ent_codes[off]).size), pol)):
+                d0 = d0.filter(pl.Series(~off))
         ck.start, ck.end = (cast("dt.date | dt.datetime", d0[time_col].min()),
                             cast("dt.date | dt.datetime", d0[time_col].max()))
         steps_f = ck._steps(d0[time_col])
         steps = np.round(steps_f).astype(np.int64)
         if np.max(np.abs(steps_f - steps)) > 0.1:
             raise ProfilingError(f"timestamps are not aligned to the cadence {ck.cadence!r}")
+        if m_cnt > 1 and not by_ent:
+            # the window (ADR-0031, rows counted): from the period of the m-th earliest row to
+            # that of the m-th latest; rows before and after it are left out, so that fewer
+            # rows than the minimum set neither its first nor its last period
+            win = rows_window(steps, pol)
+            if win is None:
+                raise ProfilingError(
+                    f"fewer than {2 * m_cnt} rows: under the {pol.profile!r} disclosure "
+                    f"policy a panel needs at least twice the policy's minimum of rows (its "
+                    f"window runs from the period of the {m_cnt}-th earliest row to that of "
+                    f"the {m_cnt}-th latest)")
+            if win != (0, int(np.max(steps))):
+                d0 = d0.filter(pl.Series((steps >= win[0]) & (steps <= win[1])))
+                ck.start, ck.end = (cast("dt.date | dt.datetime", d0[time_col].min()),
+                                    cast("dt.date | dt.datetime", d0[time_col].max()))
+                steps = np.round(ck._steps(d0[time_col])).astype(np.int64)
+        if m_cnt > 1 and by_ent:
+            # the window (ADR-0031, entities counted): the periods in which at least the
+            # policy's minimum of entities are alive; rows before and after it are left out,
+            # so that fewer entities than the minimum set neither its first nor its last period
+            ec = d0[entity_col].rank("dense").cast(pl.Int64).to_numpy() - 1
+            t_all = int(np.max(steps)) + 1
+            f0 = np.full(int(ec.max()) + 1, t_all, dtype=np.int64)
+            l0 = np.full(int(ec.max()) + 1, -1, dtype=np.int64)
+            np.minimum.at(f0, ec, steps)
+            np.maximum.at(l0, ec, steps)
+            win = panel_window(f0, l0, t_all, pol)
+            if win is None:
+                raise ProfilingError(
+                    f"no period has at least {m_cnt} entities alive at once: under the "
+                    f"{pol.profile!r} disclosure policy a panel needs that many (fewer "
+                    f"entities than the policy's minimum decide nothing that is stored)")
+            if win != (0, t_all - 1):
+                d0 = d0.filter(pl.Series((steps >= win[0]) & (steps <= win[1])))
+                ck.start, ck.end = (cast("dt.date | dt.datetime", d0[time_col].min()),
+                                    cast("dt.date | dt.datetime", d0[time_col].max()))
+                steps = np.round(ck._steps(d0[time_col])).astype(np.int64)
+        ent_codes = d0[entity_col].rank("dense").cast(pl.Int64).to_numpy() - 1
         n_ent = int(ent_codes.max()) + 1
         T = int(np.max(steps)) + 1
         if T < MIN_STEPS or n_ent < MIN_ENTITIES:
@@ -556,11 +639,65 @@ class PanelModel:
         Y = np.full((len(cols), n_ent, T), np.nan)
         for j, c in enumerate(cols):
             Y[j, ent_codes, steps] = d0[c].to_numpy()
+        states_pre: dict[str, StateSpec] = {}
+        if m_cnt > 1:
+            # the fourth form of ADR-0031: the m - 1 most extreme values of a column on each
+            # side, over the panel's rows, enter by rank only (with entities counted, first
+            # the m - 1 entities of the most extreme level and spread on each side); everything
+            # below is fitted on these values. A discrete state is decided first, on its
+            # values as they are, and left as it is: it is counted, not measured (its rare
+            # values are pooled, not piled on a kept one)
+            for j, c in enumerate(cols):
+                yj = Y[j]
+                ok = np.isfinite(yj)
+                sch = schemas.get(c)
+                whole_j = bool(df.schema[c].is_integer() or (sch is not None and (
+                    sch.integer_valued or sch.logical_type == LogicalType.DISCRETE))
+                    or is_whole(yj[ok]))
+                st = discrete_state_by_rule(
+                    yj[ok], whole_j, pol, np.nonzero(ok)[0] if by_ent else None,
+                    stored_count(int(ok.sum()), self.source_rows, pol))
+                if st is not None:
+                    states_pre[c] = st
+                    continue
+                if not by_ent:
+                    Y[j] = rows_rank_only(yj, pol)
+                    continue
+                neg = ok & (yj < 0)
+                signed = (not few_in_panel(neg, pol)
+                          and float(neg.sum()) > MAX_NEGATIVE_SHARE * float(ok.sum()))
+                dec = (0 if df.schema[c].is_integer() or (sch is not None and sch.integer_valued)
+                       else (sch.decimals if sch is not None else None))
+                Y[j] = rows_rank_only(entity_rank_only(yj, signed, pol, dec), pol)
+            d0 = d0.with_columns([pl.Series(c, Y[j, ent_codes, steps]).fill_nan(None)
+                                  for j, c in enumerate(cols)])
+        self.clean_frame = d0
         present = np.isfinite(Y).any(axis=0)
         first = np.argmax(present, axis=1)
         last = T - 1 - np.argmax(present[:, ::-1], axis=1)
         t = np.arange(T, dtype=np.float64)
         m_sup = max(1, pol.min_category_support)
+        # (ADR-0031, rows counted) an entity with fewer rows than the policy's minimum
+        # contributes no value of its own (level, spread, slope, lag-1) to a statistic over
+        # entities; its rows still count where rows are pooled. A count over entities keeps
+        # the form 0.3.0 gave it, over the counted entities: an entity with the minimum of
+        # rows or more counts one by one, the others as one group by the stored-count rule on
+        # their number (``counted_entities``, never one by one); a stored count has the
+        # counted entities as its total (``n_counted``), so that short entities fewer than
+        # the minimum move nothing but ``n_entities``
+        rows_cnt = m_cnt > 1 and not by_ent
+        own = (present.sum(axis=1) >= m_cnt if rows_cnt else np.ones(n_ent, dtype=bool))
+        n_counted = (counted_entities(np.ones(n_ent, dtype=bool), own, n_ent, pol)
+                     if rows_cnt else n_ent)
+
+        def exact(prop: np.ndarray) -> int:
+            """A count 0.3.0 stored as it is, over the counted entities."""
+            return (min(counted_entities(prop, own, n_ent, pol), n_counted) if rows_cnt
+                    else int(np.sum(prop)))
+
+        def counted(prop: np.ndarray) -> int:
+            """A count 0.3.0 guarded (``fewer than m``): a stored count."""
+            return stored_count(exact(prop), n_counted, pol)
 
         # ---- what each column is (ADR-0026, sections 1, 2 and 4) -----------------------
         self.plans = {}
@@ -571,13 +708,19 @@ class PanelModel:
                 sch.integer_valued or sch.logical_type == LogicalType.DISCRETE))
                 or is_whole(vals))
             plan = ColumnPlan(c, dtype=str(df.schema[c]), whole=whole)
-            plan.state = discrete_state(vals, whole, pol)
+            # (ADR-0031: decided above on the values as they are, shares over the stored count
+            # of the rows, the table's rows treated as known)
+            plan.state = (states_pre.get(c) if m_cnt > 1
+                          else discrete_state(vals, whole, pol))
             if plan.state is not None:
                 plan.kind = "state"
-            if sch is not None:
+            if sch is not None and m_cnt <= 1:
                 self.ranges[c] = (sch.min_value, sch.max_value)
             elif vals.size:
-                lo, hi = clip_bounds(vals, pol)
+                # (ADR-0031: the bounds of the values the model reads, at least the minimum
+                # of rows beyond each, so that no entity of an extreme level sets them)
+                lo, hi = (entity_clip_bounds(Y[j], pol) if m_cnt > 1 and by_ent
+                          else clip_bounds(vals, pol))
                 self.ranges[c] = (lo, hi)
             self.plans[c] = plan
         series = [c for c in cols if self.plans[c].kind == "series"]
@@ -594,7 +737,13 @@ class PanelModel:
                 10.0 ** -sch.decimals if sch is not None and sch.decimals is not None
                 else math.inf)
             mask, info = outage_mask(Y[j], unit)
+            if info["periods"] and m_cnt > 1 and few_in_panel(mask, pol):
+                # outages of fewer rows or entities than the minimum are none (ADR-0031):
+                # their rows are values
+                mask, info = np.zeros_like(mask), {"periods": 0, "entities": 0, "runs": 0}
             if info["periods"]:
+                if rows_cnt:
+                    info = {**info, "entities": counted(mask.any(axis=1))}
                 outage_info[c] = info
                 excluded |= mask
         exposure_info: dict[str, Any] = {}
@@ -603,7 +752,8 @@ class PanelModel:
             for s in states:
                 spec = self.plans[s].state
                 assert spec is not None
-                part = exposure_rows(Y[j], Y[cols.index(s)], spec, excluded)
+                part = exposure_rows(Y[j], Y[cols.index(s)], spec, excluded,
+                                     pol if m_cnt > 1 else None)
                 if part is not None:
                     self.plans[c].exposure = s
                     exposure_info[c] = {"column": s, "periods": int(part.sum())}
@@ -618,11 +768,13 @@ class PanelModel:
                 plan.scale, plan.offset = "identity", 0.0
             plan.offset = coarsen(plan.offset, pol)
             v = y[np.isfinite(y)]
-            if v.size and float(v.min()) >= 0:
+            if v.size and (float(v.min()) >= 0 or (
+                    m_cnt > 1 and few_in_panel(np.isfinite(y) & (y < 0), pol))):
                 plan.lower = 0.0
             rlo, rhi = self.ranges.get(c, (None, None))
-            hb = (hard_bounds(v, rlo, rhi, pol) if "hard_bounds" not in ABLATIONS
-                  else (None, None))
+            hb = (hard_bounds(v, rlo, rhi, pol,
+                              np.nonzero(np.isfinite(y))[0] if m_cnt > 1 and by_ent else None)
+                  if "hard_bounds" not in ABLATIONS else (None, None))
             plan.bounds = [hb[0], hb[1]]
             X[k] = plan.to_model(y)
         # the frame of fitted rows, for the validation targets
@@ -635,7 +787,12 @@ class PanelModel:
             [pl.col(c).fill_nan(None) for c in cols])
 
         # ---- global time effects (two-way fixed effects) -------------------------------
-        deltas = np.stack([_time_effects(X[k]) for k in range(len(series))])
+        # (ADR-0031, rows counted) a slope of its own in the time effects is a quantity of
+        # one entity: an entity with fewer rows than the minimum gets none
+        min_slope = max(8, m_cnt) if rows_cnt else 8
+        deltas = np.stack([_time_effects(X[k], min_slope_rows=min_slope,
+                                         policy=pol if m_cnt > 1 and by_ent else None)
+                           for k in range(len(series))])
         if periods is not None:
             per = sorted(float(p) for p in periods)
         else:
@@ -659,11 +816,18 @@ class PanelModel:
         U = np.stack([X[k] - self.global_[c](t)[None, :] for k, c in enumerate(series)])
         n_obs = np.isfinite(U).sum(axis=2)                       # (k, entities)
         n_min = n_obs.min(axis=0)
-        level_ok = n_min >= MIN_LEVEL_HISTORY
+        level_ok = (n_min >= MIN_LEVEL_HISTORY) & own
         with np.errstate(all="ignore"):
             a = np.nanmean(U, axis=2)                            # (k, entities)
         E = U - a[:, :, None]
         long_ok = n_min >= 8
+        if rows_cnt and not exact(long_ok):
+            # (ADR-0031, rows counted) whether any entity is long enough for the moment fit
+            # of the variance and the simulated length is a count over the counted entities:
+            # entities with fewer rows than the minimum count only as a group, so that they
+            # neither make a fit exist nor choose the estimate; their rows still pool when an
+            # entity with the minimum of rows is long
+            long_ok = np.zeros_like(long_ok)
         s2 = np.array([float(np.nanmean(E[k][long_ok] ** 2)) if long_ok.any() else
                        float(np.nanmean(E[k] ** 2)) for k in range(len(series))])
         rho = np.array([_pooled_lag1(E[k][long_ok]) for k in range(len(series))])
@@ -716,7 +880,7 @@ class PanelModel:
         slope_mu = np.zeros(0)
         slope_cov = np.zeros((0, 0))
         min_trend = max(MIN_TREND_HISTORY, T // 4)
-        trend_ok = n_min >= min_trend
+        trend_ok = (n_min >= min_trend) & own
         self.drift_bound = {}
         if self.entity_trend and int(trend_ok.sum()) >= 2 * m_sup:
             mids = 0.5 * (first + last)
@@ -735,7 +899,10 @@ class PanelModel:
                 bs.append(bk)
                 bv.append(vk)
                 drift.append(dk)
-            slope_mu, slope_cov = shrunk_effects(np.asarray(bs).T, np.asarray(bv).T)
+            bsa = np.asarray(bs).T
+            if m_cnt > 1 and by_ent:
+                bsa = np.column_stack([rank_only(bsa[:, q], pol) for q in range(bsa.shape[1])])
+            slope_mu, slope_cov = shrunk_effects(bsa, np.asarray(bv).T)
             for k, c in enumerate(series):
                 self.drift_bound[c] = coarsen(float(clip_bounds(np.asarray(drift[k]),
                                                                 pol)[1]), pol)
@@ -784,9 +951,14 @@ class PanelModel:
                 z = e
             innov_std[c] = z
             vals = z[np.isfinite(z)]
-            self.innovation_bounds[c] = guard_bounds(vals, pol)
-            self.deviation_bounds[c] = guard_bounds(E[k][np.isfinite(E[k])], pol,
-                                                    DEVIATION_WIDEN)
+            if m_cnt > 1 and by_ent:
+                # (ADR-0031: at least the minimum of rows and of entities beyond each)
+                self.innovation_bounds[c] = entity_guard_bounds(z, pol)
+                self.deviation_bounds[c] = entity_guard_bounds(E[k], pol, DEVIATION_WIDEN)
+            else:
+                self.innovation_bounds[c] = guard_bounds(vals, pol)
+                self.deviation_bounds[c] = guard_bounds(E[k][np.isfinite(E[k])], pol,
+                                                        DEVIATION_WIDEN)
             rng = stream(seed, "temporal", "panel", "innovation", c)
             if vals.size > MAX_INNOVATION_SAMPLE:
                 vals = vals[np.sort(rng.choice(vals.size, MAX_INNOVATION_SAMPLE,
@@ -828,37 +1000,49 @@ class PanelModel:
                                                                        for v in xs]
 
         # ---- lifetimes and gaps --------------------------------------------------------
-        self.lifetimes = lifetime_summary(first, last, T, pol)
+        self.lifetimes = lifetime_summary(first, last, T, pol, own if rows_cnt else None)
         span = int((last - first + 1).sum())
         gaps = span - int(present.sum())
-        self.gap_rate = coarsen(gaps / span, pol) if gaps >= m_sup and span else 0.0
+        if m_cnt > 1:
+            # stored counts (ADR-0031): none below the minimum, a multiple of it otherwise,
+            # over the stored count of the observed cells, so that no unstored total (the
+            # sum of the lifetimes) is given back
+            g_s = stored_count(gaps, span, pol)
+            c_s = stored_count(int(present.sum()), self.source_rows, pol)
+            self.gap_rate = coarsen(g_s / (g_s + c_s), pol) if g_s else 0.0
+        else:
+            self.gap_rate = coarsen(gaps / span, pol) if gaps >= m_sup and span else 0.0
 
         # ---- what was found, for the profile output and the report ---------------------
-        short = int(np.sum(n_min < MIN_TREND_HISTORY))
+        cells = int(present.sum())
+        late, early = exact(first > 0), exact(last < T - 1)
         self.diagnostics = {
             "n_steps": T, "n_entities": n_ent,
-            "n_entities_with_effects": int(level_ok.sum()),
+            "n_entities_with_effects": (exact(level_ok) if rows_cnt else counted(level_ok)),
             "residual_lag1_autocorrelation": {c: coarsen(float(rho[k]), pol)
                                               for k, c in enumerate(series)},
             "regimes": {c: len(g.regimes) - 1 for c, g in self.global_.items()},
             "periods_source": "supplied" if periods is not None else "fft",
-            "balanced": bool(np.all(first == 0) and np.all(last == T - 1)),
+            # fewer late starters or early enders than the minimum are none (ADR-0031; with
+            # rows counted 0.3.0's flag over the counted entities)
+            "balanced": bool(late == 0 and early == 0) if rows_cnt else bool(
+                few(late, pol) and few(early, pol)),
             "scales": {c: {"scale": self.plans[c].scale, "offset": self.plans[c].offset,
                            **self.plans[c].evidence} for c in series},
             "states": {c: st.to_dict() for c in states
                        if (st := self.plans[c].state) is not None},
             "short_history": {"min_periods_for_trend": min_trend,
-                              "entities_below": _count(short, m_sup),
-                              "entities_without_level": _count(int(np.sum(~level_ok)),
-                                                               m_sup)},
+                              "entities_below": counted(n_min < MIN_TREND_HISTORY),
+                              "entities_without_level": counted(~level_ok)},
             "entity_trend": self.entity_trend,
             "entity_spread_stored": spread_stored,
-            "outages": {c: {"periods": _count(v["periods"], m_sup),
-                            "entities": _count(v["entities"], m_sup),
-                            "runs": _count(v["runs"], m_sup)}
+            "outages": {c: {"periods": stored_count(v["periods"], cells, pol),
+                            "entities": (v["entities"] if rows_cnt
+                                         else stored_count(v["entities"], n_ent, pol)),
+                            "runs": stored_count(v["runs"], cells, pol)}
                         for c, v in outage_info.items()},
             "partial_periods": {c: {"column": v["column"],
-                                    "periods": _count(v["periods"], m_sup)}
+                                    "periods": stored_count(v["periods"], cells, pol)}
                                 for c, v in exposure_info.items()},
             "seasonality": self._season_note(T),
         }
@@ -1485,6 +1669,13 @@ def describe_panel(section: dict[str, Any], policy: str | None = None) -> list[s
                    "generated with the generation guards of this engine.")
         return out
     d = section.get("diagnostics") or {}
+    # (ADR-0031) a count stored by the stored-count rule as none reads "fewer than m", true
+    # whether no entity (row) or up to m - 1 have the property, never "0"
+    m = count_minimum(resolve_policy(policy)) if policy else 1
+
+    def n_of(v: Any) -> Any:
+        return f"fewer than {m}" if m > 1 and v == 0 else v
+
     for c, sc in (d.get("scales") or {}).items():
         scale = sc.get("scale")
         what = ("on a log scale" + (f" (log of the value plus {sc.get('offset'):g})"
@@ -1497,10 +1688,11 @@ def describe_panel(section: dict[str, Any], policy: str | None = None) -> list[s
         if kept:
             line += "; also " + ", ".join(f"{x:g}" for x in kept)
         n_pool = int(st.get("n_pooled_values") or 0)
-        if n_pool:
-            rows = st.get("pooled_rows")
-            line += (f"; {n_pool} rarer value(s)"
-                     + (f" on {rows} rows" if rows is not None else "")
+        rows = st.get("pooled_rows")
+        if n_pool or rows is not None:
+            # (the counts as stored: ADR-0031 stores no count below the policy's minimum)
+            line += ((f"; {n_pool} rarer value(s)" if n_pool else "; rarer values")
+                     + (f" on {n_of(rows)} rows" if rows is not None else "")
                      + " held by too few rows each for the disclosure policy"
                      + (f" ({policy})" if policy else "")
                      + " were pooled away and are not generated (Profiler(policy=\"research\")"
@@ -1512,23 +1704,24 @@ def describe_panel(section: dict[str, Any], policy: str | None = None) -> list[s
                    "gets the pooled mean level.")
     sh = d.get("short_history") or {}
     trend = bool(section.get("entity_trend", False))
-    below = sh.get("entities_below")
+    below = n_of(sh.get("entities_below"))
+    without = n_of(sh.get("entities_without_level"))
     out.append(("Entity trends: on (shrunk; entities with fewer than "
                 f"{sh.get('min_periods_for_trend')} periods contribute no slope: {below})."
                 if trend else
                 "Entity trends: off (the default): entities share the global trend. "
                 f"Entities with fewer than {sh.get('min_periods_for_trend')} periods: "
                 f"{below}; their levels are shrunk toward the mean.")
-               + (f" Entities with fewer than 3 periods left out of the levels: "
-                  f"{sh.get('entities_without_level')}."
-                  if sh.get("entities_without_level") not in (None, 0) else ""))
+               + (f" Entities with fewer than 3 periods left out of the levels: {without}."
+                  if without not in (None, 0) else ""))
     for c, o in (d.get("outages") or {}).items():
         out.append(f"{c}: outage periods (runs of zeros on entities whose values are "
-                   f"otherwise far from zero): {o.get('periods')} periods on "
-                   f"{o.get('entities')} entities, left out of the fit; generated panels "
-                   f"have none.")
+                   f"otherwise far from zero): {n_of(o.get('periods'))} periods on "
+                   f"{n_of(o.get('entities'))} entities, left out of the fit; generated "
+                   f"panels have none.")
     for c, pp in (d.get("partial_periods") or {}).items():
-        out.append(f"{c}: partial periods: {pp.get('periods')} rows where {pp.get('column')} "
+        out.append(f"{c}: partial periods: {n_of(pp.get('periods'))} rows where "
+                   f"{pp.get('column')} "
                    f"is below its usual value and {c} is proportionally lower, left out of "
                    f"the fit of {c}.")
     se = d.get("seasonality") or {}
@@ -1549,10 +1742,16 @@ def describe_panel(section: dict[str, Any], policy: str | None = None) -> list[s
     return out
 
 
-def _count(n: int, m: int) -> int | str:
-    """A count of rows, entities or runs as stored: itself when at least the policy's
-    ``min_category_support``, else ``"fewer than m"`` (or 0)."""
-    return int(n) if n >= m or n == 0 else f"fewer than {m}"
+def _off_cadence(tus: np.ndarray, cadence: str) -> np.ndarray:
+    """Rows whose time is off the grid of a fixed cadence: more than a tenth of a step from
+    the phase most rows share (a calendar cadence counts months and has none)."""
+    if is_calendar(cadence):
+        return np.zeros(tus.size, dtype=bool)
+    su = float(duration_us(cadence))
+    ph = np.mod(tus - tus.min(), su)
+    vals, cnt = np.unique(ph, return_counts=True)
+    d = np.mod(ph - vals[int(np.argmax(cnt))], su) / su
+    return np.minimum(d, 1.0 - d) > 0.1
 
 
 def _stationary_bound(phi: np.ndarray, max_root: float = AR_MAX_ROOT) -> np.ndarray:
@@ -1581,7 +1780,8 @@ def _bounded_garch(g: Garch, max_persistence: float = GARCH_MAX_PERSISTENCE) -> 
 # ---------------------------------------------------------------------------------------------
 
 
-def _time_effects(y: np.ndarray, iters: int = 50, min_slope_rows: int = 8) -> np.ndarray:
+def _time_effects(y: np.ndarray, iters: int = 50, min_slope_rows: int = 8,
+                  policy: DisclosurePolicySpec | None = None) -> np.ndarray:
     """``delta_t`` of ``y_it = alpha_i + b_i t + delta_t`` (entities x time, NaN = missing).
 
     Entity intercepts *and* slopes are removed (normalised to mean zero), so ``delta`` is free
@@ -1589,6 +1789,11 @@ def _time_effects(y: np.ndarray, iters: int = 50, min_slope_rows: int = 8) -> np
     Only entities with at least ``min_slope_rows`` values get a slope, and the slopes are
     centred on their precision-weighted mean (weights: the spread of the entity's times), so
     a short entity's slope cannot tilt ``delta`` (ADR-0026, section 3).
+
+    With a ``policy`` (ADR-0031, fourth form over entities): a period's effect is the mean of
+    its entities' residuals with the ``m - 1`` most extreme on each side brought in to the
+    ``m``-th, so that fewer entities than the minimum, however far out at a period, move it no
+    more than entities at the most extreme residual the others hold.
     """
     m = np.isfinite(y)
     mf = m.astype(np.float64)
@@ -1605,8 +1810,12 @@ def _time_effects(y: np.ndarray, iters: int = 50, min_slope_rows: int = 8) -> np
     delta = np.zeros(y.shape[1])
     for _ in range(iters):
         fit = alpha[:, None] + slope[:, None] * tc
-        delta = np.where(cnt_t > 0, ((yz - fit) * mf).sum(axis=0) / np.maximum(cnt_t, 1),
-                         np.nan)
+        res = yz - fit
+        if policy is not None:
+            for k in np.flatnonzero(cnt_t > 0):
+                col = m[:, k]
+                res[col, k] = rank_only(res[col, k], policy)
+        delta = np.where(cnt_t > 0, (res * mf).sum(axis=0) / np.maximum(cnt_t, 1), np.nan)
         dz = np.where(np.isfinite(delta), delta, 0.0)
         v = (yz - dz[None, :]) * mf
         a_new = v.sum(axis=1) / cnt_i

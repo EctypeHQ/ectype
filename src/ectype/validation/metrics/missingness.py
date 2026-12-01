@@ -13,9 +13,9 @@ from typing import Any, ClassVar, Literal
 import numpy as np
 import polars as pl
 
+from ectype.fingerprint.disclosure import stored_share
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec
 from ectype.validation.metrics.base import METRICS, Metric
-from ectype.validation.metrics.univariate import safe_float
 
 
 def null_mask(s: pl.Series) -> np.ndarray:
@@ -45,7 +45,7 @@ class CoMissing(Metric):
         mb = null_mask(df[columns[1].name])
 
         def rate(count: int) -> float:
-            return 0.0 if count < policy.rare_cell_min else safe_float(count / n, policy)
+            return stored_share(count, n, policy)        # ADR-0031
 
         return {"both": rate(int((ma & mb).sum())), "a": rate(int(ma.sum())),
                 "b": rate(int(mb.sum()))}

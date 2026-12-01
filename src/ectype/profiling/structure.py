@@ -122,7 +122,14 @@ import polars as pl
 from scipy import special, stats
 
 from ectype.errors import FingerprintError
-from ectype.fingerprint.disclosure import clip_bounds, coarsen, resolve_policy
+from ectype.fingerprint.disclosure import (
+    clip_bounds,
+    coarsen,
+    count_minimum,
+    resolve_policy,
+    stored_count,
+    stored_rate,
+)
 from ectype.fingerprint.expressions import Binary, Call, Column, Literal, Node, Unary, parse
 from ectype.fingerprint.expressions import referenced_columns as _refs
 from ectype.fingerprint.schema import (
@@ -720,7 +727,8 @@ def forward(df: pl.DataFrame, transforms: Sequence[TransformSpec],
         neg = np.isfinite(delta) & (delta < 0) & (not _signed(t))
         if clamp and neg.any():
             delta = np.where(neg, 0.0, delta)
-        clamped[target] = int(neg.sum())
+        # fewer clamped rows than the minimum are none (ADR-0031)
+        clamped[target] = int(neg.sum()) if int(neg.sum()) >= tolerance.MINIMUM.get() else 0
         s = pl.Series(str(t.params["latent"]), delta, dtype=pl.Float64).fill_nan(None)
         df = df.with_columns(s)
     return df, clamped
@@ -1141,8 +1149,13 @@ class StructuredEncoder:
             out = apply_calendars(out, self.calendars, self.schemas, rng)
         if self.intraday:
             from ectype.profiling.intraday import apply_intraday
+            # only for columns whose encoding a fit under a minimum above 1 marked inward
+            # (ADR-0031: a file written earlier keeps its numbers)
+            hard = self.inner.inward_bounds
             out = apply_intraday(out, self.intraday, self.schemas, rng,
-                                 keep_day=[c.column for c in self.calendars])
+                                 keep_day=[c.column for c in self.calendars],
+                                 bounds={s.column: hard[s.column]
+                                         for s in self.intraday if s.column in hard})
         out = self._sums(out)
         order = [*self.columns, *[c for c in self._derived if c not in self.columns]]
         return out.select(order)
@@ -1351,6 +1364,14 @@ class _Planner:
             return 0.0
         return float(np.mean(np.searchsorted(y, x, side="left")) / y.size)
 
+    def _share(self, rows: np.ndarray) -> float:
+        """The share of the rows ``rows`` marks: under a minimum above 1 the share of their
+        stored count (fewer than the minimum are none: they decide nothing; ADR-0031), as
+        released otherwise."""
+        if count_minimum(self.policy) > 1:
+            return stored_count(int(rows.sum()), self.n, self.policy) / self.n
+        return float(np.mean(rows))
+
     def null_mismatch(self, inputs: Sequence[str], target: str) -> float:
         """Share of rows with a null input but a present target."""
         if self.n == 0:
@@ -1359,7 +1380,7 @@ class _Planner:
         inull = np.zeros(self.n, dtype=bool)
         for name in inputs:
             inull |= ~np.isfinite(self.values(name))
-        return float(np.mean(inull & ~tnull))
+        return self._share(inull & ~tnull)
 
     def target_only_nulls(self, inputs: Sequence[str], target: str) -> float:
         """Share of rows with every input present but a null target."""
@@ -1368,7 +1389,7 @@ class _Planner:
         present = np.ones(self.n, dtype=bool)
         for name in inputs:
             present &= np.isfinite(self.values(name))
-        return float(np.mean(present & ~np.isfinite(self.values(target))))
+        return self._share(present & ~np.isfinite(self.values(target)))
 
     def c(self, x: float) -> float:
         return coarsen(float(x), self.policy)
@@ -1426,11 +1447,13 @@ class _Planner:
             return self.skip(cand, "would create a cycle")
         mismatch = self.null_mismatch([cand.a, cand.b], cand.target)
         if mismatch > MAX_NULL_MISMATCH:
-            return self.skip(cand, f"incompatible nulls: {mismatch:.2%} of rows have a null "
-                                   f"input but a present {cand.target!r}")
+            return self.skip(cand, f"incompatible nulls: "
+                                   f"{stored_rate(mismatch, self.n, self.policy):.2%} of rows "
+                                   f"have a null input but a present {cand.target!r}")
         own = self.target_only_nulls([cand.a, cand.b], cand.target)
         if own > MAX_NULL_MISMATCH:
-            return self.skip(cand, f"incompatible nulls: {cand.target!r} is null in {own:.2%} "
+            return self.skip(cand, f"incompatible nulls: {cand.target!r} is null in "
+                                   f"{stored_rate(own, self.n, self.policy):.2%} "
                                    f"of the rows where every input is present")
         dec = _decimals(self.by_name[cand.target])
         params: dict[str, Any] = {"op": cand.op, "decimals": dec, "source": cand.source,
@@ -1506,8 +1529,8 @@ class _Planner:
                             f"{target!r} keeps its own model")
         mismatch = self.null_mismatch([base], target)
         if mismatch > MAX_NULL_MISMATCH:
-            return (f"incompatible nulls: {mismatch:.2%} of rows have a null {base!r} but a "
-                    f"present {target!r}")
+            return (f"incompatible nulls: {stored_rate(mismatch, self.n, self.policy):.2%} of "
+                    f"rows have a null {base!r} but a present {target!r}")
         dep = self.dependence(base, target, sign, cand.confirmed)
         if dep["target_ks"] > dep["limit"]:
             return (f"{target} = {base} {'+' if sign > 0 else '-'} delta would distort "
@@ -1832,6 +1855,7 @@ def _scan_orderings(planner: _Planner, soft: Mapping[tuple[str, str], SuggestedC
         pairs = _orderable(planner, pairs)
     pairs = pairs[:MAX_SCAN_PAIRS]
     m = max(int(screened), 2 * len(pairs), 1)
+    minimum = count_minimum(planner.policy)
     out: list[_Cand] = []
     passed_over: list[dict[str, Any]] = []
     for a, b in pairs:
@@ -1840,6 +1864,9 @@ def _scan_orderings(planner: _Planner, soft: Mapping[tuple[str, str], SuggestedC
         n = int(ok.sum())
         allowed = tolerance.dirty_limit(n)     # the most any tier of the rule allows
         for lo, hi, v in ((a, b, int(np.sum(x[ok] > y[ok]))), (b, a, int(np.sum(y[ok] > x[ok])))):
+            # fewer out-of-order rows than the minimum are none (ADR-0031, third form): the
+            # scan records of such a pair what it records of one no row breaks
+            v = v if v >= minimum else 0
             s = soft.get((lo, hi))
             if v > allowed or (lo, hi) in taken or (v == 0 and s is None) or n < 3:
                 continue
@@ -1876,10 +1903,11 @@ def _scan_orderings(planner: _Planner, soft: Mapping[tuple[str, str], SuggestedC
                                      expr, False, lo=lo, hi=hi, strict=False,
                                      confidence=planner.c(conf), spearman=planner.c(rho),
                                      null_rate=planner.c(p0),
-                                     violation_rate=planner.c(v / n) if v else None,
-                                     signed=v > 0, verdict=verdict))
+                                     violation_rate=(planner.c(verdict.exceptions / n)
+                                                     if verdict.exceptions else None),
+                                     signed=verdict.exceptions > 0, verdict=verdict))
                     continue
-                why = verdict.reason("are out of order")
+                why = verdict.reason("are out of order", planner.policy)
                 rec.update({k: val for k, val in verdict.record(planner.policy).items()
                             if k != "exception_rate"})
             passed_over.append({**rec, "reason": why})

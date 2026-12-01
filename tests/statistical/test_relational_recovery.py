@@ -114,7 +114,14 @@ def test_two_level_recovery(data: dict[str, pl.DataFrame]) -> None:
 
 def test_three_level_recovery(rfp3: RelationalFingerprint,
                               data: dict[str, pl.DataFrame]) -> None:
-    syn = RelationalGenerator(rfp3).generate(n_root=1500, seed=5)
+    gen = RelationalGenerator(rfp3)
+    syn = gen.generate(n_root=1500, seed=5)
+    # the declared ``order_day >= parent.signup_day`` is kept like a confirmed ordering
+    # (ADR-0031): the child rows still violating it after the rejection rounds take the
+    # parent's value (13 of 3,636 at this seed; a customer whose signup day is among the m - 1
+    # latest is generated as for the m-th, so its orders may come before it)
+    diag = gen.last_diagnostics["orders"]
+    assert diag["cross_constraint_rows_set"] <= 0.005 * diag["child_rows"], diag
     rep = validate_relational(rfp3, syn, per_table=True)
     print(rep.summary())
     assert rep.referential_integrity == 1.0

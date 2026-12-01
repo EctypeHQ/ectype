@@ -150,7 +150,12 @@ def test_first_user_table_validates_at_any_size(monkeypatch):
     assert rep.passed and not rep.sealed_decision["failed"]
     monkeypatch.setattr(comparison, "null_level_step", lambda *a, **k: 0.0)
     without = ectype.validate(fp, syn)
-    assert without.sealed_decision["failed"] == ["bivariate.correlation_ratio:country|nps"]
+    # (restated, ADR-0031: the targets are built on rank-only values and the pair target is
+    # now drawn into the calibration set; it is still built, and the table validates without
+    # the discount too)
+    assert "bivariate.correlation_ratio:country|nps" in {
+        r.id for name in ("calibration", "sealed") for r in without.sections[name].results}
+    assert without.sealed_decision["failed"] == []
 
 
 def test_sealed_decision_discounts_the_step():

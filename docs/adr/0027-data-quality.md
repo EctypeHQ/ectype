@@ -235,7 +235,7 @@ fingerprint; it is stored only under `research` (m = 1, exact). The analysis is 
 every fit and shown, exact, to whoever holds the data (`ectype profile`, `ectype quality
 DATA`, `fp.quality` right after the fit). The reason, in two sentences: several checks take a
 decision (a named spelling, a sentinel, the type of a column, the day/month order of dates)
-that a single row can turn, which is the engine's own open family for 0.3.1; until those
+that a single row can turn, which is the engine's own open family for 0.3.2; until those
 decisions read only groups of at least m rows, a stored record under those policies could say
 something about one row. The rounded design below (`checks.reduce_to_stored`,
 `record.stored_count`, the byte-exact differential test) stays in the tree as the planned
@@ -530,6 +530,13 @@ applicable. Seconds are the whole fit.
 | tx-mixed-beverage | 2,355,869 x 12 | 93 / 99 / 99 / 98 / 99 / 100 | 94 | `responsibility_end_date` empty on 75%; a permit with two location numbers (0.59%), zips (0.30%) and taxpayers (0.26%) |
 | fdic-bank-quarterly | 244,569 x 15 | 99 / 100 / 99 / 99 / - / 99 | 112 | `ROA` far beyond its bulk on 3,213 rows (1.3%); 799 rows empty in the income fields; `NONII` negative on 0.66% |
 | eia923-generation-fuel | 18,889 x 97 | 95 / 100 / 99 / 99 / - / 99 | 25 | `Reserved` empty; `Nuclear Unit Id` is "." on 99% |
+
+Publishers, in the order of the table: Connecticut Department of Correction; New York State
+Department of Health; Colorado Department of Revenue; East Baton Rouge Parish Library;
+Eurostat; Inside Airbnb; Federal Deposit Insurance Corporation (FDIC); U.S. Environmental
+Protection Agency; Consumer Financial Protection Bureau; U.S. Bureau of Transportation
+Statistics; Centers for Disease Control and Prevention; Texas Comptroller of Public Accounts;
+FDIC; U.S. Energy Information Administration.
 
 **What matched the collectors' notes.** The duplicates exactly: 1,037 duplicate rows in the
 Connecticut prison table, 2,286,104 (76.2%) in the CDC table. The 231 rows of the nursing home

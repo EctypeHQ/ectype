@@ -1528,7 +1528,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="random seed (default: the seed stored in the fingerprint)")
     p.add_argument("--chunk-size", type=int, default=None,
                    help="rows per generated chunk (default: the fingerprint's setting); the "
-                        "same seed and chunk size give the same rows")
+                        "same seed, chunk size and thread count give the same rows")
     p.add_argument("-o", "--output", required=True, help="output (.parquet, .csv or .arrow)")
     p.add_argument("--manifest", default=None, help="write the run manifest JSON here")
     p.set_defaults(func=cmd_generate)

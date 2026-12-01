@@ -88,6 +88,16 @@ The two target files have fixed paths: `targets.calibration_ref` must be
 `targets/calibration.json` and `targets.sealed_ref` must be `targets/sealed.json`. Each file's
 `kind` must match (`calibration` and `sealed`).
 
+A target's `params` hold `n` (the rows its reference was measured on), `sample_size`,
+`n_boot`, `noise_floor` and `arity`. From 0.3.2 a target whose value is computed from
+magnitudes (`univariate.mean_std`, `univariate.wasserstein`, `bivariate.pearson`,
+`bivariate.correlation_ratio`) may also hold `rank_only`: its reference was measured with that
+many of the most extreme values on each side of a numeric column counted at the next value
+([ADR-0031](../adr/0031-remainders-below-the-minimum.md)). A reader validating `N` rows
+against it brings the `round(rank_only * N / n)` most extreme values on each side in the same
+way. A target without `rank_only` was measured on the values as they are. Readers before
+0.3.2 ignore the key and measure the candidate raw.
+
 ## Loading procedure (fail closed)
 
 1. Open the archive. Reject absolute paths, `..`, backslashes, drive letters, nested

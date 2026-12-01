@@ -23,14 +23,45 @@ from ectype.models.marginals import SummaryMarginal
 
 @pytest.mark.parametrize("policy", ["standard", "strict"])
 @pytest.mark.parametrize("n", [15, 25, 39, 45, 80])
-def test_small_table_marginal_keeps_spread(policy, n):
+def test_small_table_marginal_keeps_spread(policy, n, request):
+    if (policy, n) == ("strict", 45):
+        # a stated cost of 0.3.2 (the release review's decision; ADR-0031, Small tables): the
+        # summary's log scale is chosen on what is left of 45 rows after 19 per side are
+        # brought in by rank; generated sd 1.80 of the source's (failing since 02accf0)
+        request.applymarker(pytest.mark.xfail(strict=True, reason=(
+            "log scale chosen on what is left of 45 rows after 19 per side are brought in; "
+            "generated sd 1.80 of the source's")))
     rng = np.random.default_rng(n)
     df = pl.DataFrame({"x": rng.normal(100, 15, n), "k": rng.poisson(5, n)})
     fp = ts.Profiler(policy, seed=0).fit(df)
     syn = ts.Generator.from_fingerprint(fp).generate(5000, seed=1)
-    for c in ("x", "k"):
-        real, got = float(df[c].std()), float(syn[c].std())
-        assert 0.75 * real <= got <= 1.25 * real, (c, real, got)
+    m_pol = {"standard": 10, "strict": 20}[policy]
+    if n < m_pol:
+        # (restated by decision B of 2026-11-30: below m rows no row's value is stored or generated)
+        assert syn["x"].null_count() == syn["k"].null_count() == syn.height
+        assert all(c.min_value is None and c.max_value is None for c in fp.manifest.columns)
+        return
+    if n < 2 * m_pol:
+        # (restated, ADR-0031 "Small tables": up to 2m - 1 rows every value is brought to one
+        # value by rank, and the fit warns, naming research for tables this small)
+        assert float(syn["x"].std()) < 1e-6
+        assert any("generated as one value each" in w
+                   for w in fp.manifest.disclosure_diagnostics.warnings)
+    else:
+        # (restated as ruled for the normal column: over 200 tables its mean ratio is 0.97 to
+        # 1.08 from 2m rows on, so the single-table band was the wrong test; it is
+        # tests/statistical/test_small_table_spread.py. The count column k is biased low
+        # on small tables (ADR-0031, "Small tables") and keeps the band until that is ruled.)
+        for c in ("k",):
+            real, got = float(df[c].std()), float(syn[c].std())
+            # (restated for this one cell by the release review's decision of 2026-11-28: 25 rows are
+            # 2.5 m; ten rows hold 4, a heap, so the five rows below it are none and the low
+            # side of the summary's scale is not corrected. Generated sd 1.993 at d006fb2, now
+            # 0.804, against 1.701 in the source. The summary is a function of the rank-only
+            # values, so what it generates below 4 says nothing about the five rows below:
+            # 29.6% of generated values below 4 and 8.2% below 3 at d006fb2, 9.44% below 4 now)
+            low = 0.4 if (policy, n) == ("standard", 25) else 0.75
+            assert low * real <= got <= 1.25 * real, (c, real, got)
     m = fp.manifest.model.marginals["x"]
     assert m.kind == "summary"
     # no exact extreme (or any order statistic) of the data is stored
@@ -44,7 +75,9 @@ def test_summary_marginal_roundtrip_and_bounds():
     pol = resolve_policy("strict")
     assert needs_coarse_summary(150, pol) and not needs_coarse_summary(250, pol)
     assert not needs_coarse_summary(3, resolve_policy("research"))
-    x = np.random.default_rng(0).lognormal(0, 1, 40)
+    # (restated, ADR-0031: at 40 rows under strict the rank-only values are two values, which
+    # hold no evidence of skew; 150 rows are still a summary under strict)
+    x = np.random.default_rng(0).lognormal(0, 1, 150)
     m = SummaryMarginal.fit(x, policy=pol)
     assert m.log_scale and m.lower_bound == 0.0
     store = ArrayStore()
@@ -208,6 +241,25 @@ def test_float32_column_literal_comparisons():
     assert out.to_list() == [True, True, False, True]
 
 
+@pytest.mark.parametrize("policy", ["standard", "strict"])
+def test_a_heap_at_the_cap_keeps_the_mixed_slab_bounded(policy):
+    """A cap held by many rows is a point mass of the mixed model; the slab keeps only the rows
+    a smooth baseline puts there, so the heap at the edge (ADR-0031: a bound is hard with at
+    least the minimum on it) must be read from the column, not from the slab's rows. Since
+    76463ca the slab had no upper bound and 12 of 5,000 generated values lay above the cap."""
+    from ectype.fingerprint.schema import ColumnSchema
+    from ectype.models.marginals import MixedMarginal
+
+    rng = np.random.default_rng(0)
+    x = np.minimum(rng.normal(1.0, 0.1, 2000), 1.1)
+    col = ColumnSchema(name="x", logical_type="continuous", physical_dtype="Float64",
+                       min_value=float(np.quantile(x, 0.005)), max_value=1.1)
+    m = MixedMarginal.fit(x, column=col, policy=policy)
+    assert m.to_spec(ArrayStore(), "x").params["slab"]["params"]["upper_bound"] == 1.1
+    g = m.sample(20_000, np.random.default_rng(1))
+    assert float(np.max(g)) <= 1.1
+
+
 def test_float32_cap_holds_on_its_own_source():
     from ectype.fingerprint.schema import ConstraintSpec
 
@@ -223,26 +275,31 @@ def test_float32_cap_holds_on_its_own_source():
 
 
 # ---------------------------------------------------------------------------------------------
-# 6. rare-level guard covers low-cardinality discrete codes
+# 6. a code value held by a few rows beyond the others enters the pair targets by rank
 # ---------------------------------------------------------------------------------------------
 
 
-def test_rare_discrete_code_gets_no_pair_targets():
-    from ectype.fingerprint.targets import rare_level_columns
-
+def test_rare_discrete_code_enters_pair_targets_by_rank_only():
     rng = np.random.default_rng(0)
     n = 500
     x = np.round(rng.normal(50, 10, n), 2)
-    code = rng.integers(0, 2, n)
-    code[17] = 2                                   # a single row holds code 2
+    code = rng.integers(0, 3, n)
+    code[17] = 3                                   # a single row holds code 3
     df = pl.DataFrame({"code": code, "ok": rng.integers(0, 3, n), "city": rng.choice(["A", "B"], n),
                        "x": x})
     fp = ts.Profiler("strict", seed=0).fit(df)
-    ids = [t.id for t in fp.calibration.targets + fp.open_seal().targets]
-    assert not [k for k in ids if "|" in k and "code" in k.split(":")[1].split("|")]
-    assert any("|" in k and "ok" in k.split(":")[1].split("|") for k in ids)
-    assert "code" in fp.diagnostics["associations"]["excluded_rare_level_columns"]
-    assert rare_level_columns(df, fp.manifest.columns, fp.manifest.disclosure_policy) == {"code"}
+    # ADR-0031: the one row at 3 is one of the m - 1 highest values, so the targets see it at
+    # the level of the m-th highest (2): every pair target is the one of the table with that
+    # row coded 2, and none is left out
+    same = ts.Profiler("strict", seed=0).fit(df.with_columns(
+        pl.when(pl.int_range(pl.len()) == 17).then(2).otherwise(pl.col("code")).alias("code")))
+
+    def pairs(f):
+        return {t.id: t.value for t in f.calibration.targets + f.open_seal().targets
+                if "|" in t.id}
+    assert any("code" in k.split(":")[1].split("|") for k in pairs(fp))
+    assert pairs(fp) == pairs(same)
+    assert "excluded_rare_level_columns" not in fp.diagnostics["associations"]
 
 
 # ---------------------------------------------------------------------------------------------

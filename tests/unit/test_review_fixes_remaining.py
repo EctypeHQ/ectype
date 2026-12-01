@@ -11,7 +11,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from ectype.fingerprint.targets import build_targets, rare_level_columns
+from ectype.fingerprint.targets import build_targets
 from ectype.generation.generator import Generator
 from ectype.profiler import Profiler
 from ectype.profiling.structural import profile_structure
@@ -43,8 +43,10 @@ def test_singleton_flag_cannot_be_reidentified_from_pair_targets() -> None:
     r = by_id.get("bivariate.pearson:flag|x")
     recovered = ms["mean"] + (r.value if r else 0.0) * ms["std"] * math.sqrt(df.height - 1)
     assert abs(recovered - secret) > 10.0
-    # the flag keeps its (pooled, rounded-up) univariate summary
-    assert "univariate.frequencies:flag" in by_id
+    # one True is fewer than the minimum: none, so the flag is stored as the constant it then
+    # is and has no target at all (ADR-0031)
+    assert fp.manifest.column("flag").role == "constant"
+    assert not [t for t in targets if "flag" in t.columns]
 
 
 def test_rare_level_rule_keeps_safe_columns_and_research_policy() -> None:
@@ -57,13 +59,23 @@ def test_rare_level_rule_keeps_safe_columns_and_research_policy() -> None:
     df = pl.DataFrame({"rare": cat.astype(str), "pooled": big_pool.astype(str),
                        "flag": rng.random(n) < 0.5, "x": rng.normal(size=n)})
     cols = profile_structure(df, policy="standard")
-    assert rare_level_columns(df, cols, Profiler("standard").policy) == {"rare"}
     calib, sealed = build_targets(df, cols, "standard", seed=0)
     ts = calib.targets + sealed.targets
-    assert not any("rare" in t.columns and len(t.columns) == 2 and t.metric.startswith(
-        "bivariate.") for t in ts)
+    # ADR-0031: the three rare labels are none for the pair metrics (their pool is below the
+    # minimum, so they have no code): "rare" takes part in pair targets like any column, and
+    # its pair statistics are those of the table without the three rows' labels
+    assert any(set(t.columns) == {"rare", "x"} for t in ts)
     assert any(set(t.columns) == {"pooled", "x"} for t in ts)
     assert any(set(t.columns) == {"flag", "x"} for t in ts)
+    from ectype.validation.metrics.base import METRICS
+    blanked = df.with_columns(pl.when(pl.int_range(pl.len()) < 3).then(None)
+                              .otherwise(pl.col("rare")).alias("rare"))
+    by = {c.name: c for c in cols}
+    ratio = METRICS.get("bivariate.correlation_ratio")()
+    pol = Profiler("standard").policy
+    pair = [by["rare"], by["x"]]
+    assert ratio.measure(df, pair, pol) == ratio.measure(blanked, pair, pol)
+    assert not any(lab in str(t.value) for t in ts for lab in ("r1", "r2", "r3"))
     # research policy (support 1) stores everything, as before
     df2, _ = _singleton_table()
     c2, s2 = build_targets(df2, profile_structure(df2, policy="research"), "research", seed=0)
@@ -80,9 +92,11 @@ def test_missing_rate_not_stored_for_a_handful_of_nulls() -> None:
     df = pl.DataFrame({"x": x, "y": y})
     cols = profile_structure(df, policy="standard")
     calib, _ = build_targets(df, cols, "standard", seed=0)
-    ids = {t.id for t in calib.targets}
-    assert "univariate.missing_rate:x" not in ids
-    assert "univariate.missing_rate:y" in ids
+    # one empty cell is fewer than the minimum: none, so the rate is built for every column
+    # and is 0 for x (ADR-0031: a target that exists only for some columns would tell)
+    by = {t.id: t for t in calib.targets}
+    assert by["univariate.missing_rate:x"].value == 0.0
+    assert by["univariate.missing_rate:y"].value == pytest.approx(0.1)
 
 
 # ---- 2. numeric strings ------------------------------------------------------------------------
@@ -96,7 +110,8 @@ def test_numeric_strings_round_trip_through_generator() -> None:
     df = pl.DataFrame({
         "a": [None if i % 37 == 0 else str(v) for i, v in enumerate(a)],
         "b": [str(v) for v in b],
-        "c": ["N/A" if i % 50 == 0 else f"{v}%" for i, v in enumerate(c)],
+        # 16 "N/A" (at least the minimum: fewer would be none, ADR-0031)
+        "c": ["N/A" if i % 25 == 0 else f"{v}%" for i, v in enumerate(c)],
     })
     fp = Profiler(seed=0).fit(df)
     pat = {col.name: col.pattern for col in fp.manifest.columns}
@@ -264,7 +279,7 @@ def test_joint_auto_scores_candidates_on_calibration_targets_and_energy() -> Non
     assert a.equals(b)
 
 
-def test_association_diagnostics_exclude_rare_level_columns():
+def test_association_diagnostics_have_no_pair_of_a_singleton_flag():
     import json as _json
 
     import numpy as _np
@@ -278,9 +293,8 @@ def test_association_diagnostics_exclude_rare_level_columns():
     flag[0] = True
     df = _pl.DataFrame({"flag": flag, "x": r.normal(50, 10, n), "y": r.normal(0, 1, n)})
     fp = Profiler(policy="strict").fit(df)
+    # one True of 500 is fewer than the minimum: none, so the flag is the constant it is
+    # stored as and takes part in no pair (ADR-0031); nothing names it as left out either
+    assert fp.manifest.column("flag").role == "constant"
     blob = _json.dumps(fp.diagnostics.get("associations", {}))
-    assert "flag" not in blob.replace("excluded_rare_level_columns", "") or \
-        fp.diagnostics["associations"].get("excluded_rare_level_columns") == ["flag"]
-    pairs = _json.dumps({k: v for k, v in fp.diagnostics["associations"].items()
-                         if k != "excluded_rare_level_columns"})
-    assert '"flag"' not in pairs
+    assert '"flag"' not in blob and "excluded_rare_level_columns" not in blob

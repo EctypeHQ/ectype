@@ -70,8 +70,9 @@ import polars as pl
 
 from ectype._version import __version__
 from ectype.fingerprint.core import Fingerprint
-from ectype.fingerprint.disclosure import OTHER, resolve_policy
+from ectype.fingerprint.disclosure import OTHER, RANK_ONLY_PARAM, resolve_policy
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec, SumSpec, Target
+from ectype.fingerprint.targets import CandidateFrames, measured_as_reference
 from ectype.io import read_table
 from ectype.io.values import category_labels
 from ectype.rng import stream
@@ -193,13 +194,43 @@ def _comparable(targets: list[Target], label_free: set[str]) -> tuple[list[Targe
     return kept, len(targets) - len(kept)
 
 
+_RANK_ONLY_NAMES = {"univariate.mean_std": "mean and standard deviation",
+                    "univariate.wasserstein": "quantile distance",
+                    "bivariate.pearson": "Pearson correlation",
+                    "bivariate.correlation_ratio": "correlation ratio"}
+
+
+def _rank_only_note(targets: list[Target], frames: CandidateFrames) -> str | None:
+    """One sentence for a section whose targets measured the candidate with values brought in
+    by rank (ADR-0031): which kinds, and how many values on each side, for the validated rows
+    and for the source."""
+    marked = [t for t in targets if frames.per_side(t) > 0]
+    if not marked:
+        return None
+    kinds = sorted({t.metric for t in marked})
+    names = ", ".join(_RANK_ONLY_NAMES.get(k, k) for k in kinds)
+    levels = sorted({(frames.per_side(t), int(t.params[RANK_ONLY_PARAM]), int(t.params["n"]))
+                     for t in marked})
+    how = "; ".join(f"the {k} most extreme of the {frames.df.height} validated rows' values on "
+                    f"each side count as the next one, as the fit brought in {r} of its {n} "
+                    f"rows" for k, r, n in levels)
+    return (f"{len(marked)} target{'s' if len(marked) != 1 else ''} ({names}) "
+            f"{'were' if len(marked) != 1 else 'was'} measured with values brought in by rank, "
+            f"as {'their references were' if len(marked) != 1 else 'its reference was'}: "
+            f"{how} (ADR-0031). How far beyond those values the most extreme lie is not "
+            "measured, because the file does not know it for the source either.")
+
+
 def evaluate_one(target: Target, df: pl.DataFrame, columns: dict[str, ColumnSchema],
                  policy: DisclosurePolicySpec, *, tolerance: float | None = None,
-                 label_free: set[str] | frozenset[str] = frozenset()) -> TargetResult:
+                 label_free: set[str] | frozenset[str] = frozenset(),
+                 frames: CandidateFrames | None = None) -> TargetResult:
     """Measure ``df`` like ``target`` (same semantics as ``targets.evaluate_target``) and keep
     the candidate summary for verbose reports. For a ``univariate.frequencies`` target on a
     column in ``label_free`` the two summaries are compared as sorted level-frequency profiles
-    (the result's ``reference`` and ``candidate`` hold those profiles)."""
+    (the result's ``reference`` and ``candidate`` hold those profiles). A target of the fourth
+    form measures ``df`` as its reference was measured (``targets.measured_as_reference``;
+    ``frames`` shares the frames brought in by rank among the targets of one candidate)."""
     family = target.family or target.metric
     try:
         metric = _metric(target.metric)
@@ -217,7 +248,9 @@ def evaluate_one(target: Target, df: pl.DataFrame, columns: dict[str, ColumnSche
         return TargetResult(target.id, target.metric, family, list(target.columns), math.inf,
                             tol, False, target.value, None, "metric requires row-level data")
     try:
-        cand = metric.measure(df, [columns[c] for c in target.columns], policy)
+        frame = (frames.get(target) if frames is not None
+                 else measured_as_reference(target, df, columns))
+        cand = metric.measure(frame, [columns[c] for c in target.columns], policy)
         reference = target.value
         if target.metric == _FREQUENCIES and label_free & set(target.columns):
             reference, cand = rank_profiles(reference, cand)
@@ -659,7 +692,9 @@ def _holdout_section(fp: Fingerprint, syn: pl.DataFrame, holdout: pl.DataFrame,
                                             False, None, None,
                                             f"holdout measure failed: {exc}"))
             continue
-        ht = t.model_copy(update={"value": ref})
+        # re-measured raw on the holdout rows, so the candidate is measured raw too
+        ht = t.model_copy(update={"value": ref, "params": {
+            k: v for k, v in t.params.items() if k != RANK_ONLY_PARAM}})
         sec.results.append(evaluate_one(ht, syn, columns, policy,
                                         tolerance=_holdout_tolerance(t, metric, holdout.height),
                                         label_free=label_free))
@@ -797,14 +832,21 @@ def validate(fp: Fingerprint, synthetic: Any, *, holdout: Any = None, seed: int 
     sealed_set = fp.open_seal()
     calib_targets, calib_skipped = _comparable(list(fp.calibration.targets), label_free)
     sealed_targets, sealed_skipped = _comparable(list(sealed_set.targets), label_free)
+    frames = CandidateFrames(syn, columns)
     calib = Section("calibration", "Calibration targets", CALIBRATION_EVIDENCE,
-                    [evaluate_one(t, syn, columns, policy, label_free=label_free)
+                    [evaluate_one(t, syn, columns, policy, label_free=label_free,
+                                  frames=frames)
                      for t in calib_targets])
     calib.notes.append("Optimizer evidence only: these targets were visible to calibration "
                        "and are not evidence of fidelity. Failures do not fail the report.")
     sealed = Section("sealed", "Sealed targets", SEALED_EVIDENCE,
-                     [evaluate_one(t, syn, columns, policy, label_free=label_free)
+                     [evaluate_one(t, syn, columns, policy, label_free=label_free,
+                                   frames=frames)
                       for t in sealed_targets])
+    for sec, ts in ((calib, calib_targets), (sealed, sealed_targets)):
+        note = _rank_only_note(ts, frames)
+        if note:
+            sec.notes.append(note)
     if references:
         for sec in (calib, sealed):
             sec.notes.append(f"Reference key column(s) {', '.join(references)}: compared by "

@@ -246,7 +246,8 @@ def test_research_keeps_the_most_common_shape_as_before(tmp_path):
 # --- where the repair ends: the generator of a key column -------------------------------------
 def _odd_keys_cases() -> list[Any]:
     return [pytest.param(p, k, at, id=f"{p}-k{k}-row{at}")
-            for p, m in MINIMUM.items() for k in (1, m - 1) for at in (17, 500)]
+            for p, m in MINIMUM.items() for k in (1, m - 1) for at in (17, 500)] + [
+        pytest.param("research", 1, at, id=f"research-k1-row{at}") for at in (17, 500)]
 
 
 @pytest.mark.parametrize(("policy", "k", "at"), _odd_keys_cases())
@@ -255,18 +256,25 @@ def test_keys_of_another_layout_among_the_first_50_change_the_generator_kind(
     """The choice between fresh UUIDs and the learned formats reads the first 50 keys, as in
     0.3.0: ``k`` keys ``ACC-...`` from row 17 make the column a ``string_token`` in the UUID
     format, with a note that states their share; from row 500 they change nothing. Neither
-    their layout nor their prefix is stored or generated (a stated end of 0.3.1)."""
+    their layout nor their prefix is stored or generated (a stated end of 0.3.1). 0.3.1 ended
+    here; 0.3.2 closes the note: under ``standard`` and ``strict`` the share of fewer than ``m``
+    keys is none and the note does not state it; ``research`` keeps 0.3.1's note."""
     keys = uuids(N, 1)
     odd = [f"ACC-{12345678 + j:08d}" for j in range(k)]
     keys[at:at + k] = odd
     fp = _fit(policy, keys)
     spec = fp.manifest.model.identifiers["token"]
     notes = [n for n in _token(fp).notes if "had a format held by too few values" in n]
-    if at < 50:
+    if at < 50 and policy == "research":
         assert spec.kind == "string_token"
         assert len(notes) == 1 and f"; {k / N:.1%} of the values had a format" in notes[0]
+    elif at < 50:
+        # 0.3.2 closes this end (detectors A, 291d474): fewer than m odd keys choose no kind
+        assert spec.kind == "uuid4" and notes == []
     else:
         assert spec.kind == "uuid4" and notes == []
+    if policy == "research":
+        return               # research stores the layouts as 0.3.0 did (m = 1): the note only
     assert _token(fp).pattern is None
     fp.save(tmp_path / "odd.dfp")
     assert layouts_in(tmp_path / "odd.dfp", odd) == []

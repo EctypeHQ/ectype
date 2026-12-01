@@ -13,11 +13,13 @@ parent each column gets and the table ``P(child | parent)``:
   oriented away from the root.
 * :func:`fit_cpt` -- ``P(child | parent)`` from counts, with disclosure controls: parent levels
   with fewer than ``policy.rare_cell_min`` rows back off to the child marginal entirely; inside
-  a parent level, cells below ``rare_cell_min`` are suppressed, and their pooled mass (rounded
-  up to at least ``rare_cell_min``, as in ``pool_categories``) is redistributed over the
-  suppressed cells in proportion to the child marginal. The row is then smoothed toward the
-  marginal with ``pseudo_count`` pseudo-observations and coarsened to the policy's significant
-  digits.
+  a parent level, cells below ``rare_cell_min`` are suppressed. Their pooled mass, when it
+  holds at least ``rare_cell_min`` rows, is redistributed over the suppressed cells in
+  proportion to the child marginal; a smaller pooled mass is dropped (the kept cells take its
+  rows in proportion to their counts, so the level keeps its size and the suppressed cells get
+  exactly what they get when no row holds them). Nothing is rounded up. The row is then
+  smoothed toward the marginal with ``pseudo_count`` pseudo-observations and coarsened to the
+  policy's significant digits.
 
 All inputs are integer codes (float arrays, NaN for null) aligned with each column's
 categorical marginal labels, including the trailing ``"__other__"`` code. Pure numpy; no
@@ -31,7 +33,14 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ectype.fingerprint.disclosure import coarsen, coarsen_array
+from ectype.fingerprint.disclosure import (
+    coarsen,
+    coarsen_array,
+    count_minimum,
+    count_without,
+    spread_rows,
+    stored_count,
+)
 from ectype.fingerprint.schema import DisclosurePolicySpec
 
 KIND_CPT_TREE = "cpt_tree"
@@ -186,6 +195,62 @@ def chow_liu_parents(codes: Mapping[str, np.ndarray], levels: Mapping[str, int],
     return parents, mi_out
 
 
+def stored_level(row: np.ndarray, total: float, policy: DisclosurePolicySpec
+                 ) -> tuple[np.ndarray, float]:
+    """``(kept, pool)``: the stored counts a parent level's own row is formed from under a
+    minimum above 1 (ADR-0031, R6; place 10). ``row`` holds the level's rows per child cell,
+    ``total`` the rows of the table with both values. The cells of at least ``rare_cell_min``
+    rows and the pool of the smaller ones (when it holds at least ``rare_cell_min``) are the
+    stored partition of the level's stored count (``stored_count`` against ``total``), so the
+    row gives back neither the level's exact count nor its cells': a pool below the minimum is
+    withheld and its rows go to kept cells as the partition gives them out. ``pool`` is spread
+    over the small cells by the caller."""
+    rare = float(policy.rare_cell_min)
+    row = np.asarray(row, dtype=np.float64)
+    small = row < rare
+    kept = np.where(small, 0.0, row)
+    pooled = float(row[small].sum())
+    pool = pooled if pooled >= rare else 0.0
+    n_p = float(row.sum())
+    level = stored_count(n_p, total, policy)
+    parts = _partition_of_level(np.append(kept, pool), n_p, level, policy)
+    return parts[:-1], float(parts[-1])
+
+
+def _partition_of_level(parts: np.ndarray, rows: float, level: int,
+                        policy: DisclosurePolicySpec) -> np.ndarray:
+    """``stored_partition``'s rule for the parts of a level of ``rows`` rows whose stored count
+    is ``level``: a part whose complement in the level's own rows is below the minimum takes
+    the whole stored count; otherwise the parts of at least the minimum are brought to
+    ``level`` by ``spread_rows`` and made multiples of the minimum by the largest remainder
+    (``level`` modulo the minimum, when the level is stored as the table's rows, to the
+    largest part). ``stored_partition`` itself judges the complement against the total it is
+    given, which here is the smaller stored count: it gave a level of 21 and 20 rows (strict)
+    wholly to the first part."""
+    c = np.asarray(parts, dtype=np.float64).ravel()
+    m = count_minimum(policy)
+    out = np.zeros(c.size)
+    t = int(level)
+    if t <= 0 or c.size == 0:
+        return out
+    whole = np.flatnonzero(float(rows) - c < m)
+    if whole.size:
+        out[int(whole[np.argmax(c[whole])])] = float(t)
+        return out
+    kept = np.flatnonzero(c >= m)
+    if kept.size == 0 or t < m:
+        return out
+    x = spread_rows(c[kept], t)
+    base = np.floor(x / m)
+    extra = int(t // m) - int(base.sum())
+    if extra > 0:
+        order = sorted(range(kept.size), key=lambda i: (-(x[i] / m - base[i]), i))
+        base[order[:extra]] += 1
+    out[kept] = m * base
+    out[kept[int(np.argmax(c[kept]))]] += t % m
+    return out
+
+
 def fit_cpt(child: np.ndarray, parent: np.ndarray, marginal: np.ndarray, k_parent: int,
             policy: DisclosurePolicySpec, *, pseudo_count: float = PSEUDO_COUNT
             ) -> tuple[np.ndarray, np.ndarray]:
@@ -197,18 +262,41 @@ def fit_cpt(child: np.ndarray, parent: np.ndarray, marginal: np.ndarray, k_paren
     rare = float(policy.rare_cell_min)
     probs = np.tile(marginal, (k_parent, 1))
     backed = np.ones(k_parent, dtype=bool)
+    stored = count_minimum(policy) > 1
+    rows_with_both = float(counts.sum())
     for p in range(k_parent):
         row = counts[p]
         n_p = row.sum()
-        if n_p < max(rare, 1.0):
+        # a level's own row needs rare_cell_min rows with m - 1 of them taken away (ADR-0031,
+        # R3): fewer than m empty cells of the child decide no row (``research``: n_p)
+        if count_without(int(n_p), policy) < max(rare, 1.0):
             continue
         small = row < rare
+        if stored:
+            # under a minimum above 1 the row is formed from stored counts only (ADR-0031, R6):
+            # the pseudo-count's weight over the level's exact count gave the count back, and
+            # two children of one parent the number of one child's empty cells in the level
+            kept, pool = stored_level(row, rows_with_both, policy)
+            if kept.sum() + pool <= 0:
+                continue
+            if pool > 0:
+                w = np.where(small, marginal, 0.0)
+                kept = kept + pool * w / w.sum() if w.sum() > 0 else kept
+            total = kept.sum() + pseudo_count
+            probs[p] = (kept + pseudo_count * marginal) / total
+            backed[p] = False
+            continue
         kept = np.where(small, 0.0, row)
         pooled = float(row[small].sum())
-        if pooled > 0:
-            pooled = max(pooled, rare)
+        if pooled >= rare:
             w = np.where(small, marginal, 0.0)
             kept = kept + pooled * w / w.sum() if w.sum() > 0 else kept
+        elif pooled > 0:
+            # a remainder below the minimum is dropped: the suppressed cells get what they get
+            # when no row holds them, and the level keeps its size: the dropped rows are given
+            # to kept cells by a seeded draw in proportion to their counts (``spread_rows``),
+            # as if they held kept cells (ADR-0031)
+            kept = spread_rows(kept, n_p)
         total = kept.sum() + pseudo_count
         probs[p] = (kept + pseudo_count * marginal) / total
         backed[p] = False

@@ -4,10 +4,10 @@
    **Full-pipeline DP fitting is NOT wired into the Profiler in this release.** The functions
    here are tested building blocks only. A fingerprint fitted by :class:`~ectype.
    profiler.Profiler` under the ``strict``/``standard``/``research`` disclosure policies is not
-   differentially private and never claims to be. The coordinator will integrate these
-   mechanisms behind a separate ``"dp"`` policy type later; that integration must route every
-   data-dependent fitting step (structural stats, marginals, correlation, targets) through one
-   :class:`PrivacyAccountant` and record ε, δ and the accountant log in the manifest.
+   differentially private and never claims to be. Wiring these mechanisms into a fit needs a
+   separate ``"dp"`` policy type that routes every data-dependent fitting step (structural
+   stats, marginals, correlation, targets) through one :class:`PrivacyAccountant` and records
+   ε, δ and the accountant log in the manifest.
 
 Adjacency model
 ---------------

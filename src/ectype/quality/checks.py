@@ -285,12 +285,15 @@ def _tokens_in(run: _Run, name: str, vc: pl.DataFrame, n: int) -> int:
     hit = low.filter(pl.col("t").is_in(sorted(MISSING_TOKENS)))
     if hit.height == 0:
         return 0
-    by = hit.group_by("t").agg(pl.col("n").sum()).sort("n", descending=True)
+    # (sorted on the full key: on equal counts the first word, and below the first spelling,
+    # in text order; an unordered result's first is not a function of the table)
+    by = hit.group_by("t").agg(pl.col("n").sum()).sort(["n", "t"], descending=[True, False])
     total = int(by["n"].sum())
     top = by.row(0)
     word = str(top[0]) if top[0] != "" else "(empty text)"
     # the token is named in the spelling most rows use
-    spelled = hit.filter(pl.col("t") == top[0]).sort("n", descending=True)["v"][0]
+    spelled = hit.filter(pl.col("t") == top[0]).sort(["n", "v"], descending=[True, False]
+                                                     )["v"][0]
     spelled = str(spelled).strip() or "(empty text)"
     run.add(Raw("disguised_missing", [name], total, n, value=spelled if word else None,
                 value_rows=int(top[1]), detail={"kind": "token", "words": int(by.height)}))
@@ -574,7 +577,8 @@ def _text_validity(run: _Run, name: str, vc: pl.DataFrame, n: int, tokens: int,
 
 def _dates_text(run: _Run, name: str, real: pl.DataFrame, filled: int, tokens: int
                 ) -> str | None:
-    probe = real.sort("n", descending=True).head(5000)
+    # (sorted on the full key: on equal counts at the cut, the values in text order)
+    probe = real.sort(["n", "v"], descending=[True, False]).head(5000)
     probe_rows = int(probe["n"].sum())
     shares: list[tuple[float, str]] = []
     for fmt in _DATE_FORMATS:
@@ -1399,7 +1403,8 @@ def _columns_in(text: str, known: set[str]) -> list[str]:
         if name in known and name not in out:
             out.append(name)
     if not out:
-        out = sorted((w for w in known if w and w in text), key=lambda w: text.find(w))
+        # (names that start at one place by the name: a set's order is drawn in each process)
+        out = sorted((w for w in known if w and w in text), key=lambda w: (text.find(w), w))
     return out[:6]
 
 

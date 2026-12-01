@@ -59,8 +59,11 @@ NumPy histogram trees, nothing is pickled, and no leaf stores a real value.
   continuous column its atom, a ridge, or "continuous".
 
   - a cell with at least ``cell_min`` of the leaf's rows is stored with its share;
-  - the other rows are pooled into a *rest*. A rest below ``cell_min`` is never stored as it
-    is: fewer than ``cell_min / 2`` rows are dropped, more are rounded up to ``cell_min``;
+  - the other rows are pooled into a *rest*. A rest below ``cell_min`` is dropped (the leaf is
+    what it is when no row holds those cells); a rest of ``cell_min`` rows or more is kept as
+    it is. Nothing is rounded up. Under ``research`` (a minimum of 1; ``cell_min`` is the leaf
+    floor) the released rule holds: under ``cell_min / 2`` rows are dropped, more count as at
+    least ``cell_min``;
   - the rest of a nominal or continuous column is spread over the other cells like its parent
     node's distribution (recursively, ending at the marginal); the rest of an ordinal column
     is spread by a density over its atoms;
@@ -111,6 +114,7 @@ import numpy as np
 from scipy import special, stats
 
 from ectype.fingerprint.core import ArrayStore
+from ectype.fingerprint.disclosure import count_minimum
 from ectype.fingerprint.schema import DisclosurePolicySpec, ModelSpec
 from ectype.models.base import JOINTS, JointModel
 from ectype.models.copulas import _check_z
@@ -1149,17 +1153,26 @@ class _Dists(NamedTuple):
         return int(self.rest.size)
 
 
-def _pool(counts: np.ndarray, total: np.ndarray, cell_min: int
+def _pool(counts: np.ndarray, total: np.ndarray, cell_min: int,
+          policy: DisclosurePolicySpec | None = None
           ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Shares of the cells with at least ``cell_min`` rows and of the pooled rest.
 
-    The rest is never stored below ``cell_min`` as it is: under half of it the rows are
-    dropped, from half of it they count as ``cell_min``. Returns ``(big, share, rest)``.
+    Under a policy with a minimum above 1 a rest below ``cell_min`` is dropped: the leaf is
+    then what it is when no row holds those cells. A rest of ``cell_min`` rows or more is kept
+    as it is. Under a minimum of 1 (``research``; ``cell_min`` is then the leaf floor) the
+    released rule holds, bit for bit: fewer than ``cell_min / 2`` rows are dropped, more count
+    as at least ``cell_min`` (ADR-0031). Without a policy the rule of a minimum above 1 (the
+    call of 0.3.2's first form, before the research repair a9469e1). Returns
+    ``(big, share, rest)``.
     """
     big = counts >= cell_min
     kept = np.where(big, counts, 0.0)
     rest = total - kept.sum(axis=1)
-    rest = np.where(rest < 0.5 * cell_min, 0.0, np.maximum(rest, float(cell_min)))
+    if policy is not None and count_minimum(policy) <= 1:
+        rest = np.where(rest < 0.5 * cell_min, 0.0, np.maximum(rest, float(cell_min)))
+    else:
+        rest = np.where(rest < cell_min, 0.0, rest)
     denom = np.maximum(kept.sum(axis=1) + rest, 1.0)
     return big, kept / denom[:, None], rest / denom
 
@@ -1262,7 +1275,7 @@ def _fit_dists(tree: _Tree, xb: np.ndarray, rows: np.ndarray, kind: int, n_cells
             sv1 += np.bincount(nd, weights=v0[idx], minlength=m)
             sv2 += np.bincount(nd, weights=v0[idx] ** 2, minlength=m)
         leaf[idx] = nd
-    big, share, rest = _pool(counts, total, cell_min)
+    big, share, rest = _pool(counts, total, cell_min, policy)
     parent = _parents(tree)
     needed = tree.feature < 0
     inherits = kind != KIND_ORDINAL               # the rest is spread like the parent node's

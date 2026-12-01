@@ -614,7 +614,10 @@ def test_sealed_values_never_reach_the_view(fps) -> None:  # noqa: ANN001
                           if len(re.sub(r"[^0-9]", "", repr(x)).lstrip("0")) >= 6})
     assert len(distinctive) >= 5
     dumped = json.dumps(compare_view(a, shifted).to_dict())
-    leaked = [x for x in distinctive if x in dumped]
+    # a whole number token, not a prefix of another number (19726.0 is not 19726.0707, the
+    # model's own quantile, which the view shows)
+    leaked = [x for x in distinctive
+              if re.search(r"(?<![0-9.])" + re.escape(x) + r"(?![0-9])", dumped)]
     assert not leaked, leaked[:5]
 
 

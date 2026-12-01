@@ -30,20 +30,31 @@ Tolerances
     sample of size ``m`` compared to a reference of size ``n``). Scalar targets also get a 95%
     bootstrap CI (rescaled to the full sample size).
 
-Rare levels (re-identification guard)
-    A pair statistic involving a column with a level held by very few rows reveals those rows'
-    values: with a boolean true for one row out of ``n``, ``pearson(flag, x)`` together with the
-    stored ``mean_std(x)`` gives that row's exact ``x``. Categorical metrics already pool levels
-    below ``min_category_support`` into ``"__other__"``, so a categorical column is safe when
-    that pool is empty or itself holds at least ``min_category_support`` rows. A boolean column
-    (used as 0/1, never pooled), a categorical column whose pool is smaller than that support,
-    or a low-cardinality discrete code (at most ``RARE_DISCRETE_MAX_LEVELS`` values, used as
-    numbers, never pooled) with a value held by fewer than that support is *rare-level*: no pairwise target (pearson, spearman, kendall, cramers_v,
-    correlation_ratio, mutual_info, contingency) is built for any pair containing it, and the
-    column is left out of pair selection. Its univariate targets remain (frequencies pool and
-    round rare counts up to the support). Likewise ``univariate.missing_rate`` is not stored for
-    a column with between 1 and ``min_category_support - 1`` nulls (it would reveal that a
-    handful of rows lack the value); ``co_missing`` suppresses rare counts already.
+Few rows (ADR-0031)
+    A pair statistic involving a level held by very few rows could reveal those rows' values
+    (with a boolean true for one row out of ``n``, ``pearson(flag, x)`` and ``mean_std(x)``
+    give that row's ``x``), and which pair targets exist must not tell that such rows exist.
+    So a few rows are none for the pair metrics, and every column with two or more stored
+    values takes part in pair selection: a label pool below the minimum has no code and its
+    rows are left out of the pair statistics, as of the frequencies
+    (``category_codes_from_data``); a boolean level below the minimum makes the column the
+    constant it is stored as (``profiling.structural``), which has no targets; the ``m - 1``
+    most extreme values of a numeric column, a rare code beyond the others among them, enter
+    by rank only (``build_targets(rank_only=m - 1)``, as the profiler calls it). A rare value
+    inside a column's range moves a statistic as any row does. Fewer empty cells than the
+    minimum are none (``missing_rate`` and ``co_missing`` use stored shares).
+
+The candidate side (ADR-0031)
+    A target of the fourth form (``Metric.rank_only``: ``mean_std``, ``wasserstein``,
+    ``pearson``, ``correlation_ratio``) stores how its reference was measured: the number of
+    values brought in by rank on each side (``params["rank_only"]``) over ``params["n"]``
+    rows. A candidate of ``N`` rows is measured the same way, at the reference's level: on
+    each side its ``round(rank_only * N / n)`` most extreme values count by rank
+    (``measured_as_reference``, the same helper as the reference's,
+    ``disclosure.rank_only_frame``). Both numbers are read from the target, never from the
+    caller's policy. A target without the parameter (files written before 0.3.2,
+    ``research``, targets rebuilt on a generated sample by ``scenarios.retarget``) is
+    measured raw, as before.
 
 Data-requiring metrics (``requires_data = True``: multivariate energy, c2st) are never stored.
 """
@@ -58,7 +69,14 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from ectype.fingerprint.disclosure import OTHER, coarsen, resolve_policy
+from ectype.fingerprint.disclosure import (
+    RANK_ONLY_PARAM,
+    coarsen,
+    count_minimum,
+    rank_only_frame,
+    rank_per_side,
+    resolve_policy,
+)
 from ectype.fingerprint.schema import (
     ColumnSchema,
     DisclosurePolicySpec,
@@ -67,7 +85,7 @@ from ectype.fingerprint.schema import (
 )
 from ectype.profiling.bivariate import association_matrix
 from ectype.rng import stream
-from ectype.types import MODELED_ROLES, LogicalType, Role
+from ectype.types import MODELED_ROLES, Role
 from ectype.validation.metrics import (  # noqa: F401  (registration side effects)
     bivariate,
     missingness,
@@ -79,7 +97,6 @@ from ectype.validation.metrics.missingness import null_mask
 from ectype.validation.metrics.univariate import (
     is_category,
     is_numeric_like,
-    label_series,
     value_cache,
 )
 
@@ -112,63 +129,26 @@ def _requires_data(cls: type[Metric]) -> bool:
     return bool(getattr(cls, "requires_data", False))
 
 
-def _feature_columns(df: pl.DataFrame, columns: list[ColumnSchema]) -> list[ColumnSchema]:
+def _feature_columns(df: pl.DataFrame, columns: list[ColumnSchema],
+                     policy: DisclosurePolicySpec | None = None) -> list[ColumnSchema]:
+    m = 1 if policy is None else count_minimum(policy)
     out = []
     for c in columns:
         if c.role not in MODELED_ROLES or c.name not in df.columns:
             continue
         if not (is_numeric_like(c) or is_category(c)):
             continue
-        if df[c.name].drop_nulls().n_unique() <= 1:
+        s = df[c.name].drop_nulls()
+        if s.n_unique() <= 1:
             continue  # constant
+        if m > 1:
+            # a column whose other values hold fewer than m rows together is its most
+            # frequent value (ADR-0031, third form; place 11): a declared role keeps such a
+            # column, and its few rows must not make it a target column
+            counts = s.unique_counts().to_numpy()
+            if int(counts.sum() - counts.max()) < m:
+                continue
         out.append(c)
-    return out
-
-
-#: discrete columns with at most this many distinct values are checked for rare levels
-RARE_DISCRETE_MAX_LEVELS = 20
-
-
-def rare_level_columns(df: pl.DataFrame, columns: list[ColumnSchema],
-                       policy: DisclosurePolicySpec) -> set[str]:
-    """Names of category and low-cardinality discrete columns whose pairwise statistics could
-    single out a few rows.
-
-    A boolean column is rare-level when either value is held by fewer than
-    ``min_category_support`` rows (but at least one). A categorical column is rare-level when the
-    levels below that support (pooled into ``"__other__"`` by the metrics) together hold between
-    1 and ``min_category_support - 1`` rows. A discrete column with at most
-    ``RARE_DISCRETE_MAX_LEVELS`` distinct values (a code such as 0/1/2) is rare-level when any
-    value is held by fewer than ``min_category_support`` rows: numeric pair metrics use the raw
-    values (nothing is pooled), so e.g. a Pearson correlation with one row coded 2 pins down
-    that row's other values. See the module docstring.
-    """
-    m = int(policy.min_category_support)
-    out: set[str] = set()
-    if m <= 1:
-        return out
-    for c in columns:
-        if c.name not in df.columns:
-            continue
-        if c.logical_type == LogicalType.DISCRETE:
-            counts = df[c.name].drop_nulls().value_counts(name="__n__").to_series(1).to_numpy()
-            if 1 < counts.size <= RARE_DISCRETE_MAX_LEVELS and int(counts.min()) < m:
-                out.add(c.name)
-            continue
-        if not is_category(c):
-            continue
-        vc = label_series(df[c.name]).drop_nulls().value_counts(name="__n__")
-        if vc.height == 0:
-            continue
-        names = vc[vc.columns[0]].to_numpy().astype(str)
-        counts = vc[vc.columns[1]].to_numpy().astype(np.int64)
-        if c.logical_type == LogicalType.BOOLEAN:
-            rare = int(np.min(counts)) < m if counts.size > 1 else False
-        else:
-            pooled = int(counts[(counts < m) | (names == OTHER)].sum())
-            rare = 0 < pooled < m
-        if rare:
-            out.add(c.name)
     return out
 
 
@@ -195,11 +175,6 @@ def _select_pairs(df: pl.DataFrame, feats: list[ColumnSchema], policy: Disclosur
     return [(a, b) for a, b in pairs], assoc["diagnostics"]
 
 
-def _rare_nulls(s: pl.Series, policy: DisclosurePolicySpec) -> bool:
-    k = int(null_mask(s).sum())
-    return 0 < k < int(policy.min_category_support)
-
-
 def _is_scalar(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
@@ -209,9 +184,17 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
                   sealed_fraction: float = 0.3, max_pairs: int = 200,
                   metrics: list[str] | None = None,
                   sealed_families: Sequence[str] | None = None,
-                  n_boot: int = N_BOOT) -> tuple[TargetSet, TargetSet]:
-    """Measure targets on ``df`` and partition them into (calibration, sealed)."""
+                  n_boot: int = N_BOOT, rank_only: int = 0) -> tuple[TargetSet, TargetSet]:
+    """Measure targets on ``df`` and partition them into (calibration, sealed).
+
+    ``rank_only``: the number of the most extreme values on each side of every numeric and
+    date-time column brought in by rank before anything is measured (the fit passes
+    ``m - 1``, ADR-0031); it is written into every target of the fourth form, so that its
+    candidate is measured the same way. 0 (the default): measured on the values as given,
+    and no target says otherwise."""
     pol = resolve_policy(policy)
+    rank_only = max(int(rank_only), 0)
+    df = rank_only_frame(df, columns, rank_only)
     seal_fams = set(SEALED_FAMILIES if sealed_families is None else sealed_families)
     kinds = list(METRICS) if metrics is None else list(metrics)
     classes = {k: METRICS.get(k) for k in kinds}
@@ -220,21 +203,19 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
     uni = [k for k in inst if inst[k].arity == 1]
     bi = [k for k in inst if inst[k].arity == 2]
 
-    feats = _feature_columns(df, columns)
+    feats = _feature_columns(df, columns, pol)
     by_name = {c.name: c for c in feats}
     n = df.height
-    rare_cols = rare_level_columns(df, feats, pol)
-    pair_feats = [c for c in feats if c.name not in rare_cols]
 
     # ---- target specs (metric, column names) ----------------------------------------------
     specs: list[tuple[str, tuple[str, ...]]] = []
     for c in feats:
         for k in uni:
-            if k == "univariate.missing_rate" and _rare_nulls(df[c.name], pol):
-                continue
+            # (a missing rate is a stored share: none for fewer empty cells than the minimum,
+            # so the target is built for every column, ADR-0031)
             if inst[k].applies_to((c,)):
                 specs.append((k, (c.name,)))
-    pairs, _ = _select_pairs(df, pair_feats, pol, seed, max_pairs)
+    pairs, _ = _select_pairs(df, feats, pol, seed, max_pairs)
     for a, b in pairs:
         for k in bi:
             if k == "missingness.co_missing":
@@ -242,7 +223,9 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
             if inst[k].applies_to((by_name[a], by_name[b])):
                 specs.append((k, (a, b)))
     if "missingness.co_missing" in inst:
-        with_nulls = [c.name for c in feats if null_mask(df[c.name]).any()]
+        # fewer empty cells than the minimum are none (ADR-0031)
+        with_nulls = [c.name for c in feats
+                      if int(null_mask(df[c.name]).sum()) >= count_minimum(pol)]
         for a, b in list(combinations(with_nulls, 2))[:max_pairs]:
             specs.append(("missingness.co_missing", (a, b)))
 
@@ -326,11 +309,13 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
             dev = dev * grouped
             ci = (coarsen(float(ref) + float(dev[0]), pol), coarsen(float(ref) + float(dev[1]),
                                                                     pol))
+        params: dict[str, Any] = {"n": int(n), "sample_size": int(m), "n_boot": len(boots),
+                                  "noise_floor": coarsen(nf, pol), "arity": metric.arity}
+        if rank_only > 0 and getattr(metric, "rank_only", False):
+            params[RANK_ONLY_PARAM] = rank_only
         targets.append(Target(
             id=target_id(k, cols), metric=k, columns=list(cols), value=ref, ci=ci,
-            tolerance=coarsen(tol, pol), family=metric.family,
-            params={"n": int(n), "sample_size": int(m), "n_boot": len(boots),
-                    "noise_floor": coarsen(nf, pol), "arity": metric.arity},
+            tolerance=coarsen(tol, pol), family=metric.family, params=params,
         ))
 
     # ---- partition ----------------------------------------------------------------------------
@@ -353,11 +338,57 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
     return TargetSet(kind="calibration", targets=calib), TargetSet(kind="sealed", targets=sealed)
 
 
+def candidate_rank_only(target: Target, rows: int) -> int:
+    """How many of the most extreme of a candidate's ``rows`` values count by rank on each
+    side when it is measured against ``target`` (0: measured raw). Read from the target
+    alone (its ``rank_only`` and ``n``), never from a policy: a file is validated the same
+    way whatever the caller's settings."""
+    k = target.params.get(RANK_ONLY_PARAM)
+    if not isinstance(k, (int, float)) or isinstance(k, bool) or k <= 0:
+        return 0
+    n = target.params.get("n")
+    if not isinstance(n, (int, float)) or isinstance(n, bool) or n <= 0:
+        return 0
+    return rank_per_side(int(k), int(n), int(rows))
+
+
+def measured_as_reference(target: Target, df: pl.DataFrame,
+                          columns: dict[str, ColumnSchema]) -> pl.DataFrame:
+    """``df`` as ``target``'s reference was measured: its columns brought in by rank at the
+    reference's level (``candidate_rank_only``), or as it is for a target measured raw."""
+    k = candidate_rank_only(target, df.height)
+    if k <= 0:
+        return df
+    return rank_only_frame(df, [columns[c] for c in target.columns if c in columns], k)
+
+
+class CandidateFrames:
+    """``measured_as_reference`` for many targets of one candidate frame: each level of
+    bringing in is applied once, to every numeric column of ``columns``."""
+
+    def __init__(self, df: pl.DataFrame, columns: dict[str, ColumnSchema]) -> None:
+        self.df = df
+        self.columns = columns
+        self._frames: dict[int, pl.DataFrame] = {}
+
+    def per_side(self, target: Target) -> int:
+        return candidate_rank_only(target, self.df.height)
+
+    def get(self, target: Target) -> pl.DataFrame:
+        k = self.per_side(target)
+        if k <= 0:
+            return self.df
+        if k not in self._frames:
+            self._frames[k] = rank_only_frame(self.df, list(self.columns.values()), k)
+        return self._frames[k]
+
+
 def evaluate_target(target: Target, df: pl.DataFrame, columns: dict[str, ColumnSchema],
                     policy: DisclosurePolicySpec | str | None) -> tuple[float, bool]:
     """Measure ``df`` like the target and return ``(distance, passed)``.
 
-    A target column missing from ``df`` yields ``(inf, False)``.
+    A target column missing from ``df`` yields ``(inf, False)``. A target of the fourth form
+    measures ``df`` as its reference was measured (``measured_as_reference``).
     """
     pol = resolve_policy(policy)
     metric = METRICS.get(target.metric)()
@@ -365,7 +396,8 @@ def evaluate_target(target: Target, df: pl.DataFrame, columns: dict[str, ColumnS
         raise ValueError(f"{target.metric} requires row-level data; use compare_samples")
     if any(c not in df.columns or c not in columns for c in target.columns):
         return float("inf"), False
-    cand = metric.measure(df, [columns[c] for c in target.columns], pol)
+    cand = metric.measure(measured_as_reference(target, df, columns),
+                          [columns[c] for c in target.columns], pol)
     d = float(metric.distance(target.value, cand))
     tol = target.tolerance if target.tolerance is not None else metric.default_tolerance
     return d, bool(d <= float(tol) + 1e-12)

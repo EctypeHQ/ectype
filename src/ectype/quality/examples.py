@@ -184,8 +184,9 @@ def _finder(f: dict[str, Any]) -> Callable[[pl.DataFrame], np.ndarray | None] | 
             g = pl.DataFrame({"t": t, "k": k}).drop_nulls()
             multi = g.group_by("k").agg(pl.col("t").n_unique().alias("n")).filter(
                 pl.col("n") > 1)["k"]
-            top = g.group_by("k", "t").len().sort("len", descending=True).unique(
-                "k", keep="first")
+            # (on equal counts the first spelling in text order: sorted on the full key)
+            top = g.group_by("k", "t").len().sort(["len", "t"], descending=[True, False]
+                                                  ).unique("k", keep="first")
             common = set(zip(top["k"].to_list(), top["t"].to_list()))
             return np.array([kk in set(multi.to_list()) and (kk, tt) not in common
                              for kk, tt in zip(k.to_list(), t.to_list())], dtype=bool)
@@ -254,7 +255,9 @@ def _finder(f: dict[str, Any]) -> Callable[[pl.DataFrame], np.ndarray | None] | 
             if key not in df.columns or attr not in df.columns:
                 return None
             d2 = df.select(pl.col(key).alias("k"), pl.col(attr).cast(pl.String).alias("a"))
-            mode = d2.drop_nulls().group_by("k", "a").len().sort("len", descending=True)\
+            # (on equal counts the first value in text order: sorted on the full key)
+            mode = d2.drop_nulls().group_by("k", "a").len()\
+                .sort(["len", "a"], descending=[True, False])\
                 .unique("k", keep="first").select("k", pl.col("a").alias("m"))
             j = d2.with_row_index("i").join(mode, on="k", how="left").sort("i")
             return (j["a"].is_not_null() & j["m"].is_not_null() & (j["a"] != j["m"]))\

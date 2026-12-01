@@ -90,7 +90,7 @@ gain a sentence: "unless the code names an individual organisation, site or pers
 
 ## Ruling (2026-11-27)
 
-The coordinator, acting for the owner, ruled: **key rule 1 comes first for codes of individual
+The maintainer ruled: **key rule 1 comes first for codes of individual
 organisational units.** A code is a reference when the coded thing is an individual
 organisation or organisational unit that the code tells apart better than its description
 does, or that owns other things in the table (a department, a cost centre, an agency, a

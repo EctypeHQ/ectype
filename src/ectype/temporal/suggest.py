@@ -61,7 +61,7 @@ import numpy as np
 import polars as pl
 
 from ectype.errors import ProfilingError
-from ectype.fingerprint.disclosure import coarsen
+from ectype.fingerprint.disclosure import coarsen, distinct_kept
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec
 from ectype.rng import stream
 from ectype.temporal.detect import epoch_us, is_temporal_dtype
@@ -333,8 +333,17 @@ def _time_candidates(df: pl.DataFrame, by_name: Mapping[str, ColumnSchema]) -> l
     return out
 
 
+def _distinct(s: pl.Series, policy: DisclosurePolicySpec | None) -> int:
+    """The number of distinct values of ``s`` as a limit reads it (ADR-0031, R3 and R4): with
+    the policy's ``m - 1`` rows taken away, the rarest values first (``distinct_kept``; as it
+    is under ``research`` and without a policy)."""
+    if policy is None:
+        return int(s.n_unique())
+    return distinct_kept(s.value_counts(name="__n")["__n"].to_numpy(), policy)
+
+
 def _key_candidates(df: pl.DataFrame, by_name: Mapping[str, ColumnSchema],
-                    exclude: set[str]) -> list[str]:
+                    exclude: set[str], policy: DisclosurePolicySpec | None = None) -> list[str]:
     out = []
     n = df.height
     for c in df.columns:
@@ -348,14 +357,14 @@ def _key_candidates(df: pl.DataFrame, by_name: Mapping[str, ColumnSchema],
         if not (dt in (pl.String, pl.Categorical) or isinstance(dt, pl.Enum)
                 or dt.is_integer()):
             continue
-        k = df[c].n_unique()
+        k = _distinct(df[c], policy)
         if MIN_ENTITIES <= k <= n // MIN_ROWS_PER_ENTITY:
             out.append(c)
     return out
 
 
-def _value_columns(columns: Sequence[ColumnSchema], df: pl.DataFrame, skip: set[str]
-                   ) -> tuple[list[str], list[str]]:
+def _value_columns(columns: Sequence[ColumnSchema], df: pl.DataFrame, skip: set[str],
+                   policy: DisclosurePolicySpec | None = None) -> tuple[list[str], list[str]]:
     numeric: list[str] = []
     categorical: list[str] = []
     for c in columns:
@@ -365,12 +374,20 @@ def _value_columns(columns: Sequence[ColumnSchema], df: pl.DataFrame, skip: set[
             if len(numeric) < MAX_NUMERIC_VALUES:
                 numeric.append(c.name)
         elif c.logical_type in _CATEGORY and len(categorical) < MAX_CATEGORICAL_VALUES:
-            if 2 <= df[c.name].n_unique() <= MAX_CATEGORICAL_LEVELS:
+            if 2 <= _distinct(df[c.name], policy) <= MAX_CATEGORICAL_LEVELS:
                 categorical.append(c.name)
     return numeric, categorical
 
 
-def _repeat_stats(df: pl.DataFrame, key: str, time: str) -> dict[str, float]:
+def _repeat_stats(df: pl.DataFrame, key: str, time: str,
+                  policy: DisclosurePolicySpec | None = None) -> dict[str, float]:
+    """Repeat statistics of a (key, time) pair. With a policy, every count and share is a
+    stored count (ADR-0031: none below the minimum, multiples of it) and the 10th and 90th
+    percentiles of rows per entity are taken at levels with at least the minimum of entities
+    at or beyond them; what is decided from them, and what the suggestion and its reasons
+    say, follows these numbers."""
+    from ectype.fingerprint.disclosure import extreme_level, stored_count
+
     d = df.select(pl.col(key).alias("k"), pl.col(time).alias("t"))
     filled = d.drop_nulls()
     n = df.height
@@ -378,12 +395,48 @@ def _repeat_stats(df: pl.DataFrame, key: str, time: str) -> dict[str, float]:
     if sizes.size == 0:
         return {"filled": 0.0, "n_entities": 0, "median": 0.0, "repeat_share": 0.0,
                 "duplicate_share": 1.0}
-    dup = filled.group_by("k", "t").len().filter(pl.col("len") > 1)["len"].sum()
-    return {"filled": filled.height / n if n else 0.0, "n_entities": int(sizes.size),
+    from ectype.fingerprint.disclosure import count_minimum
+
+    groups = filled.group_by("k", "t").len().filter(pl.col("len") > 1)["len"]
+    # under a minimum above 1, the rows beyond the first of each (key, time), so that k
+    # repeated rows count as k: the stored-count rule then treats fewer than the minimum of
+    # them as none (ADR-0031); without a policy and under research every row of a repeated
+    # (key, time), as in 0.3.0
+    ruled = policy is not None and count_minimum(policy) > 1
+    dup = int(groups.sum() - groups.len()) if ruled else int(groups.sum())
+    rows, keyed = int(filled.height), int(sizes.sum())
+    repeated = int(sizes[sizes >= MIN_ROWS_PER_ENTITY].sum())
+    entities = int(sizes.size)
+    levels = (0.1, 0.5, 0.9)
+    if policy is not None:
+        rows = stored_count(rows, n, policy)
+        repeated = stored_count(repeated, keyed, policy)
+        dup = stored_count(dup, int(filled.height), policy)
+        # entities held by fewer rows than the minimum are counted as a stored count, the
+        # others one by one (as distinct values are, ADR-0031)
+        short = int((sizes < count_minimum(policy)).sum())
+        entities = int(sizes.size) - short + stored_count(short, int(filled.height), policy)
+        levels = (extreme_level(0.1, int(sizes.size), policy), 0.5,
+                  extreme_level(0.9, int(sizes.size), policy))
+    return {"filled": rows / n if n else 0.0, "n_entities": entities,
             "median": float(np.median(sizes)),
-            "repeat_share": float(sizes[sizes >= MIN_ROWS_PER_ENTITY].sum()) / float(sizes.sum()),
+            "repeat_share": float(repeated) / float(keyed),
             "duplicate_share": float(dup) / filled.height if filled.height else 1.0,
-            "q": [float(np.quantile(sizes, q)) for q in (0.1, 0.5, 0.9)]}  # type: ignore[dict-item]
+            "q": [float(np.quantile(sizes, q)) for q in levels]}  # type: ignore[dict-item]
+
+
+def _stored_regularity(regularity: float, steps: int, policy: DisclosurePolicySpec) -> float:
+    """The share of steps one cadence apart, with the rows off the grid as a stored count
+    (ADR-0031): fewer than the minimum of them are none. A row off the grid breaks the step
+    before it and the one after it, so the rows are counted as half the steps (rounded up).
+    Under research (a minimum of 1) the regularity is stored as 0.3.0 stores it."""
+    from ectype.fingerprint.disclosure import count_minimum, stored_count
+
+    if steps <= 0 or count_minimum(policy) <= 1:
+        return round(regularity, 3)
+    off_steps = int(round((1.0 - regularity) * steps))
+    rows = stored_count((off_steps + 1) // 2, steps, policy)
+    return round(max(1.0 - 2.0 * rows / steps, 0.0), 3) if rows else 1.0
 
 
 def _sample_entities(d: pl.DataFrame, seed: int) -> pl.DataFrame:
@@ -423,10 +476,10 @@ def suggest_temporal(df: pl.DataFrame, columns: Sequence[ColumnSchema],
     min_keys = max(MIN_ENTITIES, int(policy.min_category_support))
 
     for t in times:
-        keys = _key_candidates(df, by_name, set(times))
+        keys = _key_candidates(df, by_name, set(times), policy)
         screened = []
         for k in keys:
-            st = _repeat_stats(df, k, t)
+            st = _repeat_stats(df, k, t, policy)
             why = None
             if st["filled"] < MIN_FILLED:
                 why = (f"key and time filled together on {st['filled']:.0%} of the rows "
@@ -462,7 +515,8 @@ def suggest_temporal(df: pl.DataFrame, columns: Sequence[ColumnSchema],
             sugg.shape = shape.shape
             sugg.spacing = "regular" if shape.shape == "panel" else "irregular"
             sugg.cadence = shape.cadence if shape.shape == "panel" else None
-            sugg.regularity = round(float(shape.regularity), 3)
+            sugg.regularity = _stored_regularity(float(shape.regularity),
+                                                 int(df.height) - int(st["n_entities"]), policy)
             sugg.n_entities = int(coarse(st["n_entities"]))
             sugg.rows_per_entity = [coarse(v) for v in st["q"]]  # type: ignore[attr-defined]
             sugg.duplicate_share = round(st["duplicate_share"], 4)
@@ -509,7 +563,7 @@ def _attributes(d: pl.DataFrame, cols: Sequence[str]) -> list[str]:
 def _test_pair(df: pl.DataFrame, columns: Sequence[ColumnSchema], t: str, k: str,
                st: Mapping[str, Any], policy: DisclosurePolicySpec, seed: int,
                shape_hint: str) -> tuple[TemporalSuggestion | None, str]:
-    numeric, categorical = _value_columns(columns, df, {t, k})
+    numeric, categorical = _value_columns(columns, df, {t, k}, policy)
     if not numeric and not categorical:
         return None, "no value column to test"
     d = df.select(pl.col(k).alias("k"), pl.col(t).alias("t"), *numeric, *categorical)
@@ -571,7 +625,7 @@ def _series_suggestion(df: pl.DataFrame, columns: Sequence[ColumnSchema], times:
             or shape.confidence < SERIES_MIN_CONFIDENCE):
         return None
     t = shape.time_col
-    numeric, _ = _value_columns(columns, df, {t})
+    numeric, _ = _value_columns(columns, df, {t}, policy)
     if not numeric:
         return None
     d = df.select(pl.col(t).alias("t"), *numeric).drop_nulls(["t"])
@@ -587,7 +641,8 @@ def _series_suggestion(df: pl.DataFrame, columns: Sequence[ColumnSchema], times:
         return None
     return TemporalSuggestion(
         id="", shape="series", time_col=t, entity_col=None, spacing="regular",
-        cadence=shape.cadence, regularity=round(float(shape.regularity), 3),
+        cadence=shape.cadence,
+        regularity=_stored_regularity(float(shape.regularity), int(df.height) - 1, policy),
         n_rows=int(coarsen(float(df.height), policy)), n_entities=None,
         order_test=order,
         reasons=[f"{sum(e.passed for e in order)} of {len(order)} value columns: a row depends "

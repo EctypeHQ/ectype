@@ -1,0 +1,42 @@
+{
+  "dependencies": {
+    "numpy": "2.5.5",
+    "polars": "2.2.0",
+    "pyarrow": "26.0.1",
+    "pydantic": "2.14.4",
+    "scipy": "1.18.1"
+  },
+  "hashes": {
+    "0.4.0/features-chain_copula.dfp": "9ec0eba7e12f8f7087ba127601b2d44b258b8690dc3254ea82210878e427a08d",
+    "0.4.0/features-forest_copula.dfp": "bef2a70d473fffeba08a28bc76f8885db88384524d357a172665670e1d49bb4f",
+    "0.4.0/features-gaussian_copula.dfp": "9d8fed0039c4d6e87d749b444df0ba1c0a71cd5eed53a289b9e9dd02c5105da8",
+    "0.4.0/features-gaussian_mixture_copula.dfp": "26fe56766413ec8cd5caa00546dac25fe3556809e2391b2c1339992d0adaf033",
+    "0.4.0/features-independent.dfp": "f583d74287926f83964fbc3a43d5c877d8fd6219c47248ba17dc27099d269f2c",
+    "0.4.0/features-vine_copula.dfp": "e68b9c900f0b4fa234d6496caa77e9d86d2f57cc925b22ed5efa829231379c67",
+    "0.4.0/plain.dfp": "ee427e3c6dd224e7760ed2edaffbe42bd9031fbda62e66a2ed5e5e63d7b52511",
+    "0.5.0/coordinates.dfp": "7a69559278c676090dd31dfe3de43280c8c8876be75e47309f2bc1d1fdb60dbd",
+    "0.5.0/entities-measured.dfp": "98117ed7f48d1eaed366c8fe18cc4e41387649eca30b51bbff51a9ebced23de3",
+    "0.5.0/entities-wide-anchor.dfp": "d1dc9b8a87cb511f4924feb772719b8046cdc054cdf8a74e1e2f25b8c128c5ee",
+    "0.5.0/entity-labels.dfp": "9c636e4f60b709043cf90b7c8c4fa7fa54d31ec41d05a7f2f0ad8d8543d5ec02",
+    "0.5.0/features-chain_copula.dfp": "2e5760ee74f60a6878c8ddfcf830d3ba90d1b2bdad70e24109dbdbdbb22bcecd",
+    "0.5.0/features-forest_copula.dfp": "a3e89c5be29e42f512cb313e3df8d5e7d914d6b74258f76f52a92a0628d00d5e",
+    "0.5.0/features-gaussian_copula.dfp": "f7c1dd942c18b851d0950744ab41c44ce034a35cca76a2c8dc9c4016f857c7fb",
+    "0.5.0/features-gaussian_mixture_copula.dfp": "e5cf23b1a14cce78414518fcda8a3dce32beff5dd84262fdfe18a51201bb6df3",
+    "0.5.0/features-independent.dfp": "6324c1f857bf66b74514bce04d3d3cabaa24288aec96ca3557b73b74da62a22c",
+    "0.5.0/features-vine_copula.dfp": "1bb3b8124afe6424f8dd9f1db5c2eecf228342d3d567d9c9b3322eab8e120bbf",
+    "0.5.0/identifiers.dfp": "80c012de1cf8d5b2a6d4c5237600d4ecf7b98b3bc3172b9e7e5ae835d0a15cd2",
+    "0.5.0/merged-entities.dfp": "f0f968860779c865bcfd151c7c54c0ef229d845b0eacb7d75a2cad9b31cb82c5",
+    "0.5.0/merged-structured.dfp": "a89a221f7c382a779ba64794152b4792d3d82c3d4aecbe12693bd0821efdb14b",
+    "0.5.0/near-copy.dfp": "f33ab2278679d10908000a3a21e425cd71facf8f9cb2988175d9c9ace77f981b",
+    "0.5.0/panel.dfp": "ab120f7f13da5d78df4521f69197b61dfd3da0ab352318f3f007038ad5fa9ec4",
+    "0.5.0/plain.dfp": "921b224fe7da210e4e4acf4e1ef7786766d8910c482d7b8aa7fa790e0511853b",
+    "0.5.0/replicate-weights.dfp": "e5f6fac01468db354c3df340bb00ce1a7195c728c9b9039c0be5c5c5034d78c0",
+    "0.5.0/row-limit.dfp": "3641872fa9788646f7ffbc56ea60ccedb2e46e56af4b93b9cd98f2d49ff88b9e",
+    "0.5.0/single-columns.dfp": "eda14881d671249dd6a2ec17fec7dcd08f022b6c3683ec44560b1e3f0c7524c1",
+    "0.5.0/time-of-day.dfp": "59b73bf4c81a58facfdaddb27a915a788fef7445d7dff7b2fb74b086fa0ea0c6"
+  },
+  "recorded_with": "ectype 0.3.0 (the engine before ADR-0031)",
+  "rows": 200,
+  "seed": 1,
+  "platform": "Windows"
+}

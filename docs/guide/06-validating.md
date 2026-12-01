@@ -129,6 +129,15 @@ its tolerance. Small tables have noisier statistics and therefore wider toleranc
 summary's "furthest outside tolerance" lines show both numbers. For the holdout section, tolerances are
 rescaled for the holdout's size, and never made tighter than the stored ones.
 
+Under `standard` and `strict`, the mean and spread, the quantile distance, the Pearson
+correlation and the correlation ratio are measured on the source with the most extreme values
+of each numeric column brought in by rank: on each side, one fewer than the policy's minimum
+count as the next value (9 under `standard`). Validation measures the synthetic rows the same
+way, with the same share of their rows on each side, and the report says so once per section.
+How far beyond the others the most extreme synthetic values lie is then seen by the tail
+targets only. Files written before 0.3.2, and fits under `research`, are measured on the values
+as they are.
+
 To look at individual targets:
 
 ```python

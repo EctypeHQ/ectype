@@ -1567,7 +1567,8 @@ A fit learns its statistics from at most a fixed number of rows, set by `effort`
 A table with more rows is fitted on a simple random sample of that many of them. Which rows is
 decided by a seeded hash of each row's values and its occurrence among equal rows (so a value
 held by 30% of the rows is about 30% of the sample), and the choice does not depend on the order of the rows, on the machine or
-on the number of threads: the same table, settings and seed give the same fingerprint. Some
+on the number of threads: the same table, settings and seed give the same sample (for the fit
+itself, see the [reproducibility contract](03-concepts.md#the-reproducibility-contract)). Some
 things are still learned from every row, because a sample would get them wrong: the column
 types, the group sizes of [reference keys](#reference-keys), the stand-in tokens of
 [personal-looking columns](#personal-looking-columns), [identifier formats](#identifier-formats)
@@ -1676,7 +1677,7 @@ ectype inspect orders.dfp --format yaml
 ```text
 Fingerprint: orders
   format version : 0.5.0
-  engine version : 0.3.1
+  engine version : 0.3.2
   created        : …
   source         : 1000 rows x 8 columns
   policy         : standard

@@ -198,7 +198,8 @@ with every output shown.
 - Read from CSV, Parquet, Arrow, pandas, Polars or **SQL through DuckDB**, with read-only
   guards.
 - Out-of-core profiling with mergeable sketches, and parallel generation that is byte-identical
-  to sequential.
+  to sequential. The same fingerprint, seed, version, platform and thread count give the same
+  rows.
 - Fully local: no cloud, GPU or LLM required.
 
 </td>
@@ -287,25 +288,25 @@ Closer to real data than every deep-learning synthesizer we tested, on a CPU, in
 A head-to-head on nine public datasets with five seeds each: every method at its library
 defaults, every score taken on held-out real rows that no method saw.
 
-| Method | Classifier AUC (0.5 = cannot tell from real) | Mean rank | Quality | Utility kept | Worst-case membership AUC | Median fit |
+| Method | Classifier AUC (0.5 = cannot tell from real) | Mean rank (of 11) | Quality | Utility kept | Worst-case membership AUC | Median fit |
 | --- | --- | --- | --- | --- | --- | --- |
 | Sequential trees (CART) | 0.596 | 1.1 | 0.980 | 98.3% | 0.533 | 2 s, CPU |
 | **Ectype (chain model)** | **0.671** | **2.1** | **0.975** | **97.8%** | **0.505** | **10 s, CPU** |
 | Diffusion (Synthcity TabDDPM) | 0.744 | 3.6 | 0.908 | 97.3% | 0.505 | 6.4 min, GPU |
 | Deep autoregressive (MOSTLY AI SDK) | 0.790 | 3.9 | 0.966 | 96.3% | 0.507 | 2.3 min, GPU |
-| Adversarial random forest (ARF) | 0.941 | 6.8 | 0.922 | 97.0% | 0.517 | 3.9 min, CPU |
-| VAE (SDV TVAE) | 0.975 | 8.1 | 0.896 | 89.9% | 0.505 | 2.9 min, GPU |
-| GAN (SDV CTGAN) | 0.976 | 8.1 | 0.882 | 88.5% | 0.505 | 6.5 min, GPU |
-| Gaussian copula (SDV) | 0.994 | 9.3 | 0.869 | 86.8% | 0.506 | 6 s, CPU |
+| Adversarial random forest (ARF) | 0.941 | 6.9 | 0.922 | 97.0% | 0.517 | 3.9 min, CPU |
+| VAE (SDV TVAE) | 0.975 | 8.7 | 0.896 | 89.9% | 0.505 | 2.9 min, GPU |
+| GAN (SDV CTGAN) | 0.976 | 8.4 | 0.882 | 88.5% | 0.505 | 6.5 min, GPU |
+| Gaussian copula (SDV) | 0.994 | 9.9 | 0.869 | 86.8% | 0.506 | 6 s, CPU |
 
-- **Second of ten methods** at passing for real data, and ahead of every deep-learning model
-  tested.
+- **Second of 11 ranked methods** at passing for real data (Ectype's four configurations
+  included), and ahead of every deep-learning model tested.
 - **97.8% of real-data predictive score kept** by models trained on Ectype's rows (median).
 - **Membership-inference attacks score at chance:** at most 0.505 on any dataset, measured
   with a distance-based attack against held-out rows. Sequential
   trees rank first on fidelity by emitting values sampled from real rows, and they have the
   highest worst-case membership score of any method (0.533).
-- **Beyond the benchmark:** run on 29 further public government, health and finance tables, from
+- **Beyond the benchmark:** run on 30 further public government, health and finance tables, from
   184 rows to 60,000-row samples and up to 287 columns, with no failures. It fits a
   2.4-million-row, 78-column table on a desktop CPU.
 
@@ -360,7 +361,7 @@ Python API reference. A test executes every example in the guide.
 
 ## Status
 
-Version 0.3.1, covered by 3,828 automated tests, including one that
+Version 0.3.2, covered by 6,598 automated tests, including one that
 runs every example in the user guide. The fingerprint format is `0.5.0`, versioned separately
 from the package: a newer engine reads every fingerprint written by an older one of the same
 major format version, and the repository keeps a saved fingerprint of each released format

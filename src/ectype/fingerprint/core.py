@@ -64,14 +64,25 @@ class ArrayStore:
         An existing entry is never overwritten: putting an identical array again returns the
         existing ref, and putting a *different* array under a ref that is already taken
         stores it under a fresh, suffixed ref instead (callers always use the returned ref).
+
+        A text array is stored as wide as its own longest element (at least 1), nothing else:
+        an array cut from a wider one would otherwise keep, in its dtype, the length of a value
+        it no longer holds (ADR-0031, R6). An entry already in the store (an older file's wider
+        array) is kept as it is and matches the same content put again.
         """
         a = np.asarray(arr)
         if a.dtype == object:
             a = a.astype(str)
+        if a.dtype.kind == "U":
+            width = max(1, int(np.char.str_len(a).max())) if a.size else 1
+            if a.dtype.itemsize != 4 * width:
+                a = a.astype(f"<U{width}")
         base = self.ref(name)
         ref, k = base, 0
         while ref in self._arrays:
-            if _same_array(self._arrays[ref], a):
+            old = self._arrays[ref]
+            if _same_array(old, a) or (old.dtype.kind == "U" and old.dtype != a.dtype
+                                       and old.shape == a.shape and np.array_equal(old, a)):
                 return ref
             k += 1
             ref = f"{base.removesuffix('.npy')}-{k}.npy"
@@ -166,7 +177,8 @@ class Fingerprint:
     # -- identity ------------------------------------------------------------------------
     def content_hash(self) -> str:
         """Identity of the fingerprint's content (ignores creation timestamp and arrays that
-        nothing references, which are not saved)."""
+        nothing references, which are not saved; covers the library versions the fit recorded
+        in ``provenance.dependencies``)."""
         m = self.manifest.model_dump(mode="json")
         m.get("provenance", {}).pop("created_at", None)
         h = hashlib.sha256(canonical_json(m))

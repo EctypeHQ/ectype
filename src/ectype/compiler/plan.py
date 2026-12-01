@@ -490,6 +490,16 @@ def compile_plan(fp: Fingerprint) -> Plan:
             if c in made:
                 problems.append(f"coordinate column {c!r} is produced by its pair and cannot "
                                 f"also be computed, redrawn or looked up")
+    # a constant's empty-cell indicator (ADR-0031): a hidden boolean column of the joint
+    # model; the generator writes the constant where it is false
+    from ectype.profiling.structural import empty_name, empty_schema
+    for c in model.constants:
+        flag = empty_name(c)
+        if flag in model.encodings and flag not in schemas:
+            latents[flag] = empty_schema(c)
+            if flag not in model.marginals:
+                problems.append(f"constant {c!r}: its empty-cell indicator {flag!r} has no "
+                                f"marginal (the model does not generate it)")
     orphans = [c for c in model.encodings if c not in schemas and c not in latents]
     if orphans and not problems:
         problems.append(f"encoded column(s) {orphans} are neither source columns nor the "

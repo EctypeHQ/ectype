@@ -52,7 +52,8 @@ shape: (3, 5)
 └───────────┴──────────┴────────────────┴──────────┴──────────────┘
 ```
 
-The same seed gives the same rows. Without a seed, the fingerprint's default seed
+The same seed gives the same rows on one platform with the same versions and thread count
+(see [Concepts](03-concepts.md#the-reproducibility-contract)). Without a seed, the fingerprint's default seed
 (`manifest.generation.default_seed`, 42 unless changed) is used, so output is still
 deterministic. Pass different seeds to get independent samples.
 
@@ -72,8 +73,8 @@ and the chunk index. Two things follow:
 
 - Memory is bounded by the chunk size, not by `n`.
 - **Output depends on the chunk size.** The same seed with a different `chunk_size` gives
-  different (statistically equivalent) rows. Keep the chunk size fixed when you need
-  byte-identical output.
+  different (statistically equivalent) rows. Keep the chunk size and the thread count fixed
+  when you need byte-identical output.
 
 ```python
 a = gen.generate(2500, seed=42, chunk_size=1000)
@@ -200,7 +201,7 @@ print(gen.last_manifest.to_json())
     "polars": "2.2.0",
     …
   },
-  "engine_version": "0.3.1",
+  "engine_version": "0.3.2",
   "fingerprint_hash": "…",
   …
 }

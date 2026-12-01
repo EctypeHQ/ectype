@@ -574,7 +574,7 @@ Expose fixed-count generation for ordinary tables and a separate event simulatio
 
 **Reproducibility contract.** NumPy and SciPy do not guarantee identical sampler output across versions, so "same seed, same output" needs an explicit boundary:
 
-> Identical output (bit-for-bit) is guaranteed for the same fingerprint (by content hash), seed, generation configuration, chunk size and **engine version**. Each engine release pins the numerical dependencies it was validated against.
+> Identical output (bit-for-bit) is the aim for the same fingerprint (by content hash), seed, generation configuration, chunk size, **engine version**, platform and thread count (measured: see the guide's reproducibility contract). Each engine release pins the numerical dependencies it was validated against.
 
 Outside that boundary, for example when NumPy is upgraded under the same engine, only statistical equivalence is promised, verified by the validator.
 

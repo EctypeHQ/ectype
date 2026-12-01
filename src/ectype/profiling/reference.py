@@ -52,7 +52,7 @@ import numpy as np
 import polars as pl
 
 from ectype.errors import GenerationError, ProfilingError
-from ectype.fingerprint.disclosure import clip_bounds
+from ectype.fingerprint.disclosure import clip_bounds, count_minimum, few, stored_count
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec, ModelSpec
 from ectype.rng import stream
 from ectype.types import LogicalType, Role
@@ -112,10 +112,18 @@ def _dtype_max(dtype: pl.DataType) -> float:
         return _FLOAT_MAX
 
 
-def _round_up(value: int, digits: int = START_DIGITS) -> int:
+def _round_up(value: int, digits: int = START_DIGITS,
+              policy: DisclosurePolicySpec | None = None) -> int:
     """The smallest integer with at most ``digits`` significant digits that is above
-    ``value``."""
+    ``value``; with a policy whose count minimum is above 1, the smallest power of ten above
+    it (ADR-0031: one key then decides only how many digits fresh keys have, not two of their
+    leading digits)."""
     v = max(int(value), 0) + 1
+    if policy is not None and count_minimum(policy) > 1:
+        p = 1
+        while p < v:
+            p *= 10
+        return p
     scale = 10 ** max(len(str(v)) - digits, 0)
     return int(math.ceil(v / scale) * scale)
 
@@ -124,28 +132,43 @@ def _slug(name: str) -> str:
     return re.sub(r"[^0-9a-z]+", "_", str(name).lower()).strip("_") or "key"
 
 
-def has_room(dtype: pl.DataType, nonnull: pl.Series) -> bool:
-    """Whether a numeric dtype has room for fresh keys above the largest of ``nonnull``."""
+def has_room(dtype: pl.DataType, nonnull: pl.Series,
+             policy: DisclosurePolicySpec | None = None, n_rows: int | None = None) -> bool:
+    """Whether a numeric dtype has room for fresh keys above the largest of ``nonnull``.
+    ``n_rows`` is the column's length: under a minimum above 1 the room is compared with the
+    stored count of the filled rows among them, not the exact one (ADR-0031, R3: one empty
+    cell decided the role at the edge)."""
     top = int(nonnull.max()) if nonnull.len() else 0  # type: ignore[arg-type]
-    return _dtype_max(dtype) - _round_up(top) >= _ROOM_FACTOR * max(nonnull.len(), 1)
+    filled = nonnull.len()
+    if policy is not None and n_rows is not None and count_minimum(policy) > 1 and filled:
+        filled = stored_count(filled, n_rows, policy) or filled
+    return _dtype_max(dtype) - _round_up(top, policy=policy) >= \
+        _ROOM_FACTOR * max(filled, 1)
 
 
-def _spec(s: pl.Series, col: ColumnSchema, seed: int) -> ModelSpec:
+def _spec(s: pl.Series, col: ColumnSchema, seed: int,
+          policy: DisclosurePolicySpec | None = None) -> ModelSpec:
     """How the surrogate keys of ``s`` are written (see the module docstring)."""
     nn = _clean(s).drop_nulls()
     if s.dtype.is_numeric():
-        if not has_room(s.dtype, nn):
+        if not has_room(s.dtype, nn, policy, s.len()):
             raise ProfilingError(
                 f"column {col.name!r} cannot have the role 'reference': its dtype {s.dtype} "
                 f"has no room for fresh keys above the source's (cast the column to Int64 or "
                 f"to strings first)")
         top = int(nn.max()) if nn.len() else 0  # type: ignore[arg-type]
-        return ModelSpec(kind=KIND_SEQUENCE, params={"start": _round_up(top)})
+        return ModelSpec(kind=KIND_SEQUENCE, params={"start": _round_up(top, policy=policy)})
     text = nn.cast(pl.String)
-    if text.len() and bool(text.str.contains(r"^[0-9]{1,17}$").all()):
-        # digit strings: the keys stay digit strings, above every key of the source
-        top = int(text.cast(pl.Int64).max())  # type: ignore[arg-type]
-        return ModelSpec(kind=KIND_SEQUENCE, params={"start": _round_up(top)})
+    digits = text.str.contains(r"^[0-9]{1,17}$")
+    n_digits = int(digits.sum())
+    # digit strings, but for fewer keys than the minimum beside at least the minimum of digit
+    # keys (ADR-0031, R1): the few other keys are none for the kind, and the fresh keys are
+    # digit strings above every digit key of the source (they cannot equal the few others)
+    if text.len() and n_digits and (n_digits == text.len()
+                                    or (few(text.len() - n_digits, policy)
+                                        and not few(n_digits, policy))):
+        top = int(text.filter(digits).cast(pl.Int64).max())  # type: ignore[arg-type]
+        return ModelSpec(kind=KIND_SEQUENCE, params={"start": _round_up(top, policy=policy)})
     rng = stream(seed, "reference", col.name, "tag")
     slug = _slug(col.name)
     for _ in range(_TAG_DRAWS):
@@ -167,7 +190,7 @@ def _rewrite(s: pl.Series, col: ColumnSchema, policy: DisclosurePolicySpec, seed
         raise ProfilingError(
             f"column {col.name!r} ({s.dtype}) cannot have the role 'reference': it needs text "
             f"or integer keys")
-    spec = _spec(s, col, seed)
+    spec = _spec(s, col, seed, policy)
     sizes = group_sizes(s)
     values = sizes.drop_nulls().cast(pl.Float64).to_numpy()
     lo, hi = (None, None)

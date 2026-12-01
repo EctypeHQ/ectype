@@ -81,7 +81,10 @@ granularity target, ADR-0007), the others are coarsened to the policy's signific
 each stored share is a count of at least ``min_category_support`` rows out of all rows of the
 column, like a category frequency. The kernel is computed from that profile and from rows
 drawn from the model, never from source rows. Nothing else about the rows is kept; the rates in
-the diagnostics are coarsened.
+the diagnostics are coarsened. Under a minimum ``m`` above 1 the ``m - 1`` most extreme values
+on each side enter by rank only and abstain (ADR-0031): the tests, the profile and the
+recorded statistics read the other values (``marginals.lattice_voters``), and "all rows" above
+means those.
 
 Generalisation
 --------------
@@ -101,7 +104,7 @@ import numpy as np
 import polars as pl
 from scipy import stats
 
-from ectype.fingerprint.disclosure import coarsen, resolve_policy
+from ectype.fingerprint.disclosure import coarsen, count_minimum, resolve_policy, stored_count
 from ectype.fingerprint.schema import (
     CalendarSpec,
     ColumnSchema,
@@ -110,6 +113,7 @@ from ectype.fingerprint.schema import (
     TransformSpec,
 )
 from ectype.io.values import column_to_values, values_to_column
+from ectype.models.marginals import lattice_voters
 from ectype.types import LogicalType, Role
 
 __all__ = [
@@ -217,25 +221,41 @@ def _shares(values: np.ndarray, scale: float) -> np.ndarray:
 # ---------------------------------------------------------------------------------------------
 
 
-def weekly_evidence(values: np.ndarray, scale: float = 1.0) -> dict[str, Any]:
+def _distinct_without(group_rows: np.ndarray, few: int) -> int:
+    """Distinct groups (``group_rows`` rows each) left when ``few`` rows are taken away, the
+    smallest groups first (ADR-0031: a count threshold must hold with ``m - 1`` rows taken
+    away; a group of one row costs one removal)."""
+    c = np.sort(np.asarray(group_rows, dtype=np.int64))
+    return int(c.size - np.searchsorted(np.cumsum(c), int(few), side="right"))
+
+
+def weekly_evidence(values: np.ndarray, scale: float = 1.0,
+                    rows: int | None = None, few: int = 0) -> dict[str, Any]:
     """Whether the day numbers of ``values`` have a weekly profile (see the module docstring).
 
     Returns ``detected``, the statistics (``rows``, ``weeks``, ``deviation``: the largest
     difference between a slot's share and its locally smooth expectation, ``pvalues`` of the
-    two halves, ``agreement``) and, when not detected, the ``reason``. NaN is ignored."""
+    two halves, ``agreement``) and, when not detected, the ``reason``. NaN is ignored.
+    ``rows``, when given, is the column's number of values (``values`` are then its voters,
+    ADR-0031): the row minimum is read on it, everything else on ``values``. ``few`` rows
+    (``m - 1``) taken away must leave the row minimum and :data:`MIN_WEEKS` distinct weeks
+    (the smallest weeks taken away first); ``weeks`` is the count they leave."""
     v = np.asarray(values, dtype=np.float64)
     v = v[np.isfinite(v)]
-    out: dict[str, Any] = {"detected": False, "rows": int(v.size), "weeks": 0}
+    n_rows = int(v.size) if rows is None else int(rows)
+    out: dict[str, Any] = {"detected": False, "rows": n_rows, "weeks": 0}
     if v.size == 0:
         out["reason"] = "no values"
         return out
     day = np.floor(v / scale).astype(np.int64)
     uniq, cnt = np.unique(day, return_counts=True)
     week = np.floor_divide(uniq, PERIOD)
-    out["weeks"] = int(np.unique(week).size)
-    if v.size < MIN_ROWS or out["weeks"] < MIN_WEEKS:
+    week_ids, week_of = np.unique(week, return_inverse=True)
+    out["weeks"] = _distinct_without(np.bincount(week_of.ravel(), weights=cnt,
+                                                 minlength=week_ids.size), few)
+    if n_rows - int(few) < MIN_ROWS or out["weeks"] < MIN_WEEKS:
         out["reason"] = (f"needs {MIN_ROWS} rows over {MIN_WEEKS} distinct weeks (has "
-                         f"{v.size} rows over {out['weeks']})")
+                         f"{n_rows} rows over {out['weeks']})")
         return out
     # rows observed per slot, and expected when each row is spread evenly over the seven days
     # centred on it; both over the days at least half a week inside the column's range, so
@@ -320,16 +340,24 @@ def detect_calendars(df: pl.DataFrame, columns: Sequence[ColumnSchema],
                 or col.name not in df.columns):
             continue
         values = _values(df, col.name, {col.name: col})
-        ev = weekly_evidence(values, scale)
-        rec: dict[str, Any] = {"column": col.name, "rows": ev["rows"],
-                               "weeks": int(coarsen(float(ev["weeks"]), pol))}
+        finite = values[np.isfinite(values)]
+        # the m - 1 most extreme values on each side enter by rank only and abstain from
+        # every calendar property: the tests, the profile and what is recorded (ADR-0031)
+        voters = lattice_voters(finite, pol)
+        ev = weekly_evidence(voters, scale, rows=int(finite.size),
+                             few=count_minimum(pol) - 1)
+        # what is recorded counts rows and weeks as stored counts (ADR-0031): none below the
+        # minimum, a multiple of it otherwise; the thresholds were read on the exact numbers
+        rec: dict[str, Any] = {"column": col.name,
+                               "rows": stored_count(ev["rows"], df.height, pol),
+                               "weeks": stored_count(ev["weeks"], df.height, pol)}
         if "deviation" in ev:
             rec["deviation"] = coarsen(float(ev["deviation"]), pol)
         if "agreement" in ev:
             rec["agreement"] = coarsen(float(ev["agreement"]), pol)
             rec["pvalues"] = [coarsen(float(p), pol) for p in ev["pvalues"]]
         if ev["detected"]:
-            found[col.name] = _profile(values, scale, pol)
+            found[col.name] = _profile(voters, scale, pol)
             diag["applied"].append(rec)
         elif ev.get("deviation", 0.0) >= MIN_DEVIATION:
             diag["not_selected"].append({**rec, "reason": ev["reason"]})

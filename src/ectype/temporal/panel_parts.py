@@ -12,7 +12,11 @@ the panel model is fitted, and the robust summaries the model stores.
 * :func:`shrunk_effects`: entity levels (and optionally slopes) summarised by empirical Bayes
   (DerSimonian-Laird), so short histories cannot widen the stored distribution.
 * :func:`lifetime_summary`: lifetimes as shares of complete, late-starting and early-ending
-  entities, each category stored only when it has ``min_category_support`` entities.
+  entities, each category stored only when it has ``min_category_support`` entities, as a
+  stored share.
+* :func:`few_in_panel`, :func:`panel_window`, :func:`entity_rank_only`,
+  :func:`rows_rank_only`: the rule of ADR-0031 on a panel: fewer than the policy's minimum of
+  rows, periods or entities decide nothing that is stored or generated.
 """
 
 from __future__ import annotations
@@ -23,8 +27,19 @@ from typing import Any
 
 import numpy as np
 
-from ectype.fingerprint.disclosure import clip_bounds, coarsen, coarsen_array, quantile_levels
+from ectype.fingerprint.disclosure import (
+    clip_bounds,
+    coarsen,
+    coarsen_array,
+    count_minimum,
+    few,
+    quantile_levels,
+    rank_only,
+    stored_count,
+    stored_share,
+)
 from ectype.fingerprint.schema import DisclosurePolicySpec
+from ectype.temporal._counting import entities_counted
 
 #: a state column: at most this many distinct whole values ...
 STATE_MAX_VALUES = 12
@@ -109,6 +124,54 @@ def discrete_state(v: np.ndarray, whole: bool,
                      sum(pooled) if sum(pooled) >= m else None)
 
 
+def discrete_state_by_rule(v: np.ndarray, whole: bool, policy: DisclosurePolicySpec,
+                           owners: np.ndarray | None = None,
+                           total: int | None = None) -> StateSpec | None:
+    """A :class:`StateSpec` when ``v`` (all observed values) is a whole-number column with at
+    most ``STATE_MAX_VALUES`` values held by the policy's count minimum of rows, one of them
+    on ``STATE_DOMINANT_SHARE`` of the rows, and other values on at least the minimum of rows
+    (of entities, with ``owners``); else ``None`` (a column whose other values are few is a
+    constant). A value held by fewer
+    rows than the minimum, or (with ``owners``, the entity of each value) by rows of fewer
+    entities, decides nothing (ADR-0031): it does not count towards the number of values, is
+    pooled away and is not generated. What is stored of the pooled values follows the
+    stored-count rule: their rows only when they hold at least the minimum (else none, and no
+    count of them either), their number as a stored count; the kept values' shares are stored
+    counts over ``total`` (the stored count of the rows, when given)."""
+    v = np.asarray(v, dtype=np.float64)
+    keep_obs = np.isfinite(v)
+    v = v[keep_obs]
+    own = None if owners is None else np.asarray(owners)[keep_obs]
+    if not whole or v.size == 0:
+        return None
+    vals, inv, counts = np.unique(v, return_inverse=True, return_counts=True)
+    held = counts >= count_minimum(policy)
+    if own is not None:
+        n_own = np.array([np.unique(own[inv == i]).size for i in range(vals.size)])
+        held &= ~np.array([few(int(c), policy) for c in n_own])
+    if int(held.sum()) > STATE_MAX_VALUES or vals.size < 2:
+        return None
+    top = int(np.argmax(counts))
+    if counts[top] / v.size < STATE_DOMINANT_SHARE:
+        return None
+    other = inv != top
+    if few(int(other.sum()), policy) or (
+            own is not None and few(int(np.unique(own[other]).size), policy)):
+        # the other values together are few: the column is a constant (ADR-0031)
+        return None
+    n = int(v.size)
+    keep = [(float(x), int(c)) for i, (x, c) in enumerate(zip(vals, counts, strict=True))
+            if i != top and held[i]]
+    pooled = [int(c) for i, c in enumerate(counts) if i != top and not held[i]]
+    rows = stored_count(sum(pooled), n, policy)
+    return StateSpec(float(vals[top]), [x for x, _ in keep],
+                     [stored_share(c, n, policy) if total is None
+                      else coarsen(stored_count(c, n, policy) / max(total, 1), policy)
+                      for _, c in keep],
+                     stored_count(len(pooled), n, policy) if rows else 0,
+                     rows if rows else None)
+
+
 def outage_mask(y: np.ndarray, unit: float) -> tuple[np.ndarray, dict[str, Any]]:
     """Rows of ``y`` (entities x time, NaN = missing) that are outages: values at most
     ``OUTAGE_LEVEL_SHARE`` of the entity's median positive value, on entities whose median is
@@ -138,16 +201,19 @@ def outage_mask(y: np.ndarray, unit: float) -> tuple[np.ndarray, dict[str, Any]]
 
 
 def exposure_rows(y: np.ndarray, state: np.ndarray, spec: StateSpec,
-                  excluded: np.ndarray) -> np.ndarray | None:
+                  excluded: np.ndarray,
+                  policy: DisclosurePolicySpec | None = None) -> np.ndarray | None:
     """The rows where the state column is below its dominant value, when the series ``y``
     is proportionally lower there (median of ``(y / entity median) / (state / dominant)``
     between 0.75 and 1.33 on at least 5 rows, and the rows at least 10% below their entity's
-    median): a partial period. ``None`` when that relationship is not seen."""
+    median): a partial period. ``None`` when that relationship is not seen, and (with a
+    ``policy``) when fewer rows than the policy's count minimum, or rows of fewer entities, are
+    such rows (ADR-0031)."""
     if spec.dominant <= 0:
         return None
     ok = np.isfinite(y) & np.isfinite(state) & ~excluded
     part = ok & (state < spec.dominant) & (state > 0)
-    if part.sum() < 5:
+    if part.sum() < 5 or (policy is not None and few_in_panel(part, policy)):
         return None
     full = np.where(ok & (state == spec.dominant), y, np.nan)
     with np.errstate(all="ignore"):
@@ -188,7 +254,11 @@ def choose_scale(x: np.ndarray, whole: bool,
     ev: dict[str, Any] = {}
     if v.size < 20:
         return "identity", 0.0, {"reason": "too few values"}
-    neg = float(np.mean(v < 0))
+    # fewer rows than the policy's minimum (or rows of fewer entities) below zero, or at or
+    # below it, are none (ADR-0031): they decide neither the sign nor the offset
+    few_neg = few_in_panel(np.isfinite(x) & (x < 0), policy)
+    few_zero = few_in_panel(np.isfinite(x) & (x <= 0), policy)
+    neg = 0.0 if few_neg else float(np.mean(v < 0))
     if neg > MAX_NEGATIVE_SHARE:
         return "identity", 0.0, {"reason": "changes sign",
                                  "negative_share": coarsen(neg, policy)}
@@ -196,7 +266,7 @@ def choose_scale(x: np.ndarray, whole: bool,
     if pos.size < 20:
         return "identity", 0.0, {"reason": "too few positive values"}
     offset = 0.0
-    if float(v.min()) <= 0:
+    if float(v.min()) <= 0 and not few_zero:
         offset = 1.0 if whole else float(clip_bounds(pos, policy)[0])
     v = v[v + offset > 0]
     means, sds = [], []
@@ -283,23 +353,77 @@ def guard_bounds(v: np.ndarray, policy: DisclosurePolicySpec,
     return coarsen(a, policy), coarsen(b, policy)
 
 
+#: bins of a lifetime fraction (start or length, on [0, 1]) in which the entities with fewer
+#: rows than the policy's minimum are counted together (ADR-0031, rows counted)
+LIFETIME_BINS = 10
+
+
+def counted_entities(prop: np.ndarray, own: np.ndarray, n_total: int,
+                     policy: DisclosurePolicySpec) -> int:
+    """The number of entities with a property (``prop``), counted as ADR-0031 counts them with
+    rows counted: an entity with the policy's minimum of rows or more (``own``) one by one;
+    the others never one by one but as one group, by the stored-count rule on their number
+    against ``n_total`` (the number of entities, stated as known): none when fewer than the
+    minimum of them have it, a multiple of the minimum otherwise. What is stored of the
+    count keeps the form 0.3.0 gave it (as it is, or guarded by a stored count), over the
+    counted entities."""
+    p, o = np.asarray(prop, dtype=bool), np.asarray(own, dtype=bool)
+    return int(np.sum(p & o)) + stored_count(int(np.sum(p & ~o)), n_total, policy)
+
+
+def counted_sample(x: np.ndarray, own: np.ndarray, n_total: int,
+                   policy: DisclosurePolicySpec, bins: int = LIFETIME_BINS) -> np.ndarray:
+    """The values of a lifetime fraction (``x`` on [0, 1], one per entity) as the counted
+    entities give them: those of entities with the minimum of rows or more (``own``) as they
+    are; the others bin by bin (``bins`` equal bins of [0, 1]), where the short entities of a
+    bin count only when at least the minimum of them are in it, then as the stored count of
+    their number (a multiple of the minimum), each at a quantile of their values in the bin
+    (their own values when the count is theirs). Quantiles taken at ``quantile_levels`` of
+    the sample's size have the minimum of counted entities beyond each end (the fourth
+    form)."""
+    v = np.asarray(x, dtype=np.float64)
+    o = np.asarray(own, dtype=bool)
+    parts = [v[o]]
+    short = v[~o]
+    if short.size:
+        b = np.clip(np.floor(np.clip(short, 0.0, 1.0) * bins), 0, bins - 1).astype(np.int64)
+        for i in range(bins):
+            vb = np.sort(short[b == i])
+            c = stored_count(int(vb.size), n_total, policy)
+            if c == 0:
+                continue
+            parts.append(vb if c == vb.size else np.quantile(vb, (np.arange(c) + 0.5) / c))
+    return np.concatenate(parts)
+
+
 def lifetime_summary(first: np.ndarray, last: np.ndarray, n_steps: int,
-                     policy: DisclosurePolicySpec) -> dict[str, Any]:
+                     policy: DisclosurePolicySpec,
+                     own: np.ndarray | None = None) -> dict[str, Any]:
     """Lifetimes as two shares: entities that start after the window's first period
     (``late``) and entities that end before its last (``early``), each stored only when it
     counts at least ``min_category_support`` entities (else 0). Among late starters (early
     enders) the start fraction (the length fraction of the remaining window) is stored as
     quantiles at ``quantile_levels(count, policy)`` when there are at least
     ``3 * min_category_support`` of them; otherwise it is drawn uniformly (an assumption,
-    recorded). Generation draws the two flags independently."""
+    recorded). Generation draws the two flags independently.
+
+    With ``own`` (ADR-0031, rows counted: whether each entity has the policy's minimum of
+    rows) the entities are counted as :func:`counted_entities` counts them (those with the
+    minimum of rows one by one, the others as one group by the stored-count rule) and the
+    forms are 0.3.0's over the counted entities: a share is stored as it is when at least
+    ``min_category_support`` counted entities have it (else 0), quantiles over
+    :func:`counted_sample` of the start (length) fractions when it has ``3 *
+    min_category_support`` values."""
+    if own is not None:
+        return _lifetime_summary_counted(first, last, n_steps, policy, own)
     m = max(1, policy.min_category_support)
     n = first.size
     late = first > 0
     early = last < n_steps - 1
     shares = {}
     for k, sel in (("late", late), ("early", early)):
-        c = int(sel.sum())
-        shares[k] = coarsen(c / n, policy) if c >= m else 0.0
+        # a stored share (ADR-0031): none below the minimum, a multiple of it otherwise
+        shares[k] = stored_share(int(sel.sum()), n, policy)
     out: dict[str, Any] = {"shares": shares}
     starts = first[late] / n_steps
     if starts.size >= 3 * m:
@@ -307,6 +431,34 @@ def lifetime_summary(first: np.ndarray, last: np.ndarray, n_steps: int,
         out["start_levels"] = lev
         out["start_q"] = coarsen_array(np.quantile(starts, lev), policy)
     lengths = (last - first + 1)[early] / np.maximum(1, n_steps - first[early])
+    if lengths.size >= 3 * m:
+        lev = quantile_levels(int(lengths.size), policy)
+        out["length_levels"] = lev
+        out["length_q"] = coarsen_array(np.quantile(lengths, lev), policy)
+    return out
+
+
+def _lifetime_summary_counted(first: np.ndarray, last: np.ndarray, n_steps: int,
+                              policy: DisclosurePolicySpec, own: np.ndarray) -> dict[str, Any]:
+    """:func:`lifetime_summary` with rows counted (ADR-0031, panel stage, third round)."""
+    m = max(1, policy.min_category_support)
+    n = int(first.size)
+    o = np.asarray(own, dtype=bool)
+    late = first > 0
+    early = last < n_steps - 1
+    counted = counted_entities(np.ones(n, dtype=bool), o, n, policy)
+    shares = {}
+    for k, sel in (("late", late), ("early", early)):
+        c = min(counted_entities(sel, o, n, policy), counted)
+        shares[k] = coarsen(c / counted, policy) if c >= m else 0.0
+    out: dict[str, Any] = {"shares": shares}
+    starts = counted_sample(first[late] / n_steps, o[late], n, policy)
+    if starts.size >= 3 * m:
+        lev = quantile_levels(int(starts.size), policy)
+        out["start_levels"] = lev
+        out["start_q"] = coarsen_array(np.quantile(starts, lev), policy)
+    lengths = counted_sample((last - first + 1)[early] / np.maximum(1, n_steps - first[early]),
+                             o[early], n, policy)
     if lengths.size >= 3 * m:
         lev = quantile_levels(int(lengths.size), policy)
         out["length_levels"] = lev
@@ -339,20 +491,28 @@ def is_finite_number(x: Any) -> bool:
         return False
 
 
-__all__ = ["DEVIATION_WIDEN", "MAX_NEGATIVE_SHARE", "hard_bounds", "EFFECT_TRUNCATION", "MIN_LEVEL_HISTORY", "NOISE_SCALE_MIN_SD", "MIN_TREND_HISTORY", "StateSpec",
+__all__ = ["DEVIATION_WIDEN", "LIFETIME_BINS", "MAX_NEGATIVE_SHARE", "counted_entities",
+           "counted_sample", "discrete_state_by_rule",
+           "entity_rank_only", "few_in_panel",
+           "panel_window", "rows_rank_only", "rows_window", "hard_bounds", "EFFECT_TRUNCATION", "MIN_LEVEL_HISTORY", "NOISE_SCALE_MIN_SD", "MIN_TREND_HISTORY", "StateSpec",
            "choose_scale", "discrete_state", "dl_tau2", "exposure_rows", "guard_bounds",
            "is_whole", "lifetime_summary", "mean_sampling_var", "outage_mask", "shrunk_effects"]
 
 
 def hard_bounds(v: np.ndarray, lo: float | None, hi: float | None,
-                policy: DisclosurePolicySpec) -> tuple[float | None, float | None]:
+                policy: DisclosurePolicySpec,
+                owners: np.ndarray | None = None) -> tuple[float | None, float | None]:
     """The stored bounds that are limits of the column, not tail quantiles: a bound held by
     at least ``min_category_support`` rows with no row beyond it, such as 100 for a
     percentage, 23 for an hour of the day or 24 for an hourly count (the bound is then the
     column's extreme, held by as many rows as a category label needs, ADR-0007). A count
     whose 99.5% point is tied with rows above it is not bounded. Generated values are
-    clipped to these bounds."""
-    v = v[np.isfinite(v)]
+    clipped to these bounds. With ``owners`` (the entity of each value, ADR-0031) the rows at
+    the bound must also be rows of at least the minimum of entities, and fewer rows beyond it
+    than the minimum are none."""
+    fin = np.isfinite(v)
+    own = None if owners is None else np.asarray(owners)[fin]
+    v = v[fin]
     m = max(1, policy.min_category_support)
     out: list[float | None] = [None, None]
     if not v.size:
@@ -362,6 +522,141 @@ def hard_bounds(v: np.ndarray, lo: float | None, hi: float | None,
             continue
         at = np.abs(v - b) <= 1e-9
         beyond = v < b - 1e-9 if i == 0 else v > b + 1e-9
-        if int(at.sum()) >= m and not beyond.any():
+        if own is not None and few(int(np.unique(own[at]).size), policy):
+            continue
+        # fewer rows beyond the bound than the minimum are none (ADR-0031)
+        if int(at.sum()) >= m and few(int(beyond.sum()), policy):
             out[i] = float(b)
     return out[0], out[1]
+
+
+# ---------------------------------------------------------------------------------------------
+# ADR-0031 on a panel: fewer than the minimum of rows, periods or entities decide nothing
+# ---------------------------------------------------------------------------------------------
+
+
+def few_in_panel(mask: np.ndarray, policy: DisclosurePolicySpec | None) -> bool:
+    """Whether the rows where ``mask`` (entities x time) is true are few (ADR-0031, third
+    form): fewer than the policy's count minimum of rows; with entities counted
+    (``_counting``), also rows of fewer entities than it. Without a policy, or under a
+    minimum of 1, only no row is few."""
+    mask = np.asarray(mask, dtype=bool)
+    if mask.ndim < 2 or not entities_counted():
+        return few(int(mask.sum()), policy)
+    return few(int(mask.sum()), policy) or few(int(mask.any(axis=1).sum()), policy)
+
+
+def rows_window(steps: np.ndarray, policy: DisclosurePolicySpec) -> tuple[int, int] | None:
+    """The window of a panel with rows counted (ADR-0031): from the period of the policy's
+    ``m``-th earliest row (cell) to the period of the ``m``-th latest, so that fewer rows than
+    the minimum set neither end (an end moves by rank, not by how far out a row lies);
+    ``None`` when the panel has fewer than ``2 m`` rows. Under a minimum of 1 the whole span."""
+    m = count_minimum(policy)
+    s = np.sort(np.asarray(steps, dtype=np.int64))
+    if s.size < 2 * m:
+        return None
+    return int(s[m - 1]), int(s[s.size - m])
+
+
+def panel_window(first: np.ndarray, last: np.ndarray, n_steps: int,
+                 policy: DisclosurePolicySpec) -> tuple[int, int] | None:
+    """The window of a panel (ADR-0031): from the first to the last period in which at least
+    the policy's count minimum of entities are alive (between their first and last observed
+    period); ``None`` when no period has that many. Under a minimum of 1 the whole span."""
+    m = count_minimum(policy)
+    alive = np.zeros(n_steps + 1, dtype=np.int64)
+    np.add.at(alive, first, 1)
+    np.add.at(alive, last + 1, -1)
+    ok = np.flatnonzero(np.cumsum(alive)[:n_steps] >= m)
+    if not ok.size:
+        return None
+    return int(ok[0]), int(ok[-1])
+
+
+def entity_rank_only(y: np.ndarray, signed: bool, policy: DisclosurePolicySpec,
+                     decimals: int | None = None) -> np.ndarray:
+    """``y`` (entities x time, NaN = missing) with each entity's level and spread entering by
+    rank only (ADR-0031, fourth form, over entities). An entity's level is the median of its
+    values and its spread the median absolute deviation from it, on the log scale for a
+    non-negative column (``signed`` false: its positive values) and on the column's own scale
+    otherwise. The ``m - 1`` entities with the highest (lowest) level are brought to the
+    ``m``-th highest (lowest), likewise their spread, by moving and scaling their values; so
+    an entity far from the others gives the same panel as one at the most extreme level the
+    others hold. Values that change are rounded to ``decimals`` (the column's). Under a
+    minimum of 1 ``y`` is returned as it is."""
+    if count_minimum(policy) <= 1:
+        return y
+    y = np.asarray(y, dtype=np.float64)
+    use = np.isfinite(y) if signed else np.isfinite(y) & (y > 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z = np.where(use, y if signed else np.log(np.where(use, y, 1.0)), np.nan)
+    has = use.any(axis=1)
+    if not has.any():
+        return y
+    loc = np.full(y.shape[0], np.nan)
+    spread = np.full(y.shape[0], np.nan)
+    # on a column's own scale with known decimals, deviations from the level are taken on the
+    # column's grid, so that an entity moved far out (a shift of 1e12) and the same entity
+    # moved to the most extreme level the others hold read the same deviations
+    places = None if decimals is None else int(decimals) + 1
+    grid = signed and places is not None
+    for i in np.flatnonzero(has):
+        zi = z[i][use[i]]
+        loc[i] = float(np.median(zi))
+        dev = np.abs(zi - loc[i])
+        spread[i] = float(np.median(np.round(dev, places) if grid and places else dev))
+    loc2 = loc.copy()
+    loc2[has] = rank_only(loc[has], policy)
+    sp = has & (spread > 0) & (use.sum(axis=1) >= 3)
+    fac = np.ones(y.shape[0])
+    if sp.any():
+        ls = np.log(spread[sp])
+        fac[sp] = np.exp(rank_only(ls, policy) - ls)
+    out = y.copy()
+    for i in np.flatnonzero(has & ((loc2 != loc) | (fac != 1.0))):
+        dev = z[i] - loc[i]
+        if grid and places:
+            dev = np.round(dev, places)
+        zi = loc2[i] + dev * fac[i]
+        vi = zi if signed else np.exp(zi)
+        if decimals is not None:
+            vi = np.round(vi, int(decimals))
+        out[i] = np.where(use[i], vi, y[i])
+    return out
+
+
+def rows_rank_only(y: np.ndarray, policy: DisclosurePolicySpec) -> np.ndarray:
+    """``y`` with its ``m - 1`` most extreme values on each side, pooled over all rows,
+    entering by rank only (``disclosure.rank_only``); missing values stay missing."""
+    out = np.asarray(y, dtype=np.float64).copy()
+    ok = np.isfinite(out)
+    if ok.any() and count_minimum(policy) > 1:
+        out[ok] = rank_only(out[ok], policy)
+    return out
+
+
+def entity_clip_bounds(y: np.ndarray, policy: DisclosurePolicySpec) -> tuple[float, float]:
+    """Clip bounds of the values of ``y`` (entities x time) with at least the policy's count
+    minimum of rows and of entities beyond each (ADR-0031, third form over entities): the
+    rows' clip bounds, brought in to the ``m``-th smallest entity minimum and the ``m``-th
+    largest entity maximum, so that fewer entities than the minimum set neither."""
+    lo, hi = clip_bounds(y[np.isfinite(y)], policy)
+    m = count_minimum(policy)
+    ok = np.isfinite(y).any(axis=1)
+    if m <= 1 or int(ok.sum()) < m:
+        return lo, hi
+    with np.errstate(all="ignore"):
+        mins = np.sort(np.nanmin(y[ok], axis=1))
+        maxs = np.sort(np.nanmax(y[ok], axis=1))
+    lo2, hi2 = max(lo, float(mins[m - 1])), min(hi, float(maxs[maxs.size - m]))
+    if lo2 > hi2:
+        lo2 = hi2 = float(np.nanmedian(y))
+    return coarsen(lo2, policy), coarsen(hi2, policy)
+
+
+def entity_guard_bounds(y: np.ndarray, policy: DisclosurePolicySpec,
+                        widen: float = GUARD_WIDEN) -> tuple[float, float]:
+    """:func:`guard_bounds` from :func:`entity_clip_bounds` of ``y`` (entities x time)."""
+    lo, hi = entity_clip_bounds(y, policy)
+    a, b = widened(lo, hi, float(np.nanmedian(y)), widen)
+    return coarsen(a, policy), coarsen(b, policy)

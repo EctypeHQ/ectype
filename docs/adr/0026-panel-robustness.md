@@ -543,7 +543,7 @@ checks it.
 - **Storing quantiles of entity levels**: on 111 entities under `standard` the quantile grid
   spans only the 9th to 91st percentile; the tails would need a parametric form anyway.
 
-## Proposed work (the brief for the next version)
+## Proposed work
 Each: mechanism, what it stores and the rule that covers it, and the metric that shows it
 works.
 **The first design question for the next version: a grid on the table model, or a better

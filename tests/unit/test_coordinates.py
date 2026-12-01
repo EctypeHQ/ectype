@@ -155,12 +155,39 @@ def test_a_declared_projected_pair():
     assert fp.manifest.model.coordinates == []
 
 
+def _pair_fitted(fp) -> list:
+    """What a fit decides and stores of its pairs, but the values of the arrays: the spec, the
+    arrays' shapes, and the diagnostics' decision and stored count of rows."""
+    diag = fp.manifest.diagnostics.get("coordinates") or {}
+    return [[(c.model_dump(exclude={"arrays"}),
+              sorted((name, np.shape(fp.arrays.get(ref))) for name, ref in c.arrays.items()))
+             for c in fp.manifest.model.coordinates],
+            [{k: d.get(k) for k in ("columns", "kind", "source", "cells", "rows")}
+             for d in diag.get("applied", [])]]
+
+
 def test_declared_pairs_are_checked():
     df = points(3000, 0)
-    bad = df.with_columns(pl.when(pl.int_range(pl.len()) == 0).then(None)
-                          .otherwise(pl.col("longitude")).alias("longitude"))
-    with pytest.raises(ProfilingError, match="one half is missing"):
-        Profiler(coordinates=[("latitude", "longitude")]).fit(bad)
+    pair = [("latitude", "longitude")]
+
+    def bad(rows: int) -> pl.DataFrame:
+        return df.with_columns(pl.when(pl.int_range(pl.len()) < rows).then(None)
+                               .otherwise(pl.col("longitude")).alias("longitude"))
+
+    # restated by the release review's decision 2 (T-A's 00af37a): m rows of
+    # one half refuse the pair under the family, the reason quoting stored counts; the one-row
+    # refusal as released under research; m - 1 such rows decide nothing under the family
+    with pytest.raises(ProfilingError, match=r"one half is missing without the other on 10 row\(s\)"):
+        Profiler(coordinates=pair).fit(bad(10))
+    with pytest.raises(ProfilingError, match=r"one half is missing without the other on 1 row"):
+        Profiler(policy="research", coordinates=pair).fit(bad(1))
+    # m - 1 rows of one half: the pair is fitted as on the table whose m - 1 rows hold neither
+    # half (against the control whose rows hold both, the number of cells follows the exact
+    # number of points: a finding of the review, for the release review's decision)
+    neither = bad(9).with_columns(pl.when(pl.int_range(pl.len()) < 9).then(None)
+                                  .otherwise(pl.col("latitude")).alias("latitude"))
+    fitted = _pair_fitted(Profiler(seed=0, coordinates=pair).fit(bad(9)))
+    assert fitted[0] and fitted == _pair_fitted(Profiler(seed=0, coordinates=pair).fit(neither))
     with pytest.raises(ProfilingError, match="not a source column"):
         Profiler(coordinates=[("latitude", "nope")]).fit(df)
     with pytest.raises(ValueError, match="structure='off'"):
@@ -173,8 +200,12 @@ def test_declared_pairs_are_checked():
 
 
 def _cells(df: pl.DataFrame, policy: str):
+    """The cells, and the points they were fitted on: fewer than the policy minimum of points
+    beyond the order statistics that keep that many at or beyond them take another point's
+    place first (ADR-0031), so the five isolated points set no part of the box."""
     p = df.select(["latitude", "longitude"]).to_numpy().astype(float)
-    return p, *C.fit_cells(p, "geographic", resolve_policy(policy), (6, 6))
+    pol = resolve_policy(policy)
+    return C._without_far_points(p, pol), *C.fit_cells(p, "geographic", pol, (6, 6))
 
 
 @pytest.mark.parametrize("policy", POLICIES)
@@ -214,8 +245,11 @@ def test_no_point_or_extreme_is_stored(policy):
     lo, hi = cells.lower[where], cells.upper[where]
     on_cut = ((p == lo) & (lo != cells.bounds[:, 0])) | ((p == hi) & (hi != cells.bounds[:, 1]))
     assert not on_cut.any()
-    # the bounding box is the range rounded outward to one digit of its extent
-    assert cells.bounds.tolist() == [[38.0, 43.0], [-7.0, -0.0]]
+    # the bounding box is the range of the points it describes rounded outward to one digit
+    # of its extent; the isolated points do not reach it (they did before ADR-0031: the box
+    # was [[38, 43], [-7, 0]])
+    assert cells.bounds.tolist() == {"research": [[38.0, 43.0], [-7.0, -0.0]]}.get(
+        policy, [[39.0, 41.0], [-5.0, -2.0]])
     # nothing at or beyond an extreme source value is stored
     assert set(cells.bounds.ravel()).isdisjoint(set(p.ravel().tolist()))
 

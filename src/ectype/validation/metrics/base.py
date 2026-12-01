@@ -28,6 +28,13 @@ class Metric(ABC):
     arity: ClassVar[Literal[1, 2, "all"]]
     #: default tolerance on ``distance`` if no noise-floor estimate is available
     default_tolerance: ClassVar[float] = 0.05
+    #: a target of the fourth form (ADR-0031): its value is a function of magnitudes, which
+    #: the fit measures on ``rank_only`` values, so the fit writes the number brought in on
+    #: each side into the target (``disclosure.RANK_ONLY_PARAM``) and a candidate is measured
+    #: the same way, at the reference's level (``targets.measured_as_reference``).
+    #: ``tests/unit/test_rank_only_candidate.py`` walks the registry: a metric whose distance
+    #: moves when a candidate's far values replace their tail control must set it.
+    rank_only: ClassVar[bool] = False
 
     @classmethod
     def applies_to(cls, columns: tuple[ColumnSchema, ...]) -> bool:

@@ -70,6 +70,10 @@ Not changed, and why: the marginals' model selection (a parametric fit of each c
 
 **Threads.** The engine's rule is that the same data, settings and seed give the same fingerprint whatever the number of threads. Polars and NumPy already use the threads they are given inside a call, and nothing in the engine combines results across threads; the changes above stay single-threaded in Python and keep every floating-point sum in its order, so they keep the rule without a new argument. Running independent predictors of a tree, or independent pairs of a screen, in threads and combining their results in a fixed order would keep it too; it was not done here (*Consequences*).
 
+*Note, 2026-12-01 (0.3.2).* Measured since: a fit can depend on the number of threads on some
+tables, each fit repeating exactly at its own count (the guide, [Concepts](../guide/03-concepts.md#the-reproducibility-contract),
+"Fitting a table twice"). The rule above is an aim that is not met on those tables.
+
 ### 3. The budget: a row limit, set by `effort`
 A fit learns its statistics from at most `row_limit` rows (`ectype.budget.ROW_LIMITS`):
 
@@ -422,4 +426,4 @@ Every run, in seconds, `a / b` in the order they were run (the "before" fits of 
 - **The estimate** is a fit to this machine's measurements, with other jobs running; it is within about a factor of two of the measured fits here, and says nothing about another machine. A table whose structure differs much from the fabricated ones (many date columns, many high-cardinality text columns) can take longer.
 - **What the sample cannot see.** A category held by a few rows of a large table is held by fewer of the sample, so more categories are pooled into `__other__` (or regenerated as stand-ins) than a fit on every row pools; a relationship that a handful of rows break is judged on the rows of the sample. The column types and identifiers see every row, so a key that repeats once in two million rows is still not taken for a unique identifier.
 - **Reading.** The time to read a file is not in the estimate and not limited. The 4.8-million-row public table could not be read by `read_table` with its default CSV schema inference at all: a product-section column is numeric in the rows polars reads to infer the schema and holds `XX` further down, and polars stops with a parse error. `ectype profile` exited 3 on it. It was converted to parquet with full-file inference for the measurements. `read_table` now reads such a column again as text (or, for whole numbers that later have decimals, as floats) and names it in one warning; on this file two code columns are read as text and the two amounts as floats, and the file is read in 1.3 s with 2 threads.
-- **Thread counts.** The fits were given 6 threads. The engine's results do not depend on that number (tested for the sample), but its times do, and were not measured at other counts.
+- **Thread counts.** The fits were given 6 threads. The engine's results do not depend on that number (tested for the sample), but its times do, and were not measured at other counts. *Note, 2026-12-01 (0.3.2):* measured since, a fit can depend on the number of threads on some tables (see the guide's reproducibility contract, "Fitting a table twice"); "do not depend" is an aim that is not met on those tables.

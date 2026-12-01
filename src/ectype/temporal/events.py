@@ -40,16 +40,21 @@ from ectype.fingerprint.core import ArrayStore
 from ectype.fingerprint.disclosure import (
     coarsen,
     coarsen_array,
+    count_minimum,
     pool_categories,
     quantile_levels,
+    rank_only,
     resolve_policy,
+    stored_partition,
 )
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec, ModelSpec
 from ectype.models.base import MarginalModel, marginal_from_spec
 from ectype.profiling.univariate import fit_marginal
 from ectype.rng import stream
+from ectype.temporal._counting import entities_counted
 from ectype.temporal.contract import TemporalRequest, TimeUnit, time_index
 from ectype.temporal.detect import DAY_US, epoch_us, is_temporal_dtype
+from ectype.temporal.panel_parts import counted_sample
 from ectype.temporal.regular import _cast_values, _iso, _parse_time
 from ectype.types import LogicalType
 
@@ -343,6 +348,10 @@ def fit_calendar(t_us: np.ndarray, lo_us: int, hi_us: int, *, hourly: bool,
         if not enabled:
             continue
         c = np.bincount(key, weights=counts, minlength=k)
+        if count_minimum(policy) > 1:
+            # the events per hour (day) as a stored partition (ADR-0031): an hour with fewer
+            # events than the minimum counts none, and decides neither profile nor test
+            c = stored_partition(c, float(c.sum()), policy)
         e = np.bincount(key, minlength=k).astype(np.float64)       # exposure in slots
         rate = counts.sum() / slots.size
         exp_c = e * rate
@@ -420,8 +429,10 @@ def transition_matrix(seqs: list[np.ndarray], k: int, marginal: np.ndarray,
     """Row-normalised transition probabilities with rare cells backed off to the marginal.
 
     Cells with fewer than ``rare_cell_min`` transitions keep no own probability: the row mass
-    they held is redistributed over them in proportion to the marginal. Rows with fewer than
-    ``rare_cell_min`` transitions in total become the marginal. Returns ``(P, counts)``.
+    they held, when it is at least ``rare_cell_min`` transitions, is redistributed over them in
+    proportion to the marginal; a smaller mass is dropped, so those cells get what they get
+    when no transition goes there (ADR-0031). Rows with fewer than ``rare_cell_min``
+    transitions in total become the marginal. Returns ``(P, counts)``.
     """
     cnt = np.zeros((k, k))
     for s in seqs:
@@ -437,7 +448,7 @@ def transition_matrix(seqs: list[np.ndarray], k: int, marginal: np.ndarray,
         keep = row >= rare_cell_min
         rest = n - row[keep].sum()
         out = np.where(keep, row, 0.0)
-        if (~keep).any() and rest > 0:
+        if (~keep).any() and rest >= rare_cell_min:
             w = np.where(~keep, marginal, 0.0)
             out = out + (rest * w / w.sum() if w.sum() > 0 else 0.0)
         p[i] = out / out.sum()
@@ -531,7 +542,11 @@ class EventModel:
         same = np.r_[False, (np.diff(t_us) == 0) & (np.diff(ent) == 0)]
         if same.any():
             pos = np.diff(t_us)[np.diff(t_us) > 0]
-            res = float(np.min(pos)) if pos.size else 1e6
+            # the spread follows the smallest positive gap; with a minimum above 1 that gap is
+            # read by rank only (ADR-0031, R5: the m-th smallest), so that fewer close pairs
+            # of events than the minimum do not set it
+            res = (float(np.min(rank_only(pos, pol) if count_minimum(pol) > 1 else pos))
+                   if pos.size else 1e6)
             t_us = t_us + np.where(same, rng_j.random(t_us.size) * min(res, 1e6) * 0.5, 0.0)
             order2 = np.lexsort((t_us, ent))
             t_us, ent, d = t_us[order2], ent[order2], d[order2]
@@ -539,15 +554,32 @@ class EventModel:
                                 cast("dt.date | dt.datetime", d[time_col].max()))
         lo_us = int(np.floor(np.min(t_us)))
         hi_us = int(np.ceil(np.max(t_us)))
+        m_cnt = count_minimum(pol)
+        by_ent = entities_counted()
+        if m_cnt > 1:
+            # the window (ADR-0031): from the policy's m-th earliest event to its m-th latest
+            # (with entities counted: from the time by which at least m entities have started
+            # to the time after which at least that many end), so that fewer than the minimum
+            # set neither end
+            i_lo, i_hi = _window_rows(t_us, ent, m_cnt, entity_col is not None and by_ent)
+            self.start = cast("dt.date | dt.datetime", d[time_col][i_lo])
+            self.end = cast("dt.date | dt.datetime", d[time_col][i_hi])
+            lo_us, hi_us = int(np.floor(t_us[i_lo])), int(np.ceil(t_us[i_hi]))
         if self.time_kind == "date":
             hi_us = int(epoch_us(pl.Series([self.end]))[0]) + DAY_US
+        hi_us = max(hi_us, lo_us + 1)
+        # the calendar is read from the events inside the window (ADR-0031: events before or
+        # after it, of fewer entities than the minimum, set neither its slots nor its test)
+        in_win = ((t_us >= lo_us) & (t_us <= hi_us) if m_cnt > 1
+                  else np.ones(t_us.size, dtype=bool))
         self.start_us, self.end_us = lo_us, hi_us
         self.n_events = int(t_us.size)
 
         # ---- calendar ------------------------------------------------------------------
         if calendar == "auto":
             self.calendar, cal_diag = fit_calendar(
-                t_us.astype(np.int64), lo_us, hi_us, hourly=self.time_kind == "datetime",
+                t_us[in_win].astype(np.int64), lo_us, hi_us,
+                hourly=self.time_kind == "datetime",
                 policy=pol, time_zone=self.time_zone)
         else:
             self.calendar, cal_diag = Calendar(), {"reason": "disabled"}
@@ -561,24 +593,48 @@ class EventModel:
         self.n_entities = n_ent
         bounds = np.searchsorted(ent, np.arange(n_ent + 1))
         seqs = [op[bounds[i]: bounds[i + 1]] for i in range(n_ent)]
+        if m_cnt > 1:
+            # the gaps between events enter by rank only (ADR-0031, fourth form)
+            seqs = _gaps_by_rank(seqs, pol)
         mult = np.ones(n_ent)
         self.log_rate_sd = 0.0
         if entity_col is not None and n_ent >= 3:
-            ok = np.array([s.size >= 3 and s[-1] > s[0] for s in seqs])
+            # (ADR-0031, rows counted: an entity with fewer events than the policy's minimum
+            # contributes no rate and no lifetime of its own; its gaps count where pooled)
+            own = np.array([s.size >= (m_cnt if m_cnt > 1 and not by_ent else 1)
+                            for s in seqs])
+            ok = np.array([s.size >= 3 and s[-1] > s[0] for s in seqs]) & own
             if ok.sum() >= 3:
                 nn = np.array([s.size - 1 for s in seqs], dtype=np.float64)
                 lr = np.array([math.log(s.size - 1) - math.log(s[-1] - s[0]) if o else 0.0
                                for s, o in zip(seqs, ok, strict=True)])
+                if m_cnt > 1 and by_ent:
+                    # each entity's rate enters by rank only (ADR-0031, over entities)
+                    lr[ok] = rank_only(lr[ok], pol)
                 c = lr[ok].mean()
                 var = float(np.var(lr[ok], ddof=1) - np.mean(1.0 / nn[ok]))
                 if var > 0.01:
-                    self.log_rate_sd = math.sqrt(var)
+                    self.log_rate_sd = (coarsen(math.sqrt(var), pol) if m_cnt > 1
+                                        else math.sqrt(var))
                     shrink = np.where(ok, var / (var + 1.0 / np.maximum(nn, 1)), 0.0)
                     mult = np.exp(shrink * (lr - c))
-            firsts = np.array([s[0] for s in seqs]) / max(window_op, 1e-12)
-            lens = np.array([s[-1] - s[0] for s in seqs]) / np.maximum(
-                window_op - np.array([s[0] for s in seqs]), 1e-12)
-            lev = quantile_levels(n_ent, pol)
+            s0 = np.array([s[0] for s in seqs])
+            if m_cnt > 1:
+                # an entity that starts before the window starts with it (ADR-0031)
+                s0 = np.maximum(s0, 0.0)
+            firsts = s0 / max(window_op, 1e-12)
+            lens = np.array([s[-1] for s in seqs]) - s0
+            lens = lens / np.maximum(window_op - s0, 1e-12)
+            if m_cnt > 1 and not by_ent:
+                # (ADR-0031, rows counted) an entity with the minimum of events counts one by
+                # one, the others bin by bin as a stored count (``counted_sample``)
+                firsts = counted_sample(np.clip(firsts, 0, 1), own, n_ent, pol)
+                lens = counted_sample(np.clip(lens, 0, 1), own, n_ent, pol)
+            else:
+                firsts, lens = firsts[own], lens[own]
+            if not (firsts.size and lens.size):
+                firsts, lens = np.zeros(1), np.ones(1)
+            lev = quantile_levels(int(min(firsts.size, lens.size)), pol)
             self.lifetime_levels = lev
             self.start_q = coarsen_array(np.quantile(np.clip(firsts, 0, 1), lev), pol)
             self.length_q = coarsen_array(np.quantile(np.clip(lens, 0, 1), lev), pol)
@@ -904,6 +960,45 @@ class EventModel:
 # ---------------------------------------------------------------------------------------------
 
 
+def _window_rows(t_us: np.ndarray, ent: np.ndarray, m: int,
+                 by_entity: bool) -> tuple[int, int]:
+    """Rows of the window's first and last time (ADR-0031): the ``m``-th earliest first event
+    of an entity and the ``m``-th latest last event (with ``by_entity``; else the ``m``-th
+    earliest and latest event), held within the middle when there are fewer."""
+    if by_entity:
+        cuts = np.flatnonzero(np.r_[True, np.diff(ent) != 0])
+        lasts = np.r_[cuts[1:] - 1, ent.size - 1]
+        firsts = cuts
+    else:
+        firsts = lasts = np.arange(t_us.size)
+    fo = firsts[np.argsort(t_us[firsts], kind="stable")]
+    lo_ = lasts[np.argsort(t_us[lasts], kind="stable")]
+    i = min(m - 1, (fo.size - 1) // 2)
+    j = max(lo_.size - m, (lo_.size - 1) // 2)
+    a, b = int(fo[i]), int(lo_[j])
+    return (a, b) if t_us[a] < t_us[b] else (int(fo[0]), int(lo_[-1]))
+
+
+def _gaps_by_rank(seqs: list[np.ndarray], policy: DisclosurePolicySpec) -> list[np.ndarray]:
+    """The sequences rebuilt with the gaps through ``rank_only``, around their middle event
+    (so that a far first or last event is brought in towards the others)."""
+    g = [np.diff(s) for s in seqs]
+    allg = np.concatenate([x for x in g if x.size]) if any(x.size for x in g) else np.zeros(0)
+    if not allg.size:
+        return seqs
+    ranked = rank_only(allg, policy)
+    out, pos = [], 0
+    for s, x in zip(seqs, g, strict=True):
+        if x.size:
+            c = np.r_[0.0, np.cumsum(ranked[pos: pos + x.size])]
+            a = (s.size - 1) // 2
+            out.append(s[a] + (c - c[a]))
+            pos += x.size
+        else:
+            out.append(s)
+    return out
+
+
 def _is_categorical(dtype: pl.DataType) -> bool:
     return dtype in (pl.String, pl.Categorical, pl.Boolean) or isinstance(dtype, pl.Enum)
 
@@ -918,10 +1013,14 @@ def _fit_categorical(s: pl.Series, bounds: np.ndarray, pol: DisclosurePolicySpec
     labels, counts, _ = pool_categories(vc[lab.name].to_numpy().astype(str),
                                         vc["__n__"].to_numpy(), pol)
     index = {str(v): i for i, v in enumerate(labels.tolist())}
-    other = index.get("__other__", -1)
+    # a pool too small to be stored has no "__other__" (ADR-0031): its events count as the
+    # most frequent label (labels are ordered by count)
+    other = index.get("__other__", 0)
     codes = np.array([index.get(x, other) for x in lab.to_list()], dtype=np.int64)
     k = labels.size
     raw = np.bincount(codes, minlength=k).astype(np.float64)
+    # the label counts as a partition of the events (ADR-0031)
+    raw = stored_partition(raw, raw.sum(), pol)
     marginal = raw / raw.sum()
     seqs = [codes[bounds[i]: bounds[i + 1]] for i in range(bounds.size - 1)]
     p, _ = transition_matrix(seqs, k, marginal, pol.rare_cell_min)

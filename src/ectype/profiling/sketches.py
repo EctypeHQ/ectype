@@ -2,7 +2,7 @@
 
 Every sketch here has bounded memory, an ``update(array)`` that consumes one batch at a time,
 and a ``merge(other)`` that combines two sketches built over disjoint parts of the data (in any
-order, e.g. one per file, partition or worker). Together they let the coordinator profile a
+order, e.g. one per file, partition or worker). Together they let a caller profile a
 source that does not fit in RAM:
 
 * :class:`QuantileSketch` - a KLL sketch (Karnin, Lang & Liberty 2016) in numpy. Rank error is
@@ -23,7 +23,7 @@ registered ``"empirical"`` marginal, with exactly the levels, arrays and params 
 Larger-than-RAM sources
 -----------------------
 Memory use is ``O(batch_size * n_columns)`` for the batch in flight plus a few KB to a few
-hundred KB per column for the sketches; it does not grow with the number of rows. A coordinator
+hundred KB per column for the sketches; it does not grow with the number of rows. A caller
 can therefore (1) call ``stream_profile`` on the full source to get exact row/null counts,
 moments, distinct counts, top-k categories and quantile grids; (2) build ``empirical``
 marginals with :func:`empirical_spec_from_sketch`; and (3) fit the dependence structure

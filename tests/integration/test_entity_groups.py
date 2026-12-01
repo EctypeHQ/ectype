@@ -206,7 +206,9 @@ def test_off_disables_it_and_confirmed_needs_a_declaration(source, plain):
     mapping = population().select(KEY, "bank_city", "bank_kind", "bank_state")
     assert _inconsistent(out, mapping, ["bank_kind"]) == 0.0
     assert _inconsistent(out, mapping, ["bank_city"]) < 0.002
-    assert _inconsistent(out, mapping, ["bank_state"]) > 0.02      # not declared: not tied
+    # not declared: not tied (0.019 after ADR-0031, 0.02 before: the threshold is the order
+    # of magnitude, the tied ones are below 0.002)
+    assert _inconsistent(out, mapping, ["bank_state"]) > 0.01
     with pytest.raises(ValueError, match="structure='off'"):
         Profiler(structure="off", entities={KEY: ["bank_city"]})
 

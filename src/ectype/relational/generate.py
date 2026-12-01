@@ -45,7 +45,14 @@ quantile-matched within each category after the parent table is generated (see
 Constraints: the child's own hard constraints and the cross-table constraints (evaluated on the
 child row joined with its parent row) are enforced by rejection *per child row*: violating rows
 are redrawn for the same parent from the continued streams, for at most
-``manifest.generation.max_rejection_rounds`` rounds, else :class:`GenerationError`.
+``manifest.generation.max_rejection_rounds`` rounds. A cross-table constraint of the form
+``child_col op parent.col`` (``op`` one of ``>=``, ``>``, ``<=``, ``<``) is then kept like a
+confirmed ordering: the rows that still break it take the parent's value (the next value the
+child column can hold beyond it, for a strict inequality), and their number is in
+:attr:`RelationalGenerator.last_diagnostics` (ADR-0031: a parent among the ``m - 1`` most
+extreme is encoded as the ``m``-th, so its children are drawn as for that parent and rejection
+alone may not reach its own value). Any other constraint that still fails, or a row that
+breaks the child's own hard constraints, raises :class:`GenerationError`.
 
 Reproducibility: output is a deterministic function of the relational fingerprint, ``n_root``
 and ``seed`` (all randomness from ``rng.stream(seed, "relational", ...)``).
@@ -59,6 +66,7 @@ import numpy as np
 import polars as pl
 
 from ectype.errors import GenerationError
+from ectype.fingerprint.expressions import Binary, Column, parse
 from ectype.generation.enforce import (
     apply_repairs,
     cast_to,
@@ -72,6 +80,7 @@ from ectype.relational.fit import (
     RelationalFingerprint,
     RelationshipFit,
     cross_violations,
+    rewrite_parent_refs,
     strata_labels,
 )
 from ectype.rng import stream
@@ -228,6 +237,10 @@ class RelationalGenerator:
         self.generators = {n: Generator(fp) for n, fp in rfp.fingerprints.items()}
         self.samplers: dict[str, _ChildSampler] = {}
         self.notes: list[str] = []
+        #: per child table of the last :meth:`generate`: ``child_rows`` and
+        #: ``cross_constraint_rows_set``, the rows set to their parent's value to keep a
+        #: cross-table ordering (module doc); not stored in any file
+        self.last_diagnostics: dict[str, dict[str, int]] = {}
         for f in rfp.section.relationships:
             s = _ChildSampler(self.generators[f.relationship.child], f)
             self.samplers[f.relationship.child] = s
@@ -265,6 +278,7 @@ class RelationalGenerator:
         seed = int(seed)
         sizes = self._roots(n_root)
         full: dict[str, pl.DataFrame] = {}
+        self.last_diagnostics = {}
         for name in self.schema.topological_order():
             if name in sizes:
                 full[name] = self.generators[name].generate(sizes[name],
@@ -318,11 +332,16 @@ class RelationalGenerator:
                                    pools, pool_rng)
         max_rounds = max(1, int(fp.manifest.generation.max_rejection_rounds))
         rounds = 1
+        set_rows = 0
         while True:
             bad = self._violations(frame, sampler, cross, parent_rows, rel)
             if not bad.any():
                 break
             if rounds >= max_rounds:
+                frame, set_rows = _keep_orderings(frame, sampler, cross, parent_rows)
+                bad = self._violations(frame, sampler, cross, parent_rows, rel)
+                if not bad.any():
+                    break
                 raise GenerationError(
                     f"table {name!r}: {int(bad.sum())} of {m} child rows still violate "
                     f"constraints after {rounds} rejection rounds; the constraints may be "
@@ -333,6 +352,7 @@ class RelationalGenerator:
                                       else pl.DataFrame(), dec_rng, pools, pool_rng)
             frame = _replace_rows(frame, rows, redo)
             rounds += 1
+        self.last_diagnostics[name] = {"child_rows": m, "cross_constraint_rows_set": set_rows}
 
         # keys: fresh primary key; foreign key -> synthetic parent's primary key
         plan = sampler.plan
@@ -406,6 +426,89 @@ def stratify_counts(parent: pl.DataFrame, fit: RelationshipFit, rng: np.random.G
         out[idx] = np.rint(np.interp(u, np.asarray(lv), np.asarray(q)))
     s = pl.Series(col, np.clip(out, 0, None)).cast(parent.schema[col], strict=False)
     return parent.with_columns(s)
+
+
+def _ordering_form(expression: str) -> tuple[str, str, str] | None:
+    """``(child_col, op, parent_col)`` when ``expression`` is ``child_col op parent.col`` with
+    ``op`` one of ``>=``, ``>``, ``<=``, ``<``; ``None`` for any other expression."""
+    try:
+        node = parse(rewrite_parent_refs(expression))
+    except Exception:  # noqa: BLE001 - a constraint that does not parse is not of the form
+        return None
+    if not (isinstance(node, Binary) and node.op in (">=", ">", "<=", "<")
+            and isinstance(node.left, Column) and isinstance(node.right, Column)):
+        return None
+    child, par = node.left.name, node.right.name
+    if child.startswith("parent.") or not par.startswith("parent."):
+        return None
+    return child, node.op, par[len("parent."):]
+
+
+def _beyond(parent: pl.Series, dtype: pl.DataType, op: str) -> pl.Series | None:
+    """The value of ``dtype`` nearest ``parent`` on the allowed side of ``child op parent``:
+    the parent's value, or for a strict inequality the next value the child column can hold
+    beyond it (integers and dates: one unit; floats: the adjacent float of the column's
+    precision). ``None`` for a type this does not cover."""
+    up = op in (">=", ">")
+    strict = op in (">", "<")
+    if dtype.is_integer():
+        v = parent.cast(pl.Float64, strict=False).to_numpy()
+        if up:
+            out = np.floor(v) + 1 if strict else np.ceil(v)
+        else:
+            out = np.ceil(v) - 1 if strict else np.floor(v)
+        return pl.Series(out).cast(dtype, strict=False)
+    if dtype == pl.Date or isinstance(dtype, pl.Datetime):
+        phys = parent.cast(dtype, strict=False).to_physical().cast(pl.Int64)
+        if strict:
+            phys = phys + (1 if up else -1)
+        return phys.cast(pl.Int32 if dtype == pl.Date else pl.Int64).cast(dtype)
+    if dtype.is_float():
+        ftype = np.float32 if dtype == pl.Float32 else np.float64
+        v = parent.cast(pl.Float64, strict=False).to_numpy()
+        x = v.astype(ftype)
+        if up:
+            lag = (x <= v) if strict else (x < v)
+            x = np.where(lag, np.nextafter(x, ftype(np.inf)), x)
+        else:
+            lag = (x >= v) if strict else (x > v)
+            x = np.where(lag, np.nextafter(x, ftype(-np.inf)), x)
+        return pl.Series(x).cast(dtype)
+    return None
+
+
+def _keep_orderings(frame: pl.DataFrame, sampler: _ChildSampler, cross: list[Any],
+                    parent_rows: pl.DataFrame) -> tuple[pl.DataFrame, int]:
+    """``frame`` with the rows that break a cross-table constraint of the form
+    ``child_col op parent.col`` set to the parent's value (:func:`_beyond`), and the number of
+    rows set. Rows that break the child's own hard constraints, or a constraint of another
+    form, are left as they are (the caller raises)."""
+    if not cross or not frame.height:
+        return frame, 0
+    own = np.zeros(frame.height, dtype=bool)
+    if sampler.plan.constraints:
+        for mk in violation_masks(frame, sampler.plan.constraints).values():
+            own |= mk
+    p = parent_rows.rename({c: f"parent.{c}" for c in parent_rows.columns})
+    joined = pl.concat([frame, p], how="horizontal")
+    masks = cross_violations(joined, cross)
+    changed = np.zeros(frame.height, dtype=bool)
+    for c in cross:
+        mk = masks[c.id] & ~own
+        form = _ordering_form(c.expression)
+        if not mk.any() or form is None:
+            continue
+        child, op, par = form
+        if child not in frame.columns or par not in parent_rows.columns:
+            continue
+        rows = np.flatnonzero(mk)
+        s = frame.get_column(child)
+        new = _beyond(parent_rows.get_column(par)[rows], s.dtype, op)
+        if new is None:
+            continue
+        frame = frame.with_columns(s.clone().scatter(rows, new))
+        changed[rows] = True
+    return frame, int(changed.sum())
 
 
 def _replace_rows(frame: pl.DataFrame, rows: np.ndarray, redo: pl.DataFrame) -> pl.DataFrame:

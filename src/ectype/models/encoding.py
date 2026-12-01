@@ -66,10 +66,17 @@ import polars as pl
 from scipy import special, stats
 
 from ectype.fingerprint.core import ArrayStore
-from ectype.fingerprint.disclosure import coarsen
+from ectype.fingerprint.disclosure import (
+    coarsen,
+    count_minimum,
+    count_without,
+    rank_only,
+    stored_share,
+)
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec, ModelSpec
 from ectype.io.values import category_codes, column_to_values, values_to_column
 from ectype.models.base import MarginalModel
+from ectype.models.marginals import hard_bounds
 from ectype.profiling.conditional import (
     KIND_CPT_TREE,
     MAX_PARENT_LEVELS,
@@ -264,6 +271,60 @@ class AttenuationFactors(np.ndarray):
         self.moments = getattr(obj, "moments", None)
 
 
+def _kept_cells(child: np.ndarray, parent: np.ndarray, kc: int, policy: DisclosurePolicySpec,
+                name: str) -> np.ndarray:
+    """``child`` codes with the rows of a dropped remainder (``fit_cpt``: a parent level of at
+    least ``rare_cell_min`` rows whose cells below it hold fewer than ``rare_cell_min`` rows
+    together) given a kept cell of their level instead, in proportion to the kept counts (a
+    seeded stream of the column). Nothing changes where no such remainder exists."""
+    from ectype.rng import stream
+
+    rare = float(policy.rare_cell_min)
+    c = np.asarray(child, dtype=np.float64).copy()
+    p = np.asarray(parent, dtype=np.float64)
+    ok = np.isfinite(c) & np.isfinite(p)
+    if rare <= 1 or not ok.any():
+        return c
+    ci, pi = c[ok].astype(np.int64), p[ok].astype(np.int64)
+    rng = None
+    idx = np.flatnonzero(ok)
+    if count_minimum(policy) > 1:
+        # the stored partition ``fit_cpt`` forms the level's row from (ADR-0031, R6; place
+        # 10): rows of a cell or pool it withholds are encoded as rows of its kept cells, in
+        # proportion to their stored counts
+        from ectype.profiling.conditional import stored_level
+
+        for level in np.unique(pi):
+            at = pi == level
+            counts = np.bincount(ci[at], minlength=kc).astype(np.float64)
+            if count_without(int(counts.sum()), policy) < rare:
+                continue
+            kept, pool = stored_level(counts, float(ok.sum()), policy)
+            small = counts < rare
+            drop = (counts > 0) & np.where(small, pool <= 0, kept <= 0)
+            if not drop.any() or kept.sum() <= 0:
+                continue
+            rows = idx[at][drop[ci[at]]]
+            if rng is None:
+                rng = stream(0, "dropped cells", name)
+            c[rows] = rng.choice(kc, size=rows.size, p=kept / kept.sum())
+        return c
+    for level in np.unique(pi):
+        at = pi == level
+        counts = np.bincount(ci[at], minlength=kc).astype(np.float64)
+        small = counts < rare
+        pooled = counts[small].sum()
+        # (the level's own row as ``fit_cpt`` reads it: R3 on its rows, ADR-0031)
+        if count_without(int(counts.sum()), policy) < rare or pooled <= 0 or pooled >= rare:
+            continue
+        kept = np.where(small, 0.0, counts)
+        rows = idx[at][small[ci[at]]]
+        if rng is None:
+            rng = stream(0, "dropped cells", name)
+        c[rows] = rng.choice(kc, size=rows.size, p=kept / kept.sum())
+    return c
+
+
 class LatentAtoms(NamedTuple):
     """The tied values of one latent column as latent ``u``-intervals: a read-only view for
     joint models that treat ties as atoms instead of jittered scores (``models.chain``).
@@ -405,6 +466,13 @@ def order_categories_by(df: pl.DataFrame, cat_col: str, numeric_cols: list[str],
 class _Codec:
     kind: str
 
+    #: rounding to the column's step keeps within the marginal's hard bounds
+    #: (``io.values.inward``). Set by a fit under a minimum above 1 and stored as
+    #: ``params["inward"]``; an encoding without it (a file written by an earlier engine, or a
+    #: ``research`` fit) is decoded as before (ADR-0031: a file written earlier keeps the
+    #: numbers it was written with; ``research`` stays bit for bit)
+    inward: bool = False
+
     def __init__(self, col: ColumnSchema, marginal: MarginalModel) -> None:
         self.col = col
         self.marginal = marginal
@@ -430,11 +498,15 @@ class _Codec:
         raise NotImplementedError
 
     def to_series(self, v: np.ndarray) -> pl.Series:
-        return values_to_column(v, self.col)
+        return values_to_column(v, self.col,
+                                bounds=hard_bounds(self.marginal) if self.inward else None)
 
     def params(self) -> dict[str, Any]:
-        return {"column": self.col.name, "logical_type": str(self.col.logical_type),
-                "eps": EPS, "attenuation": self.factor}
+        p: dict[str, Any] = {"column": self.col.name, "logical_type": str(self.col.logical_type),
+                             "eps": EPS, "attenuation": self.factor}
+        if self.inward:
+            p["inward"] = True
+        return p
 
 
 class _PitCodec(_Codec):
@@ -457,13 +529,29 @@ class _PitCodec(_Codec):
         return lo, hi
 
 
+def snap_to_support(x: np.ndarray, support: np.ndarray) -> np.ndarray:
+    """Each value at the nearest value of a sorted finite ``support`` (ties to the lower one),
+    the value a finite-support marginal gives its rows to (``DiscreteEmpiricalMarginal``)."""
+    v = np.asarray(support, dtype=np.float64)
+    x = np.asarray(x, dtype=np.float64)
+    j = np.clip(np.searchsorted(v, x), 0, v.size - 1)
+    jl = np.maximum(j - 1, 0)
+    return np.where(np.abs(x - v[jl]) <= np.abs(v[j] - x), v[jl], v[j])
+
+
 class _RandomizedPitCodec(_PitCodec):
     kind = KIND_RANDOMIZED
+
+    #: set by ``MixedEncoder.fit`` under a minimum above 1 for a finite-support marginal: the
+    #: rows of a value it does not store are encoded at the value it gives them to (ADR-0031)
+    snap_support: np.ndarray | None = None
 
     def encode(self, v: np.ndarray, rng: np.random.Generator) -> np.ndarray:
         out = np.full(v.shape[0], np.nan)
         ok = np.isfinite(v)
         x = v[ok]
+        if self.snap_support is not None and x.size:
+            x = snap_to_support(x, self.snap_support)
         hi = np.asarray(self.marginal.cdf(x), dtype=float)
         lo = np.minimum(np.asarray(self.marginal.cdf_left(x), dtype=float), hi)
         out[ok] = _ndtri(_jitter(lo, hi, rng))
@@ -656,6 +744,33 @@ def marginal_atoms(marginal: MarginalModel) -> tuple[np.ndarray, np.ndarray] | N
     return (lo[keep], hi[keep]) if keep.any() else None
 
 
+def merge_beyond(atoms: tuple[np.ndarray, np.ndarray], marginal: MarginalModel,
+                 edges: tuple[float, float]) -> tuple[np.ndarray, np.ndarray]:
+    """The atoms ``(lower, upper)`` of a count column with those beyond its ``m``-th lowest and
+    ``m``-th highest value (``edges``) made one atom with the value at the edge (ADR-0031).
+    The latent scores see the ``m - 1`` most extreme values on each side by rank only, at the
+    ``m``-th: no row is encoded beyond it, and a joint model that stores a share per atom
+    (``models.chain``) would never generate the marginal's values there. The merged atom is
+    "the ``m``-th value or beyond"; where in it a draw lies, the marginal decides."""
+    lower, upper = (np.asarray(a, dtype=np.float64) for a in atoms)
+    if lower.size < 2:
+        return lower, upper
+    u_lo = float(np.asarray(marginal.cdf_left(np.array([float(edges[0])])), dtype=float)[0])
+    u_hi = float(np.asarray(marginal.cdf(np.array([float(edges[1])])), dtype=float)[0])
+    tol = 1e-12
+    first = int(np.searchsorted(upper, u_lo + tol, side="right"))   # first atom a row reaches
+    last = int(np.searchsorted(lower, u_hi - tol, side="left")) - 1  # last atom a row reaches
+    first = min(max(first, 0), lower.size - 1)
+    last = min(max(last, 0), lower.size - 1)
+    if last < first:
+        return lower, upper
+    lo = np.concatenate([[lower[0]], lower[first + 1:last + 1]])
+    hi = np.concatenate([upper[first:last], [upper[-1]]])
+    if last == first:
+        lo, hi = lower[:1], upper[-1:]
+    return lo, hi
+
+
 def is_tree_ordinal(col: ColumnSchema, marginal: MarginalModel) -> bool:
     """A heavily tied low-cardinality ordinal: a discrete column with a finite-support marginal
     of at most ``MAX_TREE_ORDINAL_LEVELS`` values whose most frequent value has at least
@@ -758,6 +873,12 @@ class MixedEncoder:
         return {c.col.name: c.marginal for c in self._codecs}
 
     @property
+    def inward_bounds(self) -> dict[str, tuple[float, float] | None]:
+        """The hard bounds that rounding keeps within, for the columns whose encoding is
+        marked ``inward`` (:attr:`_Codec.inward`)."""
+        return {c.col.name: hard_bounds(c.marginal) for c in self._codecs if c.inward}
+
+    @property
     def conditional_parents(self) -> dict[str, str]:
         """``{child: parent}`` of the conditional (Chow-Liu) forest; empty when off."""
         return {c.col.name: c.parent for c in self._codecs
@@ -811,6 +932,24 @@ class MixedEncoder:
             r = self.missing_rates[name]
             out[missing_name(name)] = LatentAtoms(np.array([[0.0, 1.0 - r]]),
                                                   np.array([[1.0 - r, 1.0]]), True)
+        return out
+
+    @property
+    def fitted_atoms(self) -> dict[str, LatentAtoms]:
+        """:attr:`latent_atoms` as the scores of the fit data hold them, for a joint model fitted
+        on those scores (``models.chain``): under a minimum above 1 the scores of a count
+        column see its ``m - 1`` most extreme values on each side at the ``m``-th (ADR-0031),
+        so the atoms beyond the ``m``-th value are one atom with it (:func:`merge_beyond`).
+        Only on an encoder built by :meth:`fit`; after :meth:`from_specs`, and under
+        ``research``, it is :attr:`latent_atoms`."""
+        out = self.latent_atoms
+        for codec in self._codecs:
+            edges = getattr(codec, "rank_edges", None)
+            a = out.get(codec.col.name)
+            if edges is None or a is None or a.lower.shape[0] != 1:
+                continue
+            lo, hi = merge_beyond((a.lower[0], a.upper[0]), codec.marginal, edges)
+            out[codec.col.name] = LatentAtoms(lo[None, :], hi[None, :], a.nominal, a.parent)
         return out
 
     @property
@@ -910,12 +1049,33 @@ class MixedEncoder:
                 codecs.append(klass(col, m))
             if col.name in df.columns:
                 codecs[-1].estimate_factor(codecs[-1].values(df.get_column(col.name)))
+                if (count_minimum(policy) > 1 and bool(getattr(m, "discrete", False))
+                        and not isinstance(codecs[-1], _FrequencyCodec)):
+                    # a count column's m-th lowest and highest values, the edges the latent
+                    # scores bring the most extreme rows to (ADR-0031; ``latent_atoms``)
+                    v = codecs[-1].values(df.get_column(col.name))
+                    v = v[np.isfinite(v)]
+                    fs = _finite_support(m)
+                    if fs is not None and isinstance(codecs[-1], _RandomizedPitCodec):
+                        # a value the support does not store is encoded where its rows go
+                        codecs[-1].snap_support = np.sort(fs[0])
+                        v = snap_to_support(v, codecs[-1].snap_support)
+                    r = rank_only(v, policy)
+                    if r.size:
+                        codecs[-1].rank_edges = (float(r.min()), float(r.max()))  # type: ignore[attr-defined]
             codecs[-1].factor = coarsen(codecs[-1].factor, policy)
+            if (count_minimum(policy) > 1 and hard_bounds(m) is not None
+                    and type(codecs[-1]).to_series is _Codec.to_series):
+                codecs[-1].inward = True
             observed = 0.0
             if col.name in df.columns and df.height > 0:
-                observed = float(null_mask(df.get_column(col.name)).mean())
-            if col.null_fraction > 0 or observed > 0:
-                rate = observed if observed > 0 else col.null_fraction
+                # the stored-count rule (ADR-0031): none below the minimum, multiples of it
+                observed = stored_share(int(null_mask(df.get_column(col.name)).sum()),
+                                        df.height, policy)
+            # a share of empty cells below the minimum is none: no indicator (ADR-0031)
+            nf = col.null_fraction if col.null_fraction * max(df.height, 1) >=                 count_minimum(policy) else 0.0
+            if nf > 0 or observed > 0:
+                rate = observed if observed > 0 else nf
                 rate = float(np.clip(coarsen(float(rate), policy), 1e-12, 1.0 - 1e-12))
                 rates[col.name] = rate
         if conditional:
@@ -927,10 +1087,16 @@ class MixedEncoder:
         return enc
 
     # -- encode / decode -----------------------------------------------------------------
-    def encode(self, df: pl.DataFrame, rng: np.random.Generator) -> np.ndarray:
+    def encode(self, df: pl.DataFrame, rng: np.random.Generator,
+               policy: DisclosurePolicySpec | None = None) -> np.ndarray:
         """(n, d) latent normal scores in ``latent_columns`` order.
 
-        Missing values get an independent ``N(0, 1)`` latent score (see module doc).
+        Missing values get an independent ``N(0, 1)`` latent score (see module doc). With a
+        ``policy`` (the fit), the rows of a conditionally encoded child whose cell the
+        conditional table dropped (fewer rows than the minimum in the level's suppressed
+        cells together, ADR-0031) are encoded as rows of the level's kept cells, drawn in
+        proportion to their counts: the table counts them there, and the joint model fitted
+        on these scores then sees nothing of the dropped cells either.
         """
         n = df.height
         z = np.empty((n, len(self.latent_columns)), dtype=np.float64)
@@ -940,6 +1106,9 @@ class MixedEncoder:
             s = df.get_column(codec.col.name)
             v = values[codec.col.name]
             if isinstance(codec, _FrequencyCodec) and codec.parent is not None:
+                if policy is not None:
+                    v = _kept_cells(v, values[codec.parent], len(codec.probs), policy,
+                                    codec.col.name)
                 zj = codec.encode(v, rng, parent=values[codec.parent])
             else:
                 zj = codec.encode(v, rng)
@@ -1055,6 +1224,7 @@ class MixedEncoder:
                 raise ValueError(f"unknown encoding kind {cspec.kind!r} for {col.name!r}")
             if "attenuation" in cspec.params:
                 codecs[-1].factor = float(cspec.params["attenuation"])  # type: ignore[arg-type]
+            codecs[-1].inward = bool(cspec.params.get("inward", False))
         _restore_tree(codecs, enc, store)
         names = {c.col.name for c in codecs}
         rates = {c: float(s.params["rate"]) for c, s in miss.items() if c in names}

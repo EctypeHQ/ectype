@@ -78,3 +78,17 @@ From format 0.5.0 on, the folder also holds one file per addition of that format
 | `panel.dfp` | A confirmed panel, section format 2 (ADR-0026). |
 | `merged-structured.dfp` | A merge that keeps a sum, an entity group and an ordering (`mixture_of_structured_fingerprints`, ADR-0025). |
 | `merged-entities.dfp` | A merge without a sum (`mixture_of_fingerprints` with component sections that carry entity groups and orderings, ADR-0025). |
+
+## Files written by released engines (`earlier_engines/`)
+
+`earlier_engines/<engine version>/constant-<policy>.dfp` are fingerprints written by the
+released engines 0.3.0 and 0.3.1 (not by the engine of this tree) for a made-up table whose
+columns hold one value in some rows and are empty in the others, with the 200 rows the same
+engine generated from each (`earlier_engines/frames/`) and `record.json`.
+`make_constant_files.py` wrote them, run once per engine with an export of the release tag
+first on `PYTHONPATH`; like every file here they are never regenerated or edited. They are
+generated as the released engine generated them, every column (a constant with a value and a
+stored share of empty cells too: with the value in every row; the empty cells of such a
+column need a new fit, whose joint model holds their indicator). The record's hash was taken
+without those columns; `test_old_files_generate_as_before.py` compares them in the frame,
+and `test_old_files_constant_empty_cells.py` asserts them on 10,000 rows.

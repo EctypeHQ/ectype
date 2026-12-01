@@ -13,10 +13,10 @@ ectype --version
 ```
 
 ```text
-ectype 0.3.1 (format 0.5.0)
+ectype 0.3.2 (format 0.5.0)
 ```
 
-- The **package version** (`ectype.__version__`, 0.3.1 in this release) is the version of the
+- The **package version** (`ectype.__version__`, 0.3.2 in this release) is the version of the
   library and the command-line tool.
 - The **format version** (`ectype.FORMAT_VERSION`, 0.5.0) is the version of the `.dfp` file
   layout. It moves independently: it changes only when what a fingerprint file can hold
@@ -36,7 +36,7 @@ print(fp.manifest.fingerprint_version, fp.manifest.provenance.engine_version)
 ```
 
 ```text
-0.5.0 0.3.1
+0.5.0 0.3.2
 ```
 
 The package stays at `0.x.y` until the format is frozen. Version 1.0 is the release in which
@@ -132,10 +132,10 @@ no quality analysis; `ectype quality DATA` shows it from the table.
 
 ### The same inputs give the same rows
 
-The same fingerprint, seed, chunk size and engine version give the same rows, byte for byte,
-whether you generate in one process or in parallel over several (see
+On one platform, the same fingerprint, seed, chunk size and engine version give the same
+rows, byte for byte, whether you generate in one process or in parallel over several (see
 [Parallel generation](05-generating.md#parallel-generation)). The versions of NumPy, SciPy,
-Polars, PyArrow and Pydantic are part of that contract too, and the chunk size defaults to the
+Polars, PyArrow and Pydantic are part of that contract too, as is the number of threads, and the chunk size defaults to the
 one stored in the fingerprint; [Concepts](03-concepts.md#the-reproducibility-contract) has the
 full list.
 
@@ -151,7 +151,7 @@ print(gen.last_manifest.engine_version, sorted(gen.last_manifest.dependencies))
 ```
 
 ```text
-0.3.1 ['numpy', 'polars', 'pyarrow', 'pydantic', 'scipy']
+0.3.2 ['numpy', 'polars', 'pyarrow', 'pydantic', 'scipy']
 ```
 
 ### Changes to the API are announced first

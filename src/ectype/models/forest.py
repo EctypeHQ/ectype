@@ -66,6 +66,7 @@ import numpy as np
 from scipy import special
 
 from ectype.fingerprint.core import ArrayStore
+from ectype.fingerprint.disclosure import rank_only
 from ectype.fingerprint.schema import DisclosurePolicySpec, ModelSpec
 from ectype.models.base import JOINTS, JointModel
 from ectype.models.copulas import _check_z, nearest_correlation, sample_correlation
@@ -881,6 +882,9 @@ class ForestCopula(JointModel):
         the square root of the rank-moment correlation instead of the sample one.
         """
         z = _check_z(z, columns)
+        # the leaves fit moments of the latent scores: the m - 1 most extreme scores of every
+        # column enter by rank only (ADR-0031, fourth form)
+        z = np.column_stack([rank_only(z[:, j], policy) for j in range(z.shape[1])])             if z.size else z
         rng = rng if rng is not None else np.random.default_rng(0)
         n_trees, n_bins, max_depth = int(n_trees), int(n_bins), int(max_depth)
         if n_trees < 1 or not 2 <= n_bins <= 256 or max_depth < 0:

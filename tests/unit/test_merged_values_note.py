@@ -25,28 +25,45 @@ def fp() -> ectype.Fingerprint:
     return ectype.Profiler(seed=1, effort="fast", suggest_temporal=False).fit(_table())
 
 
+@pytest.fixture(scope="module")
+def pooled() -> ectype.Fingerprint:
+    """The table with three rare labels of 4 rows each: 12 rows, a pool from the minimum on."""
+    df = _table()
+    plan = df["plan"].to_list()
+    plan[:12] = ["gold"] * 4 + ["silver"] * 4 + ["iron"] * 4
+    return ectype.Profiler(seed=1, effort="fast", suggest_temporal=False).fit(
+        df.with_columns(pl.Series("plan", plan)))
+
+
 def _notes(fp: ectype.Fingerprint, col: str) -> str:
     return " ".join(next(c for c in fp.manifest.columns if c.name == col).notes)
 
 
 def test_whole_number_column_says_values_were_merged(fp):
     text = _notes(fp, "days")
-    assert ("6 distinct value(s) held by fewer than 10 rows each (18 rows in all) are merged "
-            "into the nearest kept value and are not generated") in text
+    # every merged value is held by fewer than the minimum: no number of values and no count
+    # of rows (the release review's decision (a), 2026-11-30, 16th; was "fewer than 10 distinct values
+    # held by fewer than 10 rows each (20 rows in all) are merged ...")
+    assert ("values held by fewer than 10 rows each are "
+            "merged into the nearest kept value and are not generated") in text
+    assert "distinct" not in text and "rows in all" not in text
     assert 'Profiler(policy="research")' in text
     assert "1, 2" not in text                             # the values are not named
 
 
-def test_categorical_says_labels_were_pooled(fp):
-    text = _notes(fp, "plan")
-    assert ("3 categories held by fewer than 10 rows each (fewer than 10 rows in all) are "
+def test_categorical_says_labels_were_pooled(fp, pooled):
+    # 4 rows of rare labels are fewer than the minimum: no pool and no note (ADR-0031)
+    assert "pooled" not in _notes(fp, "plan")
+    # 12 rows: a pool, its counts as stored counts (3 labels: fewer than 10; 12 rows: 10)
+    text = _notes(pooled, "plan")
+    assert ("fewer than 10 categories held by fewer than 10 rows each (10 rows in all) are "
             "pooled into one '__other__' category") in text
     assert "gold" not in text and "silver" not in text
 
 
-def test_the_report_shows_the_note(fp):
-    html = ectype.report(fp).to_html_string()
-    assert "are merged into the nearest kept value" in html
+def test_the_report_shows_the_note(fp, pooled):
+    assert "are merged into the nearest kept value" in ectype.report(fp).to_html_string()
+    html = ectype.report(pooled).to_html_string()
     assert "pooled into one &#x27;__other__&#x27; category" in html or \
         "pooled into one '__other__' category" in html
 

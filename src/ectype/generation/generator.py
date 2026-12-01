@@ -28,7 +28,12 @@ Pipeline for every chunk ``i`` (random streams are ``rng.stream(seed, "chunk", i
    from the same ``"decode"`` stream), then every attribute of a row whose key has an entry
    in the group's table is replaced by that entry (``profiling.entity``);
 3. clamp repair of simple bound constraints (``enforcement: repair``);
-4. constants, then null columns for columns that have no generator;
+4. constants, then null columns for columns that have no generator. A constant whose empty
+   cells the fit made a feature of the joint model (ADR-0031: its empty rows and its filled
+   rows both at least the policy's minimum) is empty where its hidden indicator
+   ``"__empty__<column>"`` is true and holds its value in the other rows, before the derived
+   columns and the hard constraints read the column; every other constant (and every
+   constant of a file written by an earlier version) holds its value in every row;
 5. derived columns, in dependency order, via native Polars expressions;
 6. hard constraints: rows whose expression is ``false`` are rejected (``null`` counts as
    satisfied, SQL ``CHECK`` semantics). The chunk is topped up by drawing more candidates from
@@ -54,7 +59,10 @@ columns in ``plan.output_columns`` order with source dtypes; excluded columns ar
 Reproducibility contract
 ------------------------
 Output is bit-for-bit identical for the same fingerprint (content hash), seed, chunk size,
-engine version and pinned dependency versions (``generate_to`` writes byte-identical files).
+engine version, pinned dependency versions, platform and thread count (``generate_to`` writes
+byte-identical files). Measured from one file at 1, 3, 8 and 20 threads: the default joint
+model gave the same rows at every count; the forest and the Gaussian copula differed in one
+or two decimal columns.
 Output is **not invariant to chunk size**: streams are keyed per chunk, so changing
 ``chunk_size`` changes the rows (only ``int_sequence`` and ``string_token`` identifiers depend
 on the global row index alone). Different chunk sizes are statistically equivalent.
@@ -201,6 +209,11 @@ class Generator:
         self._constants: dict[str, pl.Series] = {}
         for c, v in plan_.constants.items():
             self._constants[c] = cast_to(pl.Series(c, [v]), self._dtypes.get(c))
+        # a constant's empty-cell indicator in the joint model (ADR-0031): constant -> the
+        # hidden column that says where its cell is empty
+        from ectype.profiling.structural import empty_name
+        self._constant_empty = {c: empty_name(c) for c in plan_.constants
+                                if empty_name(c) in plan_.latent_schemas}
 
     # -- construction --------------------------------------------------------------------
     @classmethod
@@ -324,7 +337,9 @@ class Generator:
         return self._complete(df, stats)
 
     def _complete(self, df: pl.DataFrame, stats: _RunStats) -> pl.DataFrame:
-        """Repairs, constants, null columns and derived columns on decoded features."""
+        """Repairs, constants, null columns and derived columns on decoded features. A
+        constant with an empty-cell indicator is empty where the decoded indicator is true;
+        the indicators are dropped."""
         plan = self.plan
         b = df.height
         repairs = plan.repairs
@@ -333,8 +348,16 @@ class Generator:
             for k, v in counts.items():
                 stats.repaired[k] = stats.repaired.get(k, 0) + v
         extra = []
-        for s1 in self._constants.values():
-            extra.append(s1.new_from_index(0, b) if b else s1.clear())
+        flags = [f for f in self._constant_empty.values() if f in df.columns]
+        for name, s1 in self._constants.items():
+            col = s1.new_from_index(0, b) if b else s1.clear()
+            flag = self._constant_empty.get(name)
+            if flag is not None and flag in df.columns and b:
+                gone = df.get_column(flag).cast(pl.Boolean).fill_null(False)
+                col = pl.select(pl.when(gone).then(None).otherwise(col).alias(name)).to_series()
+            extra.append(col)
+        if flags:
+            df = df.drop(flags)
         for c in plan.unmodeled:
             extra.append(pl.repeat(None, b, dtype=self._dtypes.get(c) or pl.Null,
                                    eager=True).alias(c))
@@ -367,7 +390,12 @@ class Generator:
     def rejection_mask(self, features: pl.DataFrame) -> np.ndarray:
         """``True`` for rows of decoded feature columns that the hard constraints would reject
         (after the same normalisation, repair and derivation the generator applies). Used to
-        diagnose how rejection reweights sub-populations, e.g. merged components."""
+        diagnose how rejection reweights sub-populations, e.g. merged components.
+
+        A constant with an empty-cell indicator (ADR-0031) is empty only where the hidden
+        column ``"__empty__<column>"`` is among ``features`` and true; source columns do not
+        hold it, so from them the constant counts as filled in every row, and rows the generator
+        rejects because the constant is empty are not marked."""
         stats = _RunStats()
         plan = self.plan
         df = pl.DataFrame({_ROW: np.zeros(features.height, dtype=np.int8)})

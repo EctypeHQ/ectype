@@ -183,7 +183,17 @@ def test_orderings_and_transforms_are_planned_together():
     assert names.index("b") < names.index("y") and names.index("b") < names.index("w")
 
 
-def test_a_chain_is_rooted_where_every_ordering_can_be_modeled():
+def _with_suggestions(df: pl.DataFrame):
+    """The plan of ``df`` with the profiler's own suggestions (as a fit makes it)."""
+    from ectype.profiling.constraints import suggest_constraints
+
+    cols = profile_structure(df, policy="standard")
+    return plan_structure(df, cols, "standard", [], list(suggest_constraints(df, cols, "standard")),
+                          mode="auto")
+
+
+@pytest.mark.parametrize("late_issue", [6, 10])
+def test_a_chain_is_rooted_where_every_ordering_can_be_modeled(late_issue):
     """``applied <= issue <= expires`` where every licence expires at the end of a five-year
     cycle. ``expires = issue + gap`` would smear those dates, so the chain cannot be rooted
     at ``applied``. Left there, nothing ties ``issue`` to ``expires``, and the longer ordering
@@ -194,7 +204,7 @@ def test_a_chain_is_rooted_where_every_ordering_can_be_modeled():
     applied = r.integers(4000, 20000, n)
     issue = applied + np.where(r.random(n) < 0.5, 0, np.ceil(r.lognormal(3.0, 1.2, n))
                                ).astype(np.int64)
-    issue[:6] = applied[:6] - r.integers(1, 200, 6)               # a few rows out of order
+    issue[:late_issue] = applied[:late_issue] - r.integers(1, 200, late_issue)   # out of order
     year = issue.astype("datetime64[D]").astype("datetime64[Y]").astype(np.int64) + 1970
     end = np.array([f"{(y // 5 + 1) * 5}-12-31" for y in year], dtype="datetime64[D]")
     expires = (end - np.datetime64("1970-01-01")).astype(np.int64)
@@ -206,18 +216,28 @@ def test_a_chain_is_rooted_where_every_ordering_can_be_modeled():
 
     df = pl.DataFrame({"applied": dates(applied), "issue": dates(issue),
                        "expires": dates(expires)})
-    plan = _plan(df)
+    # 6 out-of-order rows are fewer than the minimum, none (ADR-0031): the scan alone does not
+    # see the pair, the profiler's suggestion (an exact ordering) does; 10 the scan sees
+    plan = _with_suggestions(df) if late_issue < 10 else _plan(df)
     assert [(t.target, t.inputs, t.params["sign"]) for t in plan.transforms] == [
         ("issue", ["expires"], -1), ("applied", ["issue"], -1)]
     by = {rec["target"]: rec for rec in plan.diagnostics["applied"]}
     assert "turned around, so that 'issue' can be computed from 'expires'" in         by["applied"]["reason"]
-    assert [rec["expression"] for rec in plan.diagnostics["implied"]] == ["applied <= expires"]
+    if late_issue < 10:
+        # the profiler also suggests the strict applied < expires, which the <= chain does not
+        # imply: it is passed over as a cycle
+        assert plan.diagnostics["implied"] == []
+        assert [rec["expression"] for rec in plan.diagnostics["skipped"]] == ["applied < expires"]
+    else:
+        assert [rec["expression"] for rec in plan.diagnostics["implied"]] == [
+            "applied <= expires"]
     assert plan.diagnostics["not_selected"] == [] and plan.orderings == []
     # where the natural direction fits, nothing is turned
     term = r.integers(30, 400, n)
     term[late] = -r.integers(1, 300, 10)
     plain = df.with_columns(dates(issue + term).alias("expires"))
-    assert [(t.target, t.inputs, t.params["sign"]) for t in _plan(plain).transforms] == [
+    planned = _with_suggestions(plain) if late_issue < 10 else _plan(plain)
+    assert [(t.target, t.inputs, t.params["sign"]) for t in planned.transforms] == [
         ("issue", ["applied"], 1), ("expires", ["issue"], 1)]
 
 
@@ -256,11 +276,22 @@ def test_a_signed_ordering_with_a_dependent_gap_is_left_alone():
     target) nor an enforcement (the data does not keep the ordering)."""
     df = _floored()
     y = df["y"].to_numpy().copy()
-    y[:8] = df["x"].to_numpy()[:8] - 1.0
+    y[:10] = df["x"].to_numpy()[:10] - 1.0        # the minimum of rows out of order (ADR-0031)
     plan = _plan(df.with_columns(pl.Series("y", y)))
     assert plan.transforms == [] and plan.orderings == []
     [rec] = plan.diagnostics["not_selected"]
     assert rec["expression"] == "x <= y" and "would distort" in rec["reason"]
+
+
+def test_fewer_out_of_order_rows_than_the_minimum_make_an_exact_ordering():
+    """The mirror (ADR-0031, third form): 8 rows out of order are none, so ``x <= y`` holds on
+    all but fewer than the minimum and is enforced by redraw like an exact ordering."""
+    df = _floored()
+    y = df["y"].to_numpy().copy()
+    y[:8] = df["x"].to_numpy()[:8] - 1.0
+    plan = _with_suggestions(df.with_columns(pl.Series("y", y)))
+    assert plan.transforms == [] and plan.diagnostics["not_selected"] == []
+    assert [(o.target, o.lower) for o in plan.orderings] == [("y", ["x"])]
 
 
 def test_unrelated_columns_that_overlap_a_little_are_not_reported():
@@ -270,6 +301,23 @@ def test_unrelated_columns_that_overlap_a_little_are_not_reported():
                          .otherwise(pl.col("b")).alias("b"))
     plan = _plan(df)
     assert plan.transforms == [] and plan.diagnostics["not_selected"] == []
+
+
+@pytest.mark.parametrize("k", [1, 3, 9])
+def test_the_scan_says_nothing_of_fewer_out_of_order_rows_than_the_minimum(k):
+    """``b = a + 2.5 + noise``: independent draws break ``a <= b`` in about 4% of pairs (the
+    columns barely overlap), no row does. ``k`` rows made out of order (fewer than the minimum)
+    are none (ADR-0031, third form): the scan records what it records without them. Before,
+    the pair appeared among those passed over, with ``violation_rate`` k / n exactly."""
+    r = np.random.default_rng(6)
+    a = r.normal(0, 1, N)
+    b = a + 2.5 + np.abs(r.normal(0, 0.3, N))
+    none = _plan(pl.DataFrame({"a": a, "b": b}))
+    b = b.copy()
+    b[:k] = a[:k] - 1.0
+    got = _plan(pl.DataFrame({"a": a, "b": b}))
+    assert got.transforms == none.transforms
+    assert got.diagnostics["not_selected"] == none.diagnostics["not_selected"]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -400,6 +448,29 @@ def test_a_confirmed_ordering_is_redrawn_instead_of_rejected():
     assert off.last_manifest.acceptance_rate < 0.95
 
 
+def test_a_confirmed_ordering_fits_when_its_clamped_zeros_cross_the_minimum():
+    """12 of 4,000 rows out of order under a confirmed ``start <= end``: the gap holds 12 exact
+    zeros, 9 of them in the selection's training split, where rank-only values bring them to
+    the 10th lowest gap, so a gamma family passes there; on all rows the zeros stay (12 >= 10)
+    and no gamma location exists. The fit crashed ("gamma: no valid location"); the family is
+    now refused on all data and the next candidate is taken."""
+    fp = Profiler(seed=0, constraints=["start <= end"]).fit(_late(out_of_order=0.003))
+    assert [t.target for t in fp.manifest.model.transforms] == ["end"]
+    syn = Generator(fp).generate(2000, seed=1)
+    assert (syn["end"] >= syn["start"]).all()
+
+
+@pytest.mark.parametrize("out_of_order,stored", [(0.0, 0), (0.0005, 0), (0.003, 10),
+                                                  (0.006, 20)])
+def test_clamped_rows_are_a_stored_count_and_the_key_stays(out_of_order, stored):
+    """A confirmed ordering's clamped rows (ADR-0031, review item 4): the key is there for every
+    difference transform, 0 for none and for fewer rows than the minimum (2 of 4,000), else a
+    multiple of the minimum (12 rows: 10; 24 rows: 20)."""
+    fp = Profiler(seed=0, constraints=["start <= end"]).fit(_late(out_of_order=out_of_order))
+    [rec] = [r for r in fp.manifest.diagnostics["structure"]["applied"] if r["target"] == "end"]
+    assert rec["clamped_rows"] == stored
+
+
 def test_signed_difference_generates_the_out_of_order_rows(signed):
     [t] = signed.manifest.model.transforms
     assert t.params["signed"] is True
@@ -511,7 +582,8 @@ def test_a_0_3_manifest_cannot_carry_orderings_or_signed_differences(tmp_path, f
 def test_inspect_lists_the_orderings(tmp_path, fp, signed, capsys):
     assert cli(["inspect", str(fp.save(tmp_path / "o.dfp"))]) == 0
     out = capsys.readouterr().out
-    assert "Orderings" in out and "x <= y" in out and "reflect" in out
+    # (fewer ties than the policy minimum are none, ADR-0031: the ordering is strict)
+    assert "Orderings" in out and "x < y" in out and "reflect" in out
     assert cli(["inspect", str(signed.save(tmp_path / "s.dfp"))]) == 0
     assert "signed delta" in capsys.readouterr().out
 
