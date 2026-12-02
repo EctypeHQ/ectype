@@ -10,6 +10,7 @@
   },
   "engine_version": "0.3.2",
   "fingerprint_hash": "d81d95529b9882354c30d58b69c1c80cdf21eda0de7d3067f0b13bf5e56c8edd",
+  "machine_key": "7c20dbeb296606aa",
   "n": 500,
   "parquet_sha256": "1c4feb2a633285dd6da43270ff3a365b99350102f912be2ce756faac44c6cd0b",
   "seed": 7

@@ -21,6 +21,7 @@ These files are the evidence of what a released engine wrote: never regenerated 
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import io
 import json
 import platform
@@ -59,6 +60,17 @@ def constants_with_empty_cells(fp) -> list[str]:
                   if v is not None and share.get(c, 0.0) > 0.0)
 
 
+def machine_key() -> str:
+    """The key of this machine (``tests/compat/machine_key.py``, loaded by path under its own
+    name, so that no folder is added to ``sys.path`` for it)."""
+    spec = importlib.util.spec_from_file_location("compat_machine_key",
+                                                  HERE.parent / "machine_key.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return str(module.machine_key())
+
+
 def main() -> int:
     version = ectype.__version__
     print("engine", version, ectype.__file__)
@@ -66,9 +78,12 @@ def main() -> int:
     record_path = HERE / "record.json"
     record = (json.loads(record_path.read_text(encoding="utf-8")) if record_path.exists()
               else {"rows": GENERATED, "seed": SEED, "platform": platform.system(),
-                    "dependencies": dependency_versions(), "files": {}})
-    if record["dependencies"] != dependency_versions() or record["platform"] != platform.system():
-        print("the record was written with other dependency versions or on another platform",
+                    "machine_key": machine_key(), "dependencies": dependency_versions(),
+                    "files": {}})
+    if (record["dependencies"] != dependency_versions()
+            or record["platform"] != platform.system()
+            or record.get("machine_key") != machine_key()):
+        print("the record was written with other dependency versions or on another machine",
               file=sys.stderr)
         return 1
     names = [f"{version}/constant-{p}.dfp" for p in POLICIES]

@@ -2282,6 +2282,8 @@ def _fit_slab(vals: np.ndarray, rows: np.ndarray, counts: np.ndarray, lat: _Latt
             return SummaryMarginal.fit(data, column=column, policy=pol, rng=rng, sides=sides)
         return EmpiricalMarginal.fit(data, column=column, policy=pol, rng=rng)
     held = rows > 0
+    # float64 throughout: np.bincount with weights returns float64 (numpy 2.4's stub says intp)
+    r: np.ndarray
     v, r = vals[held], rows[held].astype(np.float64)
     if within is not None:
         # the spread rows by rank only (ADR-0031): the rows beyond the column's m-th values sit

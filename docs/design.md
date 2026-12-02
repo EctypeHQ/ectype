@@ -574,15 +574,15 @@ Expose fixed-count generation for ordinary tables and a separate event simulatio
 
 **Reproducibility contract.** NumPy and SciPy do not guarantee identical sampler output across versions, so "same seed, same output" needs an explicit boundary:
 
-> Identical output (bit-for-bit) is the aim for the same fingerprint (by content hash), seed, generation configuration, chunk size, **engine version**, platform and thread count (measured: see the guide's reproducibility contract). Each engine release pins the numerical dependencies it was validated against.
+> Identical output (bit-for-bit) is the aim for the same fingerprint (by content hash), seed, generation configuration, chunk size, **engine version**, platform (one machine and its libraries) and thread count (measured: see the guide's reproducibility contract). Each engine release pins the numerical dependencies it was validated against.
 
-Outside that boundary, for example when NumPy is upgraded under the same engine, only statistical equivalence is promised, verified by the validator.
+Outside that boundary, for example on another machine or when NumPy is upgraded under the same engine, only statistical equivalence is promised, verified by the validator.
 
 Implementation rules:
 
 - Use the engine's own seeded `numpy.random.Generator` streams (PCG64), derived per component and per chunk with `SeedSequence.spawn`, never global RNG state.
 - Prefer inverse-CDF sampling implemented in the engine over library convenience samplers whose algorithms may change between releases.
-- Golden-file tests per engine version assert byte-identical output for a fixed set of fingerprints and seeds, and run in CI against the pinned dependency set.
+- Golden-file tests per engine version, run in CI against the pinned dependency set. On the machine of the record they assert byte-identical output (the golden table's fingerprint and generated files, and the generated rows of the saved earlier fingerprints). On any other machine at the pinned versions, two fits and generations must agree byte for byte, the golden table's fit must hold the record's stored choices (floats within 1e-9 relative; only the position of a split in the default joint model's trees may differ, by at most 3 bins), and the rows of the saved fingerprints must equal the recorded frames within a stated tolerance (floats 1e-12 relative, timestamps 10 microseconds).
 - Every generation run writes a manifest with the fingerprint hash, seed, engine version, resolved dependency versions and configuration hash.
 
 ---

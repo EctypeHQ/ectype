@@ -92,3 +92,16 @@ stored share of empty cells too: with the value in every row; the empty cells of
 column need a new fit, whose joint model holds their indicator). The record's hash was taken
 without those columns; `test_old_files_generate_as_before.py` compares them in the frame,
 and `test_old_files_constant_empty_cells.py` asserts them on 10,000 rows.
+
+## Exact hashes and frames: the same machine and dependency versions
+
+`generation_hashes.json` and `earlier_engines/record.json` hold the SHA-256 of generated rows,
+recorded on one machine. Generated floats can differ in their last bits between machines at
+the same dependency versions, so each record carries a machine key (`machine_key.py`: the
+first 16 hex digits of a SHA-256 of the operating system, the processor architecture, the CPU
+features numpy finds and numpy's BLAS name and version; nothing readable about the machine),
+added to both records after they were written. `test_old_files_generate_as_before.py` compares
+the exact hash only on the machine of the record at the recorded dependency versions; every
+machine at those versions compares the generated frame with the recorded one (`frames/`):
+floats to a relative 1e-12, Datetime, Time and Duration columns to 10 microseconds, Date
+columns and every other column exactly.

@@ -1,11 +1,11 @@
 """The fit budget: what a default fit promises about time, and what it does on a table beyond
 that promise (ADR-0024).
 
-A fit is limited by counts, never by seconds: whether a limit applies depends on the number
-of rows, the number of columns and ``effort`` only, so the same data, settings and seed give
-the same fingerprint on any machine, at any load and with any number of threads. The seconds
-are an *estimate* (:func:`estimate_seconds`), used to tell the user what to expect and never
-to decide anything.
+A fit is limited by counts, never by seconds: whether a limit applies depends on the number of
+rows, the number of columns and ``effort`` only, and the sample it takes on the rows' values and
+the seed; neither depends on the machine, its load or the number of threads (for when two fits
+store the same, see the guide's reproducibility contract). The seconds are an *estimate*
+(:func:`estimate_seconds`), used to tell the user what to expect and never to decide anything.
 
 The one limit this module adds is on rows. A table with more rows than the effort level's
 ``row_limit`` (:data:`ROW_LIMITS`) is fitted on a sample of ``row_limit`` of its rows. The

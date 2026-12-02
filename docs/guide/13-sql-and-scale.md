@@ -151,8 +151,9 @@ version, so merge string sketches built in the same environment.
 ## Parallel generation
 
 `generate_parallel` writes the same file as sequential `generate_to` with the same seed and
-chunk size, whatever the number of workers. That is what makes it safe to scale out: a run on a
-laptop and a run on a 32-core server produce identical bytes. The details are in
+chunk size, whatever the number of workers, so a run on one machine can use more processes
+without changing its output. A laptop and a server are two platforms, and their files can
+differ (see [Concepts](03-concepts.md#the-reproducibility-contract)). The details are in
 [Generating](05-generating.md#parallel-generation).
 
 The output still depends on the chunk size. Pick a chunk size once (the default is 100,000) and

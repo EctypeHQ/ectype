@@ -62,10 +62,11 @@ contradictions (for example `a < b` and `b < a`), and check that the source data
 the profiler does not test your rules against the data. If a rule is a formula, make it a
 derived column instead.
 
-**Same seed, different rows.** Output is byte-identical only for the same fingerprint content,
+**Same seed, different rows.** Output is byte-identical only on the same machine (its
+processor and the builds of the numerical libraries) and for the same fingerprint content,
 seed, **chunk size**, engine version, dependency versions and number of threads. A different
-`chunk_size`, or an upgraded NumPy, gives statistically equivalent but different rows; with
-some models another thread count gives different rows too. See
+`chunk_size`, or an upgraded NumPy, gives statistically equivalent but different rows; another
+machine, or with some models another thread count, can give different rows too. See
 [Concepts](03-concepts.md#the-reproducibility-contract).
 
 **Parallel generation hangs or fails in a script.** Workers start with `spawn`. Put the call

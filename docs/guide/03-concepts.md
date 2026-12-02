@@ -150,9 +150,12 @@ empirical evidence, not proof.
 
 ## The reproducibility contract
 
-**Generating from a fingerprint.** On one platform, output was byte-identical in every run we
-measured when all of these were the same:
+**Generating from a fingerprint.** A platform is one machine with its libraries: the operating
+system, the processor and the builds of NumPy, SciPy and their linear algebra library, at the
+same versions. Two machines with the same operating system are two platforms. On one platform,
+output was byte-identical in every run we measured when all of these were the same:
 
+- the machine (its processor and the builds of the numerical libraries),
 - the fingerprint, by content hash (`fp.content_hash()`, which ignores the creation timestamp;
   [File format](16-file-format.md#identity) says what it covers),
 - the seed,
@@ -174,11 +177,29 @@ one of three seeds, two cells of 7,524 rows x 153 columns that differed by 1.0e-
 each of two decimal columns; at each count the rows repeated exactly. Keep the thread settings
 fixed when you need byte-identical output.
 
-Across platforms the rows agree up to the last digits of some decimal columns: on Windows and
-Linux with equal dependency versions, 21 of 27 test fingerprints generated identical rows; with
-the chain, forest and Gaussian-mixture copulas (the chain copula is the default), two decimal
-columns differed in 2 to 8 of 200 cells, by at most 7.1e-14. Compare files byte for byte only
-when they were generated on the same platform. Across Python versions, the rows we generated
+Between machines the rows can differ, also between two machines with the same operating
+system, and not only in their last digits. We generated the rows of the 27 test fingerprints
+on three hosted machines (macOS on arm64, Windows and Linux on x86-64) and compared them with
+the rows recorded on a fourth machine (Windows, x86-64), at equal dependency versions: 4, 6 and
+13 of the 27 files differed in their bytes (Windows, Linux, macOS); floats differed by at most
+1.79e-14 relative, and timestamps computed from them by 1 microsecond (one cell by 2); 0.3.1
+gave the same rows as 0.3.2 on each machine. One file differed by more: the fingerprint of the
+golden test (a fabricated table of 10 columns, fitted on the recording machine) generated its
+500 rows byte for byte on Windows and Linux, and on macOS 2 of the 5,000 cells differed, both
+in one decimal column (`income`), by up to 387 (27% of the cell's value). Those two rows were
+routed to another leaf of the default joint model's tree and drew their values there. The
+model sees a whole-number column whose values each hold many rows through bins with one edge
+per value, computed with the normal CDF, whose results differ in their last bits between
+machines; where two such values meet, those last bits decide whether their edges count as one
+or as several, and every bin above is numbered one higher (`age`: 181 bins on macOS, 180 on the
+two x86-64 machines). The thread count made no difference (3 threads and each machine's
+default). The code that numbers the bins is the same in 0.3.1: 0.3.1 fits this table's `age`
+as a smooth column without such bins, and its file generated the recorded rows on all three
+machines; by reading, it numbers bins the same way wherever a count column's values each hold
+many rows and meet, which was not measured. So fit and generate on the same
+machine with the same dependency versions when the rows must be the same, and compare files
+byte for byte only then; a file moved to another machine is the same model statistically,
+which the validator checks (see below). Across Python versions, the rows we generated
 were identical on Python 3.11 (NumPy 2.4.6, SciPy 1.17.1), 3.12 and 3.13 (NumPy 2.5.5, SciPy
 1.18.1), measured on one table under `research` with 0.3.0, 0.3.1 and this version.
 
@@ -197,15 +218,21 @@ none of the 7 did a choice differ (column types, encodings, model families, rule
 `standard` and `strict` pairs, read member by member, the differences are fitted numbers of
 the default joint model (by 0.0097 to 1.29 in its grid where compared) and, on one table, the
 shape of its tree (7 of about 17,500 leaves). Each fit repeated exactly at
-its own thread count, and version 0.3.1 does the same on the pairs compared. Keep the thread
-settings fixed when you need the same fingerprint. Versions 0.3.0 and 0.3.1 could store a few values differently on two fits of
+its own thread count on one machine, and version 0.3.1 does the same on the pairs compared.
+Keep the machine, the dependency versions and the thread settings fixed when you need the same
+fingerprint: on another machine a fit can store another position of a split. Fitted on macOS
+(arm64), the golden test's table stored one integer differently from the recording machine
+(Windows, x86-64) and from hosted Windows and Linux machines: the position of one split of the
+default joint model's tree (bin 130 where they store 129, for the reason above); no fitted
+number, model family or column type differed, and that fit generated the recorded rows there.
+0.3.1's fit of the same table was the same on all three machines. Versions 0.3.0 and 0.3.1 could store a few values differently on two fits of
 the same table, where counts of text values tie and in a few grouped means; this version
 repairs the cases that were found.
 
-Outside that boundary, for example after a NumPy upgrade, only statistical equivalence is
-promised, and the validator is how you check it. Every generation run records a manifest with
-the fingerprint hash, seed, chunk size, versions and enforcement counts, so a run can be
-reproduced or audited later.
+Outside that boundary, for example on another machine or after a NumPy upgrade, only
+statistical equivalence is promised, and the validator is how you check it. Every generation
+run records a manifest with the fingerprint hash, seed, chunk size, versions and enforcement
+counts, so a run can be reproduced or audited later.
 
 ```python
 gen = ectype.Generator(fp)

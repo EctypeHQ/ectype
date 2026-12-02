@@ -26,7 +26,8 @@ comparison, what-if scenarios and stand-ins for personal columns.
   data.
 - **Continuous integration.** Keep a small fingerprint file in the repository and generate
   fresh test data on every run. The same seed gives the same rows on one platform with the same
-  versions and thread count.
+  versions and thread count; a hosted CI service can run each job on another machine, so check
+  the generated data with the validator rather than by its bytes.
 
 ### Develop analytics and models
 - **Prototype before access is granted.** Start building features, queries and dashboards while

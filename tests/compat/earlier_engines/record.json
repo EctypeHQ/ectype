@@ -77,6 +77,7 @@
       "sha256_without_them": "581a6b1762c417942db1c0b2b87c592d404319359370ba8ca90f7a47c1abd48b"
     }
   },
+  "machine_key": "7c20dbeb296606aa",
   "platform": "Windows",
   "rows": 200,
   "seed": 1

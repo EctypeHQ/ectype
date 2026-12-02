@@ -38,5 +38,6 @@
   "recorded_with": "ectype 0.3.0 (the engine before ADR-0031)",
   "rows": 200,
   "seed": 1,
-  "platform": "Windows"
+  "platform": "Windows",
+  "machine_key": "7c20dbeb296606aa"
 }

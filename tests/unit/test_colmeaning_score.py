@@ -4,21 +4,45 @@ Every value below is made up. The end-to-end test fits the engine on 300 fabrica
 
 from __future__ import annotations
 
+import importlib
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import polars as pl
 import pytest
 
 COLMEANING = Path(__file__).resolve().parents[2] / "benchmarks" / "colmeaning"
-if str(COLMEANING) not in sys.path:
-    sys.path.insert(0, str(COLMEANING))
 
-import build_labels as B  # noqa: E402
-import empty_columns as EC  # noqa: E402
-import score as S  # noqa: E402
-from decisions import decisions, personal_kind  # noqa: E402
-from scheme import check_consistent  # noqa: E402
+
+def load_benchmark(folder: Path, prefix: str, *names: str) -> list[ModuleType]:
+    """Import modules of a benchmark folder without leaving its module names behind.
+
+    Benchmark folders share module names (``tables`` is in ``benchmarks/colmeaning`` and in
+    ``benchmarks/panels``) and their modules import each other by the bare name, so in one
+    pytest process the folder imported first would own the name for every later test. While
+    the modules load, the folder is first on ``sys.path`` and owns its names; afterwards each
+    of its modules stays in ``sys.modules`` as ``<prefix>_<name>`` only, and ``sys.path`` and
+    the modules the names held before are restored."""
+    own = {p.stem for p in folder.glob("*.py")}
+    path = list(sys.path)
+    held = {n: sys.modules.pop(n) for n in own if n in sys.modules}
+    sys.path.insert(0, str(folder))
+    try:
+        return [importlib.import_module(n) for n in names]
+    finally:
+        for n in own:
+            if n in sys.modules:
+                sys.modules[f"{prefix}_{n}"] = sys.modules.pop(n)
+        sys.modules.update(held)
+        sys.path[:] = path
+
+
+B, EC, S, _decisions, _scheme = load_benchmark(
+    COLMEANING, "colmeaning_bench", "build_labels", "empty_columns", "score", "decisions",
+    "scheme")
+decisions, personal_kind = _decisions.decisions, _decisions.personal_kind
+check_consistent = _scheme.check_consistent
 
 T = "made-up/orders.csv"
 

@@ -111,10 +111,10 @@ unchanged; one feature name is added to `requires` (see "Fixed").
   column holds one label is generated so). With fewer empty cells than the minimum the value
   is written in every row; with fewer filled cells the column is fitted empty.
   A fingerprint written by an earlier version has no such model and generates as before
-  (with the same dependency versions): the fix needs a new fit. A fingerprint written by this
-  version that holds it names the feature `constant_empty_indicator` in `requires`; version
-  0.3.1 refuses to load it, with an error that names the feature and the version that wrote
-  the file.
+  (on the same machine, with the same dependency versions): the fix needs a new fit. A
+  fingerprint written by this version that holds it names the feature
+  `constant_empty_indicator` in `requires`; version 0.3.1 refuses to load it, with an error
+  that names the feature and the version that wrote the file.
 
 ### Known limits of `research`
 - `research` keeps the released computations, including this one: a fit under `research` of
@@ -193,13 +193,31 @@ unchanged; one feature name is added to `requires` (see "Fixed").
   generated wider than their source (1.37 and 1.13 times its spread on average over 40
   tables), and a count column offset from 0 is generated wider, with 1.6% to 1.7% of its rows
   below its origin (see ADR-0031, "Count columns").
-- The same file, seed, version, platform and thread count give the same rows. Generating from
-  7 fingerprints of fabricated test tables (the largest of 20,000 rows) at 1, 3, 8 and 20
-  threads, 5 of the 7 gave the same rows at every count, and the two fitted with the forest and
-  Gaussian copulas differed between some counts in one or two decimal columns (on Linux; each
-  count repeated exactly). On one development table (7,524 rows, `research`), the default chain
-  copula generated from one file at 3 and at 8 threads gave, for one of three seeds, two cells
-  that differed by 1.0e-09; at each count the rows repeated exactly. See the guide, the
+- The same file, seed, version, platform and thread count give the same rows. A platform is
+  one machine and its libraries. Between machines, also two with the same operating system,
+  rows can differ, and not only in their last digits. Measured at equal dependency versions on
+  three hosted machines (macOS on arm64, Windows and Linux on x86-64) against the recording
+  machine (Windows, x86-64): the rows of 27 test fingerprints differed in floats by at most
+  1.79e-14 relative and in timestamps by 1 or 2 microseconds. The golden test's fingerprint,
+  fitted on the recording machine, generated its 500 rows byte for byte on Windows and Linux;
+  on macOS 2 of its 5,000 cells differed, both in one decimal column (`income`), by up to 387
+  (27% of the cell's value): the two rows were routed to another leaf of the default joint
+  model's tree and drew their values there. Fitted on macOS, the same table stored one
+  integer differently (the position of one split of that tree: bin 130 where the recording
+  machine stores 129; no fitted number, model family or column type differed), and that fit
+  generated the recorded rows there. The cause is the numbering of a column's bins, whose
+  edges differ in their last bits between machines; that code is the same in 0.3.1. 0.3.1
+  fits this table's `age` as a smooth column without such bins, and its file generated the
+  recorded rows on all three machines; by reading, 0.3.1 numbers bins the same way wherever a
+  count column's values each hold many rows and meet, which was not measured. Fit and generate
+  on the same machine when the rows must be the same; on another machine a file is the same
+  model statistically, and `ectype validate` is the check. Generating from 7 fingerprints of
+  fabricated test tables (the largest of 20,000 rows) at 1, 3, 8 and 20 threads, 5 of the 7
+  gave the same rows at every count, and the two fitted with the forest and Gaussian copulas
+  differed between some counts in one or two decimal columns (on Linux; each count repeated
+  exactly). On one development table (7,524 rows, `research`), the default chain copula
+  generated from one file at 3 and at 8 threads gave, for one of three seeds, two cells that
+  differed by 1.0e-09; at each count the rows repeated exactly. See the guide, the
   reproducibility contract.
 - A fit and the thread count. The 30 development tables were each fitted under the three
   policies (90 pairs) four times at 3 threads and four times at 8: in 7 pairs (3 under
@@ -207,8 +225,8 @@ unchanged; one feature name is added to `requires` (see "Fixed").
   8 threads than at 3, and no choice of the fit differed in any of them; on the `standard` and
   `strict` pairs, read member by member, the differences are fitted numbers of the default
   joint model and, on one table, the shape of its tree. Each fit repeats exactly at its own
-  thread count; 0.3.1 does the same on the pairs compared. See the guide, the reproducibility
-  contract.
+  thread count on one machine; 0.3.1 does the same on the pairs compared. See the guide, the
+  reproducibility contract.
 - Under `standard`, the event process of a panel with events reads the values of its smallest
   and largest gaps, so fewer than the minimum of closely spaced pairs of events move its
   stored shape and scale slightly (measured: shape 0.793609 against 0.795984 with 9 pairs);
@@ -385,9 +403,9 @@ unchanged; one feature name is added to `requires` (see "Fixed").
   its verdict).
 - Fit again with this version to get a fingerprint without these traces. A fingerprint
   written by an earlier version keeps the numbers it was written with, loads and generates
-  exactly as before with the same dependency versions (a column of one value plus empty
-  cells too: its empty cells need a new fit). The engine version that wrote a file is in its manifest
-  (`provenance.engine_version`; `ectype inspect FILE` shows it).
+  exactly as before on the same machine with the same dependency versions (a column of one
+  value plus empty cells too: its empty cells need a new fit). The engine version that wrote
+  a file is in its manifest (`provenance.engine_version`; `ectype inspect FILE` shows it).
 
 ### Benchmark and documentation
 - The README's head-to-head summary uses the report's ranking of 11 methods (Ectype's four

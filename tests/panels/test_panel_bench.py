@@ -8,19 +8,45 @@ environment) and are skipped without them."""
 from __future__ import annotations
 
 import datetime as dt
+import importlib
 import importlib.util
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import numpy as np
 import polars as pl
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "benchmarks" / "panels"))
+PANELS = ROOT / "benchmarks" / "panels"
 
-import bench_measures as M  # noqa: E402
-from bench_tables import Rule, choose_entities, split  # noqa: E402
+
+def load_benchmark(folder: Path, prefix: str, *names: str) -> list[ModuleType]:
+    """Import modules of a benchmark folder without leaving its module names behind.
+
+    Benchmark folders share module names (``tables`` is in ``benchmarks/panels`` and in
+    ``benchmarks/colmeaning``) and their modules import each other by the bare name, so in one
+    pytest process the folder imported first would own the name for every later test. While
+    the modules load, the folder is first on ``sys.path`` and owns its names; afterwards each
+    of its modules stays in ``sys.modules`` as ``<prefix>_<name>`` only, and ``sys.path`` and
+    the modules the names held before are restored."""
+    own = {p.stem for p in folder.glob("*.py")}
+    path = list(sys.path)
+    held = {n: sys.modules.pop(n) for n in own if n in sys.modules}
+    sys.path.insert(0, str(folder))
+    try:
+        return [importlib.import_module(n) for n in names]
+    finally:
+        for n in own:
+            if n in sys.modules:
+                sys.modules[f"{prefix}_{n}"] = sys.modules.pop(n)
+        sys.modules.update(held)
+        sys.path[:] = path
+
+
+M, T = load_benchmark(PANELS, "panels_bench", "bench_measures", "bench_tables")
+Rule, choose_entities, split = T.Rule, T.choose_entities, T.split
 
 START = dt.date(2022, 1, 5)  # a Wednesday
 WEEKS = 104
@@ -155,8 +181,8 @@ def test_rules_and_domain(setup: dict) -> None:
 
 
 def test_entity_membership_matches_the_existing_measure(setup: dict) -> None:
-    from measure import entity_features
-    from measure import entity_membership as old
+    (measure,) = load_benchmark(PANELS, "panels_bench", "measure")
+    entity_features, old = measure.entity_features, measure.entity_membership
 
     def ef(df: pl.DataFrame) -> pl.DataFrame:
         return entity_features(df, "entity", "period", list(MEASURES))

@@ -743,7 +743,9 @@ class PanelModel:
                 mask, info = np.zeros_like(mask), {"periods": 0, "entities": 0, "runs": 0}
             if info["periods"]:
                 if rows_cnt:
-                    info = {**info, "entities": counted(mask.any(axis=1))}
+                    # numpy 2.4's stub types any(axis=1) as a scalar or an array (2.5's: an
+                    # array, where this ignore is unused; warn_unused_ignores is off)
+                    info = {**info, "entities": counted(mask.any(axis=1))}  # type: ignore[arg-type]
                 outage_info[c] = info
                 excluded |= mask
         exposure_info: dict[str, Any] = {}
