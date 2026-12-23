@@ -189,6 +189,8 @@ MIN_EVIDENCE_ROWS = 100
 MAX_EVIDENCE_RATIO = 0.1
 #: most distinct values of an attribute that can be the anchor of its group
 ANCHOR_MAX_LEVELS = 64
+#: a key is shared by two values of an attribute when the second holds this share of its rows
+SHARED_KEY_SHARE = 0.2
 #: ... when the joint model is the chain copula, which models a nominal column of up to this
 #: many values as atoms, each drawn whole (ADR-0008's ``MAX_ATOMS``; ADR-0023)
 CHAIN_ANCHOR_LEVELS = 255
@@ -938,6 +940,8 @@ class EntityPlan:
 
     tables: list[EntityTable] = field(default_factory=list)
     diagnostics: dict[str, Any] = field(default_factory=dict)
+    #: for whoever runs the fit, never stored: keys that several values of an attribute share
+    shared_keys: list[str] = field(default_factory=list)
     notes: dict[str, str] = field(default_factory=dict)
 
     def __bool__(self) -> bool:
@@ -1176,6 +1180,43 @@ class _Detector:
             consistent = 1.0
         return _Edge(key, attribute, rows, verdict.exceptions, shuffled, kept_keys, coverage,
                      False, served, consistent, verdict)
+
+    def shared(self, e: _Edge) -> str | None:
+        """What to tell the user when keys of an applied edge belong to several values of the
+        attribute (one site code used by two regions): the table gives such a key one
+        value, so the rows of the others are not generated. Not dirt: a second value held by
+        at least the support minimum of the key's rows and ``SHARED_KEY_SHARE`` of them. For a
+        detected edge only an attribute of few values is read (a second phone number is not a
+        second business)."""
+        if not e.declared and self.levels(e.attribute) > ANCHOR_MAX_LEVELS:
+            return None
+        k, a = self.coded(e.key), self.coded(e.attribute)
+        both = (k.codes >= 0) & (a.codes >= 0)
+        if not both.any():
+            return None
+        pair, n = np.unique(k.codes[both].astype(np.int64) * a.n_values + a.codes[both],
+                            return_counts=True)
+        key = pair // a.n_values
+        rows = np.bincount(key, weights=n, minlength=k.n_values)
+        top = np.zeros(k.n_values)
+        np.maximum.at(top, key, n)
+        # (of equal largest values the first is the key's; the others are second values)
+        first = np.zeros(k.n_values, dtype=np.int64) - 1
+        for i in np.flatnonzero(n == top[key]):
+            if first[key[i]] < 0:
+                first[key[i]] = i
+        second = first[key] != np.arange(key.size)
+        real = second & (n >= self.support) & (n >= SHARED_KEY_SHARE * rows[key])
+        if not real.any():
+            return None
+        which = np.unique(key[real])
+        lost = float(n[real].sum()) / max(self.df.height, 1)
+        names = ", ".join(repr(k.labels[i]) for i in which[:3]) + (", ..." if which.size > 3
+                                                                   else "")
+        return (f"{which.size} value(s) of {e.key!r} ({names}) belong to more than one "
+                f"{e.attribute!r}, on {lost:.1%} of the rows; generated rows hold each value "
+                f"of {e.key!r} with its usual {e.attribute!r} only, so those rows are not "
+                f"reproduced")
 
     # -- tables -------------------------------------------------------------------------------
     def rest(self, attr: _Attribute, a: _Coded, open_rows: np.ndarray) -> None:
@@ -1482,6 +1523,9 @@ def plan_entities(df: pl.DataFrame, columns: Sequence[ColumnSchema],
         plan.tables.append(table)
         diag["applied"].append({**info, "source": table.source})
         for e in members:
+            told = det.shared(e)
+            if told is not None:
+                plan.shared_keys.append(told)
             if e.attribute in followed:
                 note = (f"anchor of the {table.source} entity group of {key!r}: modeled as "
                         f"before; a generated key that belongs to another value of this "

@@ -20,6 +20,7 @@ regular-series model and the temporal metrics.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -27,6 +28,7 @@ import numpy as np
 import polars as pl
 
 from ectype.errors import ProfilingError
+from ectype.rng import stream
 
 if TYPE_CHECKING:
     from ectype.fingerprint.schema import DisclosurePolicySpec
@@ -213,9 +215,202 @@ def months_of(freq: str) -> int:
 # ---------------------------------------------------------------------------------------------
 
 
+#: the cycle test (``_cycles_agree``): the shortest period it reads (a shorter one has too few
+#: harmonics to hide in), the numbers of cycles it takes, the least mean correlation between
+#: cycles, and the largest share of shifted copies that may agree as well as the series does.
+#: Calibrated on AR(1), random-walk, curved-trend, level-shift and outlier series of 3 to 6
+#: cycles: it adds at most 3 false finds in 100, most kinds below 1
+MIN_CYCLE_PERIOD = 12.0
+CYCLE_RANGE = (3, 20)
+MIN_CYCLE_CORR = 0.3
+CYCLE_P = 0.005
+CYCLE_SHIFTS = 999
+#: how much of a well-known season's pattern a fraction of it must repeat to be a season too
+#: (echoes of one peak: at most 0.12; quarters beside a yearly peak as high: 0.40 and more)
+MIN_OWN_SHARE = 0.35
+
+
+def _cycles(n: int, period: float) -> np.ndarray:
+    """First steps of the whole cycles of ``period`` in ``n`` steps."""
+    starts = np.round(np.arange(int(n // period) + 2) * period).astype(np.int64)
+    return starts[starts + int(period) <= n]
+
+
+def _cycles_agree(y: np.ndarray, period: float, min_rows: int = 1,
+                  without: Callable[[np.ndarray], np.ndarray] | None = None) -> bool:
+    """Whether the cycles of ``period`` repeat one another in place.
+
+    The FFT misses a season that is a short peak (a holiday): its power lies in many harmonics,
+    each too weak on its own in the few years of a table (2026-12-23). Here the cycles are
+    compared as they are: the mean correlation between them, with a cubic trend of the series
+    and each cycle's own line removed, must be at least ``MIN_CYCLE_CORR`` and be reached by at
+    most ``CYCLE_P`` of the copies in which every cycle is turned by a random number of steps
+    (which keeps each cycle's shape and its autocorrelation, and breaks the common calendar).
+
+    ``min_rows``: the policy's minimum. The agreement must then hold as well without the
+    ``min_rows - 1`` source rows that carry most of it, taken out one at a time, so that fewer
+    rows than the minimum do not make a season (ADR-0031). A step of ``y`` is one row, unless
+    ``without`` is given: it takes the weight of each step in the agreement, takes out the row
+    that adds most to it and returns the series estimated from the rest.
+    """
+    n, size = y.size, int(period)
+    starts = _cycles(n, period)
+    k = starts.size
+    if period < MIN_CYCLE_PERIOD or not CYCLE_RANGE[0] <= k <= CYCLE_RANGE[1]:
+        return False
+    u = np.linspace(-1.0, 1.0, n)
+    v = np.arange(size) - (size - 1) / 2.0
+    at = starts[:, None] + np.arange(size)[None, :]
+    turns = stream(0, "temporal", "cycles", size).integers(0, size, (CYCLE_SHIFTS, k))
+
+    def shapes(x: np.ndarray, use: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+        """The cycles, each scaled to length one, and those lengths. The steps left out take
+        no part in the trend or in their cycle's line, and count as zero."""
+        floor = 1e-9 * max(float(np.max(np.abs(x))), 1e-300)
+        fit = np.polynomial.legendre.legfit(u[use], x[use], 3)
+        z = (x - np.polynomial.legendre.legval(u, fit))[at]
+        w = use[at].astype(np.float64)
+        rows = np.maximum(w.sum(axis=1, keepdims=True), 1.0)
+        vc = v - (w @ v)[:, None] / rows
+        z = z - (w * z).sum(axis=1, keepdims=True) / rows
+        slope = (w * z * vc).sum(axis=1) / np.maximum((w * vc ** 2).sum(axis=1), 1e-300)
+        z = (z - slope[:, None] * vc) * w
+        length = np.sqrt((z ** 2).sum(axis=1))
+        return (z / length[:, None], length) if np.all(length > floor) else None
+
+    def agreement(total: np.ndarray) -> np.ndarray:
+        return ((total ** 2).sum(axis=-1) - k) / (k * (k - 1))
+
+    def agree(z: np.ndarray) -> bool:
+        seen = float(agreement(z.sum(axis=0)))
+        if seen < MIN_CYCLE_CORR:
+            return False
+        total = np.zeros((CYCLE_SHIFTS, size))
+        for c in range(k):
+            total += z[c][(np.arange(size)[None, :] + turns[:, c, None]) % size]
+        as_good = int((agreement(total) >= seen).sum())
+        return (1 + as_good) / (CYCLE_SHIFTS + 1) <= CYCLE_P
+
+    use = np.ones(n, dtype=bool)
+    got = shapes(y, use)
+    if got is None or not agree(got[0]):
+        return False
+    for _ in range(max(int(min_rows), 1) - 1):
+        z, length = got
+        others = z.sum(axis=0) - z
+        if without is None:
+            use[at.ravel()[int(np.argmax(np.where(use[at], z * others, -np.inf)))]] = False
+        else:
+            weight = np.zeros(n)
+            weight[at] = others / length[:, None]
+            y = without(weight)
+        got = shapes(y, use)
+        if got is None or float(agreement(got[0].sum(axis=0))) < MIN_CYCLE_CORR:
+            return False
+    return min_rows <= 1 or agree(got[0])
+
+
+def _without_season(y: np.ndarray, period: float) -> np.ndarray:
+    """``y`` less its mean at each step of the cycle (after a straight line)."""
+    t = np.arange(y.size, dtype=np.float64)
+    x = y - np.polyval(np.polyfit(t, y, 1), t)
+    size = int(period)
+    pos = np.minimum(np.mod(t, period).astype(np.int64), size - 1)
+    count = np.bincount(pos, minlength=size)
+    return np.asarray(x - (np.bincount(pos, weights=x, minlength=size)
+                           / np.maximum(count, 1))[pos])
+
+
+def _repeats_within(y: np.ndarray, period: float, q: float) -> bool:
+    """Whether ``q``, a whole fraction of ``period``, is a season of its own (a quarter that
+    comes back four times a year) and not a harmonic of a peak that comes once.
+
+    Folded at ``period / h``, a pattern that comes once keeps ``1 / h`` of its variance, and
+    one that comes ``h`` times keeps all of it: the share kept, rescaled so that these are 0
+    and 1, must be at least ``MIN_OWN_SHARE``."""
+    h = round(period / q)
+    if h < 2 or abs(y.size / q - h * y.size / period) > 1.0:
+        return False
+    t = np.arange(y.size, dtype=np.float64)
+    x = y - np.polyval(np.polyfit(t, y, 1), t)
+    whole = float(np.sum((x - _without_season(y, period)) ** 2))
+    part = float(np.sum((x - _without_season(y, period / h)) ** 2))
+    return whole > 0.0 and (part / whole - 1.0 / h) / (1.0 - 1.0 / h) >= MIN_OWN_SHARE
+
+
+def whole_fractions(periods: list[float], n: int, cadence: str | None) -> list[float]:
+    """The periods of a fit over ``n`` steps, with one that is a whole fraction of a longer one,
+    as far as ``n`` steps can tell, set to that fraction. A quarter estimated as 3.0015 months
+    beside a year of 12 is nearly, not exactly, the year's fourth harmonic: the two together
+    then take large weights that cancel at some years and not at others. A well-known period of
+    the cadence stays as it is (7 days are not a fraction of a year)."""
+    known = KNOWN_PERIODS.get(cadence or "", ())
+    out = []
+    for q in periods:
+        for p in periods:
+            h = round(p / q)
+            if q not in known and h >= 2 and abs(n / q - h * n / p) <= 0.5:
+                q = p / h
+                break
+        out.append(q)
+    return out
+
+
 def detect_periods(y: np.ndarray, *, max_periods: int = 3, cadence: str | None = None,
-                   min_cycles: float = 2.0, threshold: float = 25.0) -> list[float]:
-    """Dominant seasonal periods (in steps) by FFT of the linearly detrended series.
+                   min_cycles: float = 2.0, threshold: float = 25.0,
+                   min_rows: int = 1,
+                   without: Callable[[], Callable[[np.ndarray], np.ndarray]] | None = None
+                   ) -> list[float]:
+    """Dominant seasonal periods (in steps) of the series.
+
+    The peaks of the FFT (:func:`_fft_periods`), and the well-known periods for ``cadence``
+    whose cycles repeat one another (:func:`_cycles_agree`), which finds a season that is a
+    short peak. With a well-known period of 3 to 20 cycles, the other periods are read with its
+    season taken out, so that the harmonics of a peak are not taken for seasons of their own;
+    a fraction of it that repeats within it (a quarter) stays (:func:`_repeats_within`).
+    ``min_rows`` and ``without`` (which starts anew, with every row, at each call): see
+    :func:`_cycles_agree`.
+    """
+    x = np.asarray(y, dtype=np.float64)
+    x = x[np.isfinite(x)]
+    found = _fft_periods(x, max_periods=max_periods, cadence=cadence, min_cycles=min_cycles,
+                         threshold=threshold)
+    if x.size < 8:
+        return found
+    for p in KNOWN_PERIODS.get(cadence or "", ()):
+        if (p < MIN_CYCLE_PERIOD
+                or not CYCLE_RANGE[0] <= _cycles(x.size, p).size <= CYCLE_RANGE[1]):
+            continue
+        short = [q for q in found if q < 0.5 * p]
+
+        def less(z: np.ndarray, short: list[float] = short) -> np.ndarray:
+            for q in short:
+                z = _without_season(z, q)
+            return z
+
+        again = None
+        if without is not None and min_rows > 1:
+            step = without()
+
+            def again(w: np.ndarray, step: Any = step, less: Any = less) -> np.ndarray:
+                return np.asarray(less(step(w)))
+
+        if p in found or _cycles_agree(less(x), p, min_rows, again):
+            rest = _fft_periods(_without_season(x, p), max_periods=max_periods,
+                                cadence=cadence, min_cycles=min_cycles, threshold=threshold)
+            # (what is left beside the season's own peak, within the window's lobe, is its
+            # remainder: cycles of a source calendar are not exactly the period long)
+            own = [q for q in found if q < p and _repeats_within(x, p, q)]
+            keep = own + [q for q in rest if abs(x.size / q - x.size / p) > 2.0
+                          and all(abs(x.size / q - x.size / o) > 2.0 for o in own)]
+            keep = keep[:max(max_periods - 1, 0)]
+            found = sorted([p, *keep])
+    return found
+
+
+def _fft_periods(y: np.ndarray, *, max_periods: int, cadence: str | None,
+                 min_cycles: float, threshold: float) -> list[float]:
+    """Seasonal periods by FFT of the linearly detrended series.
 
     A peak must be a local maximum with power above ``threshold`` x the median power of the
     neighbouring frequency bins (a local background, robust to red AR noise) and span

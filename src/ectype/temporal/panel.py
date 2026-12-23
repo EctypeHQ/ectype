@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, cast
 
@@ -66,6 +67,7 @@ from ectype.temporal.detect import (
     format_duration,
     is_calendar,
     is_temporal_dtype,
+    whole_fractions,
 )
 from ectype.temporal.panel_parts import (
     DEVIATION_WIDEN,
@@ -800,13 +802,16 @@ class PanelModel:
         else:
             found: set[float] = set()
             for k in range(len(series)):
-                found.update(detect_periods(deltas[k], cadence=ck.cadence,
-                                            max_periods=max_periods))
+                found.update(detect_periods(
+                    deltas[k], cadence=ck.cadence, max_periods=max_periods, min_rows=m_cnt,
+                    without=lambda k=k: _less_rows(  # type: ignore[misc]
+                        X[k], deltas[k], min_slope,
+                        pol if m_cnt > 1 and by_ent else None)))
             per = []
             for p in sorted(found):
                 if not per or p > 1.05 * per[-1]:
                     per.append(p)
-            per = per[:max_periods]
+            per = whole_fractions(per[:max_periods], T, ck.cadence)
         per = [p for p in per if 2.0 <= p < T / 2.0]
         self.periods = [coarsen(p, pol) for p in per]
         for k, c in enumerate(series):
@@ -1835,6 +1840,28 @@ def _time_effects(y: np.ndarray, iters: int = 50, min_slope_rows: int = 8,
         ok = np.isfinite(delta)
         delta = np.interp(idx, idx[ok], delta[ok])
     return delta
+
+
+def _less_rows(y: np.ndarray, delta: np.ndarray, min_slope_rows: int,
+               policy: DisclosurePolicySpec | None) -> Callable[[np.ndarray], np.ndarray]:
+    """For :func:`detect_periods`: each call takes the weight of every period in a seasonal
+    pattern, leaves out the row that adds most to that pattern, and returns the time effects
+    of the rows still in."""
+    y, delta = y.copy(), delta.copy()
+
+    def step(weight: np.ndarray) -> np.ndarray:
+        nonlocal delta
+        seen = np.isfinite(y)
+        rows = np.maximum(seen.sum(axis=1, keepdims=True), 1)
+        res = np.where(seen, y - delta, 0.0)
+        res = res - res.sum(axis=1, keepdims=True) / rows
+        # what the period's mean loses with the row
+        moves = res / np.maximum(seen.sum(axis=0) - 1, 1)
+        y.ravel()[int(np.argmax(np.where(seen, moves * weight, -np.inf)))] = np.nan
+        delta = _time_effects(y, min_slope_rows=min_slope_rows, policy=policy)
+        return delta
+
+    return step
 
 
 def _block_diag(blocks: list[np.ndarray]) -> np.ndarray:

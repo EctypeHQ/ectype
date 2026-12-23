@@ -332,6 +332,7 @@ panel output, as `output="panel"` does. The report then has:
 | `panel.peak` | The largest values against the entity's typical level: the policy's upper clip bound of value over entity median. | log ratio |
 | `panel.range` | Share of rows outside the column's stored range. | absolute |
 | `panel.state` | For a discrete state column: the share of its usual value. | absolute |
+| `panel.season` | Likeness to the same time one season earlier: the mean over entities of each entity's correlation between its values one natural cycle apart (52 weeks, 12 months, 7 and 365 days). Read whether or not the model found a season, so a season the fit missed fails here. | absolute |
 
 Each target stores its value and a sampling standard deviation from a bootstrap over
 entities (30 resamples; binomial for a state share). Its tolerance is
@@ -339,7 +340,9 @@ entities (30 resamples; binomial for a state share). Its tolerance is
 (rows for a state share) and floors of 0.02 to 0.10 per target (`validation.panel.FLOORS`).
 The verdict is the sealed verdict's: Benjamini-Hochberg over the panel targets at the chosen
 sensitivity. A panel fingerprint written before 0.2 has no panel targets; its output gets the
-structural checks only, and the section's notes say so.
+structural checks only, and the section's notes say so. The `panel.season` targets (0.3.3) are
+judged as a family of their own, so they do not change the verdict on the others; a history or
+an output shorter than two cycles, or one, is reported as "season not assessed".
 
 Row-level output of a table that has one row per entity and period gets an information line
 `grid` instead: how many rows repeat a pair that is unique in the source, and the options that

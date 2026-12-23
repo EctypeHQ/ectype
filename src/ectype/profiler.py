@@ -1640,6 +1640,11 @@ class Profiler:
                             f"{', '.join(summarised)} stored as a coarse location/scale summary "
                             f"(mean and standard deviation; shape and tails are not preserved)"]
                            if summarised else [])
+        if entity_plan.shared_keys:
+            warnings.warn("entity groups: " + "; ".join(entity_plan.shared_keys)
+                          + ". To keep them, give each its own key before fitting (for "
+                          "example the two columns joined into one), or leave the group out "
+                          "(entities=, structure=\"confirmed\")", UserWarning, stacklevel=3)
         # up to 2 m - 1 rows the fourth form brings every numeric value to one value (at
         # 2 m - 1 both sides meet at the middle; ADR-0031, "Small tables"): the fit says so,
         # names the level for tables this small, and quotes no count below the minimum

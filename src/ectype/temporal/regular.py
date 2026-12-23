@@ -56,6 +56,7 @@ from ectype.temporal.detect import (
     is_calendar,
     is_temporal_dtype,
     months_of,
+    whole_fractions,
 )
 from ectype.types import LogicalType
 
@@ -427,12 +428,12 @@ class RegularSeriesModel:
             found: set[float] = set()
             for c in cols:
                 found.update(detect_periods(full[c].to_numpy(), cadence=self.cadence,
-                                            max_periods=max_periods))
+                                            max_periods=max_periods, min_rows=m_cnt))
             per = []
             for p in sorted(found):   # merge near-identical estimates from different columns
                 if not per or p > 1.05 * per[-1]:
                     per.append(p)
-            per = per[:max_periods]
+            per = whole_fractions(per[:max_periods], self.n_steps, self.cadence)
         per = [p for p in per if 2.0 <= p < self.n_steps / 2.0]
         self.periods = [coarsen(p, pol) for p in per]
         self.decomposition = "mstl" if (use_mstl and per) else "fourier"

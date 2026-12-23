@@ -226,9 +226,10 @@ def fit_temporal_section(df: pl.DataFrame, columns: list[ColumnSchema],
     from ectype.temporal.panel import PanelModel
 
     if isinstance(model, PanelModel) and model.fit_frame is not None:
-        from ectype.validation.panel import panel_targets
+        from ectype.validation.panel import panel_targets, season_targets
 
         section["panel_targets"] = panel_targets(model, by_name, policy, seed)
+        section["season_targets"] = season_targets(model, policy)
         from ectype.temporal.panel import describe_panel
 
         # what the fit found, in words, for the profile output and the report
@@ -376,10 +377,31 @@ def validate_temporal(fp: Fingerprint, synthetic: pl.DataFrame) -> dict[str, Any
         results.append({"id": t["id"], "metric": t["metric"], "columns": t["columns"],
                         "distance": d, "tolerance": t["tolerance"],
                         "passed": d <= t["tolerance"]})
+    season = data.get("season_targets") or {}
+    short = list(season.get("not_assessed", []))
+    for t in season.get("targets", []):
+        # a panel's likeness to the same time one season earlier (validation.panel)
+        from ectype.validation import panel as pv
+
+        row = {"id": t["id"], "metric": t["metric"], "columns": [t["column"]]}
+        try:
+            value, n = pv.measure_target(t, synthetic, data["entity_col"], data["time_col"],
+                                         policy)
+            d, tol = pv.distance(t["metric"], float(t["value"]), value), pv.tolerance(t, n)
+        except Exception as e:
+            results.append({**row, "distance": None, "passed": False, "reason": str(e)})
+            continue
+        if n == 0:
+            # the output is shorter than the cycle: nothing to compare, not a failure
+            short.append(t["lag"])
+            continue
+        results.append({**row, "distance": d, "tolerance": tol, "passed": bool(d <= tol)})
     n_pass = sum(1 for r in results if r["passed"])
     out = {"section": "temporal", "n_targets": len(results), "n_passed": n_pass,
            "passed": bool(results) and n_pass == len(results), "results": results,
            "assumptions": data.get("assumptions", [])}
+    if short:
+        out["season_not_assessed"] = sorted(set(short))
     if not results:
         # zero checks is not evidence of temporal fidelity
         out["reason"] = "no temporal targets"

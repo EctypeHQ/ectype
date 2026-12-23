@@ -86,8 +86,11 @@ from dataclasses import dataclass, field
 from statistics import NormalDist
 from typing import Any
 
+from scipy import stats
+
 from ectype._version import __version__
 from ectype.fingerprint.core import Fingerprint
+from ectype.fingerprint.disclosure import OTHER
 from ectype.fingerprint.schema import Target
 from ectype.types import LogicalType, Role
 from ectype.validation.report import (
@@ -165,6 +168,32 @@ def _categories(fp: Fingerprint, column: str) -> list[str] | None:
         return [str(x) for x in fp.arrays.get(ref).tolist()]
     except Exception:
         return None
+
+
+def _label_rows(fp: Fingerprint, column: str) -> dict[str, float]:
+    """Rows of each stored label of ``column``: its stored share of the source's rows."""
+    spec = fp.manifest.model.marginals.get(column)
+    labels, n = _categories(fp, column), _positive(fp.manifest.dataset.source_records)
+    if spec is None or labels is None or n is None or "probs" not in spec.arrays:
+        return {}
+    try:
+        probs = [float(x) for x in fp.arrays.get(spec.arrays["probs"]).tolist()]
+    except Exception:
+        return {}
+    return {x: p * n for x, p in zip(labels, probs)} if len(labels) == len(probs) else {}
+
+
+def _near_pooling(rows: float | None, n_here: float | None, n_there: float | None,
+                  support: int, level: float) -> bool:
+    """Whether a label stored in one fingerprint on ``rows`` rows may be missing in the other
+    by chance: the other pools a label seen on fewer than ``support`` rows, so it may have
+    seen it on up to ``support - 1``. True when ``rows`` against that many, at the two sizes,
+    is no significant difference (one-sided binomial, at ``level``). Unknown sizes: False."""
+    if rows is None or n_here is None or n_there is None:
+        return False
+    here, there = int(round(rows)), max(int(support), 1) - 1
+    p = float(stats.binom.sf(here - 1, here + there, n_here / (n_here + n_there)))
+    return p > level
 
 
 def fingerprint_categories(fp: Fingerprint, column: str) -> list[str] | None:
@@ -564,6 +593,9 @@ class DriftReport(ReportShell):
             lines.append(f"  role of {c} changed: {v['a']} -> {v['b']}")
         for c, v in s["category_changes"].items():
             lines.append(f"  categories of {c}: {v['added']} added, {v['removed']} removed")
+        for c, v in (s.get("category_near_limit") or {}).items():
+            lines.append(f"  rare categories of {c} stored in one fingerprint only, as chance "
+                         f"allows (not counted as drift): {sorted(v['added'] + v['removed'])}")
         if s.get("pseudonymised"):
             lines.append("  pseudonymised columns (tokens differ between fingerprints; compared "
                          "by level-frequency profile): " + ", ".join(s["pseudonymised"]))
@@ -628,6 +660,10 @@ class DriftReport(ReportShell):
                      esc(f"added {v['added']}; removed {v['removed']}")]
                     for c, v in s["category_changes"].items()])
         notes = "".join(f'<div class="note">{esc(x)}</div>' for x in s.get("notes", []))
+        for c, v in (s.get("category_near_limit") or {}).items():
+            notes += ('<div class="note">' + esc(
+                f"{c}: rare categories stored in one fingerprint only, as chance allows (not "
+                f"counted as drift): {sorted(v['added'] + v['removed'])}") + "</div>")
         parts.append('<section class="card"><h2>Schema drift</h2>' + notes
                      + html_table(["", "column", "change"], srows,
                                   empty="No schema changes.") + "</section>")
@@ -690,6 +726,8 @@ def compare(a: Fingerprint, b: Fingerprint, *, seed: int = 0,
     type_changes: dict[str, dict[str, str]] = {}
     role_changes: dict[str, dict[str, str]] = {}
     category_changes: dict[str, dict[str, list[str]]] = {}
+    label_changes: dict[str, tuple[list[str], list[str]]] = {}
+    n_labels = 0
     notes: list[str] = []
     # columns whose labels are stand-in tokens in either fingerprint (never comparable)
     pseudonyms = {name for name in ca if name in cb
@@ -711,10 +749,29 @@ def compare(a: Fingerprint, b: Fingerprint, *, seed: int = 0,
         if sa is None or sb is None:
             notes.append(f"{name}: category set available in only one fingerprint")
             continue
+        n_labels += len(set(sa) | set(sb))
         plus = sorted(set(sb) - set(sa))
         minus = sorted(set(sa) - set(sb))
         if plus or minus:
-            category_changes[name] = {"added": plus, "removed": minus}
+            label_changes[name] = (plus, minus)
+    # a rare label is stored in one fingerprint and pooled in the other by chance: only a
+    # change that sampling around the pooling limit does not explain is a change of the schema
+    # (at level q over all the labels compared: each could have been the one that differs)
+    category_near_limit: dict[str, dict[str, list[str]]] = {}
+    n_a, n_b = _positive(ma.dataset.source_records), _positive(mb.dataset.source_records)
+    level = q / max(n_labels, 1)
+    for name, (plus, minus) in label_changes.items():
+        in_a, in_b = _label_rows(a, name), _label_rows(b, name)
+        near_plus = [x for x in plus if x == OTHER or _near_pooling(
+            in_b.get(x), n_b, n_a, ma.disclosure_policy.min_category_support, level)]
+        near_minus = [x for x in minus if x == OTHER or _near_pooling(
+            in_a.get(x), n_a, n_b, mb.disclosure_policy.min_category_support, level)]
+        if near_plus or near_minus:
+            category_near_limit[name] = {"added": near_plus, "removed": near_minus}
+        clear = {"added": [x for x in plus if x not in near_plus],
+                 "removed": [x for x in minus if x not in near_minus]}
+        if clear["added"] or clear["removed"]:
+            category_changes[name] = clear
 
     # ---- policy -----------------------------------------------------------------------------
     pa = ma.disclosure_policy.model_dump(mode="json")
@@ -770,6 +827,7 @@ def compare(a: Fingerprint, b: Fingerprint, *, seed: int = 0,
     }
     schema = {"added": added, "removed": removed, "type_changes": type_changes,
               "role_changes": role_changes, "category_changes": category_changes,
+              "category_near_limit": category_near_limit,
               "notes": notes, "pseudonymised": sorted(pseudonyms)}
     return DriftReport(header=header, schema=schema, policy_warnings=policy_warnings,
                        targets=results, sections=sections, unmatched=unmatched, errors=errors,

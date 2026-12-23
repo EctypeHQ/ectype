@@ -388,7 +388,12 @@ print(fp_events.manifest.temporal.model_dump()["assumptions"])
 ['event arrivals follow a stationary poisson process in calendar-adjusted operational time', 'categorical marks follow first-order Markov chains within each sequence']
 ```
 
-In short: a generated future period is a simulation under these assumptions, not a forecast.
+In short: a generated future period is a simulation under these assumptions, not a forecast. For
+planning, use a forecast; the same week last year is a baseline to beat first.
+
+A panel has one seasonal shape for all its entities (an entity may have a strength of its own).
+Where groups of entities peak at different times of the year, the total keeps its season and
+the single entities lose part of theirs; the `panel.season` check reports it.
 Lagged associations in the output reflect what the model stored, not causal effects.
 
 To change seasonal strength for a scenario, use `mutate(fp, seasonality_strength={"sales": 0.5})`

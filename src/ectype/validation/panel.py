@@ -20,7 +20,15 @@ periods left out), per value column:
 ``panel.range``    share of rows outside the column's stored range (the schema's bounds),
                    its standard deviation from a bootstrap of entities
 ``panel.state``    for a discrete state column: the share of its dominant value
+``panel.season``   likeness to the same time one season earlier: the mean over entities of
+                   the entity's own correlation between its values one natural cycle of the
+                   cadence apart (52 weeks, 12 months, 7 and 365 days), on the log scale for a
+                   positive column. Read at the natural cycle whether or not the model found
+                   a season, so a season the fit missed fails here
 =================  =====================================================================
+
+``panel.season`` targets are kept in a list of their own (``season_targets``), which engines
+before 0.3.3 pass over; a cycle the history is too short for is listed as not assessed.
 
 Entity statistics use entities with at least 3 periods, and are stored only when there are at
 least ``min_category_support`` such entities. Every count and share a target stores (its
@@ -60,13 +68,25 @@ from ectype.fingerprint.disclosure import (
 from ectype.fingerprint.schema import DisclosurePolicySpec
 from ectype.rng import stream
 from ectype.temporal._counting import entities_counted
+from ectype.temporal.detect import epoch_us
 
 #: noise floor per metric (in the metric's distance units)
 FLOORS = {"panel.spread": 0.03, "panel.within": 0.05, "panel.step": 0.05, "panel.lag1": 0.02,
-          "panel.peak": 0.10, "panel.range": 0.005, "panel.state": 0.005}
+          "panel.peak": 0.10, "panel.range": 0.005, "panel.state": 0.005,
+          "panel.season": 0.10}
 ENTITY_METRICS = ("panel.spread", "panel.within", "panel.step", "panel.lag1", "panel.peak")
 LOG_DISTANCE = ("panel.within", "panel.step", "panel.peak")
 N_BOOT = 30
+#: natural cycles (whole steps) per cadence at which ``panel.season`` is read, and the length of
+#: one step in microseconds (a month and a quarter: their mean length)
+SEASON_LAGS: dict[str, tuple[int, ...]] = {
+    "1d": (7, 365), "1h": (24, 168), "30m": (48, 336), "15m": (96, 672), "1m": (60, 1440),
+    "7d": (52,), "1w": (52,), "1mo": (12,), "3mo": (4,)}
+_STEP_US = {"1d": 86_400e6, "1h": 3_600e6, "30m": 1_800e6, "15m": 900e6, "1m": 60e6,
+            "7d": 604_800e6, "1w": 604_800e6, "1mo": 30.4375 * 86_400e6,
+            "3mo": 91.3125 * 86_400e6}
+#: an entity's correlation needs this many pairs of values one cycle apart
+MIN_SEASON_PAIRS = 8
 
 
 def _frame(df: pl.DataFrame, entity: str, time: str, col: str) -> pl.DataFrame:
@@ -161,6 +181,69 @@ def _boot_sd(d: pl.DataFrame, entity: str, positive: bool, policy: DisclosurePol
                            if math.isfinite(m[k]) and math.isfinite(ref[k]) else math.nan)
     return {k: float(np.nanstd(v)) if np.isfinite(v).any() else math.nan
             for k, v in vals.items()}
+
+
+def season_likeness(d: pl.DataFrame, entity: str, time: str, cadence: str, lag: int,
+                    positive: bool) -> np.ndarray:
+    """Each entity's correlation between its values ``lag`` steps apart, for the entities with
+    enough pairs (at least ``MIN_SEASON_PAIRS`` and half a cycle), in the entities' order.
+    ``d``: a frame from :func:`_frame`."""
+    if d.height == 0:
+        return np.zeros(0)
+    t = epoch_us(d[time]).astype(np.float64)
+    step = np.rint((t - float(np.min(t))) / _STEP_US[cadence]).astype(np.int64)
+    y = d["y"].to_numpy().astype(np.float64)
+    if positive:
+        y = np.log1p(np.maximum(y, 0.0))
+    a = pl.DataFrame({"e": d[entity], "k": step, "a": y})
+    b = pl.DataFrame({"e": d[entity], "k": step + lag, "b": y})
+    j = a.join(b, on=["e", "k"], how="inner").sort("e", "k")
+    out = []
+    for _, g in j.group_by("e", maintain_order=True):
+        if g.height < max(MIN_SEASON_PAIRS, lag // 2):
+            continue
+        u = g["a"].to_numpy() - float(np.mean(g["a"].to_numpy()))
+        v = g["b"].to_numpy() - float(np.mean(g["b"].to_numpy()))
+        den = math.sqrt(float(u @ u) * float(v @ v))
+        if den > 1e-12:
+            out.append(float(u @ v) / den)
+    return np.asarray(out, dtype=np.float64)
+
+
+def season_targets(model: Any, policy: DisclosurePolicySpec) -> dict[str, Any]:
+    """The ``panel.season`` targets of a fitted panel model, and the natural cycles its history
+    is too short for. Same rows, same minimum of entities and same coarsening as the other
+    statistics over entities (:func:`panel_targets`)."""
+    df = model.fit_frame
+    e, t = model.entity_col, model.time_col
+    cadence = str(model.cadence)
+    lags = SEASON_LAGS.get(cadence, ())
+    targets: list[dict[str, Any]] = []
+    n_ent = int(df[e].n_unique())
+    m_sup = max(1, policy.min_category_support)
+    rows_counted = count_minimum(policy) > 1 and not entities_counted()
+    short = [lag for lag in lags if model.n_steps < 2 * lag]
+    for c in model.value_cols:
+        plan = model.plans[c]
+        if plan.kind == "state":
+            continue
+        d = _frame(df, e, t, c)
+        if rows_counted:
+            d = d.filter(pl.len().over(e) >= count_minimum(policy))
+        positive = plan.scale == "log" or plan.lower is not None
+        for lag in lags:
+            if lag in short:
+                continue
+            r = season_likeness(d, e, t, cadence, lag, positive)
+            if r.size < max(m_sup, 2):
+                continue
+            n = int(r.size) if rows_counted else stored_count(int(r.size), n_ent, policy)
+            targets.append({
+                "id": f"panel.season:{c}:{lag}", "metric": "panel.season", "column": c,
+                "lag": lag, "cadence": cadence, "positive": positive,
+                "value": coarsen(float(np.mean(r)), policy), "n": n,
+                "sd": coarsen(float(np.std(r, ddof=1)) / math.sqrt(r.size), policy)})
+    return {"targets": targets, "not_assessed": short}
 
 
 def panel_targets(model: Any, schemas: dict[str, Any], policy: DisclosurePolicySpec,
@@ -261,6 +344,10 @@ def measure_target(target: dict[str, Any], df: pl.DataFrame, entity: str, time: 
         return ((float(np.mean((y < lo) | (y > hi))) if y.size else math.nan),
                 int(df[entity].n_unique()))
     d = _frame(df, entity, time, c)
+    if k == "panel.season":
+        r = season_likeness(d, entity, time, target["cadence"], int(target["lag"]),
+                            bool(target.get("positive", True)))
+        return (float(np.mean(r)) if r.size else math.nan), int(r.size)
     m = entity_measures(d, entity, bool(target.get("positive", True)), policy)
     return m[k], int(d[entity].n_unique())
 
@@ -281,4 +368,4 @@ def p_value(d: float, tol: float) -> float:
 
 
 __all__ = ["ENTITY_METRICS", "FLOORS", "distance", "entity_measures", "measure_target", "p_value",
-           "panel_targets", "tolerance"]
+           "panel_targets", "season_likeness", "season_targets", "tolerance"]

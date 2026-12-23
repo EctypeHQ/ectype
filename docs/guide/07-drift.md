@@ -62,7 +62,10 @@ more pages viewed, and the device now explains more of the variation in session 
 The report also covers:
 
 - **Schema drift:** added or removed columns, changed logical types or roles, and changed
-  category sets (`drift.schema_changed`). Any schema change counts as drift.
+  category sets (`drift.schema_changed`). Any schema change counts as drift. A rare label can
+  be stored in one fingerprint and pooled in the other by chance; such labels are listed in
+  `drift.schema["category_near_limit"]` and do not count (a one-sided binomial test at the
+  two table sizes, at level `q` over all the labels compared).
 - **Pseudonymised columns:** their tokens are assigned independently in every fingerprint, so
   category sets are not compared. The column's label frequencies are compared as a sorted
   level-frequency profile (a change in how concentrated the column is shows; a relabelling does

@@ -1258,7 +1258,8 @@ print(f"{mixed_up(separate):.1%} of the rows mix two branches without the group,
   at least nine kept keys in ten are consistent on their own. A relationship that leaks a
   little in most keys (a ZIP code and its county) is not a group. Generated rows carry the
   usual value of their key: the exceptions are not reproduced, and their share is in the
-  column's notes. This is the rule of [Dirty rows](#dirty-rows), with "isolated" read as
+  column's notes. When a key belongs to two values for good (one site code used by two
+  regions), the fit warns and names it: give each its own key before fitting. This is the rule of [Dirty rows](#dirty-rows), with "isolated" read as
   "confined to a few keys".
 - **The key.** When two columns determine each other (a company and its phone, a name and a
   registration number), the key is the one that is the better key of the other columns both
@@ -1677,7 +1678,7 @@ ectype inspect orders.dfp --format yaml
 ```text
 Fingerprint: orders
   format version : 0.5.0
-  engine version : 0.3.2
+  engine version : 0.3.3
   created        : …
   source         : 1000 rows x 8 columns
   policy         : standard

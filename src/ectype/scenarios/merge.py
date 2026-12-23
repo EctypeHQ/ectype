@@ -956,6 +956,23 @@ def _merged_references(fps: Sequence[Fingerprint]) -> dict[str, Any]:
     return out
 
 
+def _schema_difference(base: list[tuple[str, str, str]], other: list[tuple[str, str, str]],
+                       i: int) -> str:
+    """What differs between two schemas of (name, logical type, role), in words."""
+    a, b = {c[0]: c[1:] for c in base}, {c[0]: c[1:] for c in other}
+    parts = [f"{n!r} is only in fingerprint {k}" for k, x, y in ((0, a, b), (i, b, a))
+             for n in x if n not in y]
+    for n in a:
+        for what, u, v in zip(("logical type", "role"), a[n], b.get(n, a[n]), strict=True):
+            if u != v:
+                parts.append(f"the {what} of {n!r} is {u} in fingerprint 0 and {v} in "
+                             f"fingerprint {i}")
+    if not parts:
+        return "the columns are in a different order"
+    more = f"; and {len(parts) - 6} more" if len(parts) > 6 else ""
+    return "; ".join(parts[:6]) + more
+
+
 def _check_compatible(fps: Sequence[Fingerprint]) -> None:
     from ectype.scenarios.shared import check_coordinates, check_entities, check_sums
 
@@ -965,10 +982,8 @@ def _check_compatible(fps: Sequence[Fingerprint]) -> None:
         m = fp.manifest
         other = [(c.name, str(c.logical_type), str(c.role)) for c in m.columns]
         if other != sig:
-            diff = sorted({a[0] for a in set(other) ^ set(sig)})
             raise ScenarioError(f"cannot merge: fingerprint {i} has a different schema than "
-                                f"fingerprint 0 (the columns, logical types or roles of "
-                                f"{diff[:6]} differ)")
+                                f"fingerprint 0 ({_schema_difference(sig, other, i)})")
         if m.disclosure_policy != base.disclosure_policy:
             raise ScenarioError(f"cannot merge: fingerprint {i} uses disclosure policy "
                                 f"{m.disclosure_policy.profile!r}, fingerprint 0 uses "

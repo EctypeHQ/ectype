@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.3.3 (2026-12-23)
+
+Fixes for panels and drift. The fingerprint format version is unchanged.
+
+### Fixed
+
+- **A yearly season that is a short peak is found.** In weekly data of three or four years a
+  holiday peak was not recognised as a season, and generated panels and series had none. The
+  known periods of a cadence (from 12 steps up) are now also tested by whether their cycles
+  repeat one another, with and without the few rows that carry most of the pattern: fewer rows
+  than the policy's minimum do not make a season. Fits of
+  series and panels with such a season store and generate something else than before.
+- **Harmonics of a yearly peak are no longer reported as seasons of their own** (a half-year or
+  a 3.5-week period beside the yearly one); a quarter that comes back four times a
+  year stays.
+- **Two samples of one table are no longer "drift" because of rare labels.** A label stored in
+  one fingerprint and pooled in the other, as chance allows, is listed apart and does not
+  decide the verdict or the exit code of `ectype compare`. On 280 random halves of fabricated
+  tables the category sets were called changed 270 times before and 2 times now.
+
+### Added
+
+- **`panel.season`**, a check of panel output against the same time one season earlier, in
+  `validate` and `validate_temporal`. Panel output that lost its season used to pass.
+- **A warning when a key of an entity group belongs to two values** (one site code used by
+  two regions): the rows of one of them are not generated.
+- **The error for fingerprints that cannot be merged says what differs**: the column, and
+  whether it is missing, of another logical type, of another role or in another order.
+
+### Known limits
+
+- Three years of monthly data are too short for the new test, and so is a panel of fewer than
+  about ten entities, or a single series, whose only season is a peak of two or three weeks in
+  three or four years: under `standard` and `strict` it rests on too few rows.
+- A panel has one seasonal shape for all entities. Where groups peak at different times,
+  `panel.season` fails.
+
 ## 0.3.2 (2026-12-01)
 
 0.3.2 closes 198 of the 314 places where fewer rows than the policy's minimum changed what a

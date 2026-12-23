@@ -1051,11 +1051,16 @@ def validate_panel(fp: Fingerprint, df: pl.DataFrame, *,
     e, t = sec["entity_col"], sec["time_col"]
     plans = sec.get("columns") or {}
     pt = sec.get("panel_targets") or {}
+    st = sec.get("season_targets") or {}
+    too_short = set(st.get("not_assessed", []))
     results: list[TargetResult] = []
-    for tg in pt.get("targets", []):
+    for tg in [*pt.get("targets", []), *st.get("targets", [])]:
         dom = ((plans.get(tg["column"]) or {}).get("state") or {}).get("dominant")
         try:
             cand, n_c = pv.measure_target(tg, df, e, t, policy, dom)
+            if tg["metric"] == "panel.season" and n_c == 0:
+                too_short.add(tg["lag"])      # shorter than the cycle: nothing to compare
+                continue
             dist = pv.distance(tg["metric"], float(tg["value"]), float(cand))
             tol = pv.tolerance(tg, n_c)
             results.append(TargetResult(tg["id"], tg["metric"], tg["metric"], [tg["column"]],
@@ -1067,25 +1072,38 @@ def validate_panel(fp: Fingerprint, df: pl.DataFrame, *,
                                         f"{type(exc).__name__}: {exc}"))
     p_values = {r.id: (0.0 if r.error is not None else pv.p_value(r.distance, r.tolerance))
                 for r in results}
-    _, cut = bh_cutoff(list(p_values.values()), q)
-    failed = [r.id for r in results if p_values[r.id] <= cut and not r.passed]
+    # the season targets are a family of their own: judged with the others they would widen the
+    # cut, and a panel target that failed before 0.3.3 could pass because of them
+    seasonal = {r.id for r in results if r.metric == "panel.season"}
+    _, cut = bh_cutoff([p for k, p in p_values.items() if k not in seasonal], q)
+    _, season_cut = bh_cutoff([p for k, p in p_values.items() if k in seasonal], q)
+    failed = [r.id for r in results if not r.passed
+              and p_values[r.id] <= (season_cut if r.id in seasonal else cut)]
     decision = {"rule": "benjamini-hochberg", "sensitivity": sensitivity_label(sensitivity),
                 "q": q, "n_tests": len(results), "n_rejected": len(failed),
                 "p_cut": cut if results else None, "failed": failed, "p_values": p_values}
+    if seasonal:
+        decision["season"] = {"n_tests": len(seasonal), "p_cut": season_cut}
     sealed = Section("sealed", "Panel targets", SEALED_EVIDENCE, results)
     if results:
         sealed.notes.append(
             "Panel output: the panel targets recorded at fit time (between-entity spread, "
             "within-entity variation, lag-1 correlation, change from one period to the next, "
             "largest values against the entity's level, share outside the stored range, "
+            "likeness to the same time one season earlier, "
             "state shares), measured on the rows the model was fitted on (outage and partial "
             "periods left out). Nothing is tuned against them. Each tolerance is 1.96 "
             "bootstrap (or binomial) standard deviations at the two sizes, or the metric's "
-            f"floor; Benjamini-Hochberg over {len(results)} targets "
-            f"(sensitivity {decision['sensitivity']}, q={q:g}).")
+            f"floor; Benjamini-Hochberg over {len(results) - len(seasonal)} targets"
+            + (f", and separately over {len(seasonal)} season target(s) " if seasonal else " ")
+            + f"(sensitivity {decision['sensitivity']}, q={q:g}).")
     else:
         sealed.notes.append("This panel fingerprint records no panel targets (written before "
                             "ADR-0026): only the structural checks apply.")
+    if too_short:
+        sealed.notes.append("Season not assessed at " + ", ".join(
+            str(x) for x in sorted(too_short)) + " steps: the history or the validated output "
+            "is too short for the cycle.")
     calib = Section("calibration", "Calibration targets", CALIBRATION_EVIDENCE, [])
     calib.notes.append("Panel output: a panel model has no calibration targets.")
     constraints = [c for c in constraint_checks(fp, df) if c.error is None]

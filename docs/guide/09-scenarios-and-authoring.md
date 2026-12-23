@@ -59,6 +59,11 @@ scenario: all requested changes achieved
   targets were recomputed on a sample generated from the mutated model
 ```
 
+A mutated share moves **rows** between categories; the values of the numeric columns stay as they
+were and are dealt out again. Twenty percent more rows for one category therefore does not
+raise total sales. `mutate` makes test data; a planning question ("what if this category grows
+by 20%?") is answered by arithmetic on the real table.
+
 ### Every option
 
 Each change is a `{column: value}` mapping, or a scalar together with `column="..."`.
