@@ -505,6 +505,10 @@ class Privacy:
     significant_digits: int | None = None
     identifiers: str = ""                     # identifier rule, as stored ("regenerate")
     smallest_stored_support: int | None = None
+    #: what the minimum counts when not rows (ADR-0029): "distinct values of 'store_id'"
+    unit: str = ""
+    #: what the level protects, and what it does not count (ADR-0029), in sentences
+    level: list[str] = field(default_factory=list)
     personal: list[PersonalColumn] = field(default_factory=list)
     pooled: list[PooledColumn] = field(default_factory=list)
     coarse_columns: list[str] = field(default_factory=list)   # stored as mean and spread only

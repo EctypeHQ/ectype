@@ -762,11 +762,14 @@ def _round_cut_centred(below: float, above: float) -> float:
 
 def detect_functions(df: pl.DataFrame, columns: Sequence[ColumnSchema],
                      policy: DisclosurePolicySpec | str | None = None, *,
-                     exclude: Sequence[str] = ()) -> tuple[list[FunctionSpec], dict[str, Any]]:
+                     exclude: Sequence[str] = (), not_targets: Sequence[str] = ()
+                     ) -> tuple[list[FunctionSpec], dict[str, Any]]:
     """The feature columns of ``df`` that are a function of one other feature column (see the
     module docstring), as :class:`FunctionSpec` in an order in which every base comes before
     the columns computed from it, and a JSON-safe record of what was found and of the near
-    misses. Columns named in ``exclude`` are neither computed nor used as a base."""
+    misses. Columns named in ``exclude`` are neither computed nor used as a base; columns named
+    in ``not_targets`` may be a base but are never computed (the conditioning inputs of a
+    panel fill, ADR-0030)."""
     pol = resolve_policy(policy)
     det = _Detector(df, columns, pol, set(exclude))
     diag: dict[str, Any] = {
@@ -780,8 +783,10 @@ def detect_functions(df: pl.DataFrame, columns: Sequence[ColumnSchema],
     dates = [c for c in det.usable if det.is_date(c)]
     numbers = [c for c in det.usable if det.is_number(c)
                and det.distinct(c.name) >= MIN_DISTINCT_BASE]
+    given = set(not_targets)
     targets = [t for t in (_target(df, c, max(MAX_SEGMENTS, MAX_KEYS), pol) for c in det.usable
-                           if c.logical_type != LogicalType.DATETIME) if t is not None]
+                           if c.logical_type != LogicalType.DATETIME and c.name not in given)
+               if t is not None]
     candidates: dict[str, list[FunctionSpec]] = {}
     pairs = 0
     for t in targets:

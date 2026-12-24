@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -195,7 +196,8 @@ def chow_liu_parents(codes: Mapping[str, np.ndarray], levels: Mapping[str, int],
     return parents, mi_out
 
 
-def stored_level(row: np.ndarray, total: float, policy: DisclosurePolicySpec
+def stored_level(row: np.ndarray, total: float, policy: DisclosurePolicySpec, *,
+                 small: np.ndarray | None = None, pool_held: bool = True
                  ) -> tuple[np.ndarray, float]:
     """``(kept, pool)``: the stored counts a parent level's own row is formed from under a
     minimum above 1 (ADR-0031, R6; place 10). ``row`` holds the level's rows per child cell,
@@ -204,13 +206,15 @@ def stored_level(row: np.ndarray, total: float, policy: DisclosurePolicySpec
     stored partition of the level's stored count (``stored_count`` against ``total``), so the
     row gives back neither the level's exact count nor its cells': a pool below the minimum is
     withheld and its rows go to kept cells as the partition gives them out. ``pool`` is spread
-    over the small cells by the caller."""
+    over the small cells by the caller. Where privacy units count, the caller names the cells
+    too few units hold as well (``small``) and says whether enough hold the pool
+    (``pool_held``), as :func:`level_units` counts them."""
     rare = float(policy.rare_cell_min)
     row = np.asarray(row, dtype=np.float64)
-    small = row < rare
+    small = row < rare if small is None else small
     kept = np.where(small, 0.0, row)
     pooled = float(row[small].sum())
-    pool = pooled if pooled >= rare else 0.0
+    pool = pooled if pooled >= rare and pool_held else 0.0
     n_p = float(row.sum())
     level = stored_count(n_p, total, policy)
     parts = _partition_of_level(np.append(kept, pool), n_p, level, policy)
@@ -252,9 +256,11 @@ def _partition_of_level(parts: np.ndarray, rows: float, level: int,
 
 
 def fit_cpt(child: np.ndarray, parent: np.ndarray, marginal: np.ndarray, k_parent: int,
-            policy: DisclosurePolicySpec, *, pseudo_count: float = PSEUDO_COUNT
-            ) -> tuple[np.ndarray, np.ndarray]:
-    """``(probs, backed_off)`` for ``P(child | parent)`` (see the module docstring)."""
+            policy: DisclosurePolicySpec, *, pseudo_count: float = PSEUDO_COUNT,
+            support: Any = None) -> tuple[np.ndarray, np.ndarray]:
+    """``(probs, backed_off)`` for ``P(child | parent)`` (see the module docstring). With a
+    ``support`` (aligned with the codes) that counts privacy units, a parent level and a cell
+    need ``rare_cell_min`` units, and a remainder below that is dropped (ADR-0029)."""
     marginal = np.asarray(marginal, float)
     marginal = marginal / marginal.sum()
     kc = marginal.size
@@ -264,19 +270,23 @@ def fit_cpt(child: np.ndarray, parent: np.ndarray, marginal: np.ndarray, k_paren
     backed = np.ones(k_parent, dtype=bool)
     stored = count_minimum(policy) > 1
     rows_with_both = float(counts.sum())
+    units = level_units(support, parent, child, k_parent, kc)
     for p in range(k_parent):
         row = counts[p]
         n_p = row.sum()
         # a level's own row needs rare_cell_min rows with m - 1 of them taken away (ADR-0031,
-        # R3): fewer than m empty cells of the child decide no row (``research``: n_p)
-        if count_without(int(n_p), policy) < max(rare, 1.0):
+        # R3): fewer than m empty cells of the child decide no row (``research``: n_p); and as
+        # many privacy units, m - 1 of them taken away, where units count (ADR-0029)
+        if count_without(int(n_p), policy) < max(rare, 1.0) or (
+                units is not None and count_without(int(units[1][p]), policy) < rare):
             continue
-        small = row < rare
+        small = row < rare if units is None else (row < rare) | (units[0][p] < rare)
         if stored:
             # under a minimum above 1 the row is formed from stored counts only (ADR-0031, R6):
             # the pseudo-count's weight over the level's exact count gave the count back, and
             # two children of one parent the number of one child's empty cells in the level
-            kept, pool = stored_level(row, rows_with_both, policy)
+            kept, pool = stored_level(row, rows_with_both, policy, small=small,
+                                      pool_held=units is None or units[2](p, small) >= rare)
             if kept.sum() + pool <= 0:
                 continue
             if pool > 0:
@@ -307,10 +317,29 @@ def fit_cpt(child: np.ndarray, parent: np.ndarray, marginal: np.ndarray, k_paren
     return probs, backed
 
 
+def level_units(support: Any, parent: np.ndarray, child: np.ndarray, k_parent: int, kc: int
+               ) -> tuple[np.ndarray, np.ndarray, Any] | None:
+    """Privacy units per cell and per parent level, and a counter of the units of a parent
+    level's suppressed cells (ADR-0029); ``None`` when rows count."""
+    if support is None or not support.counts_units:
+        return None
+    pc = np.where(np.isfinite(parent), parent, -1).astype(np.int64)
+    cc = np.where(np.isfinite(child), child, -1).astype(np.int64)
+    ok = (pc >= 0) & (cc >= 0)
+    sub = support.take(ok)
+    pc, cc = pc[ok], cc[ok]
+    cells = sub.per_cell(pc, cc, k_parent, kc)
+    levels = sub.per_code(pc, k_parent)
+
+    def rest(p: int, small: np.ndarray) -> int:
+        return sub.unit_count((pc == p) & small[cc])
+    return cells, levels, rest
+
+
 def fit_cpt_tree(codes: Mapping[str, np.ndarray], marginals: Mapping[str, np.ndarray],
                  policy: DisclosurePolicySpec, *, max_parent_levels: int = MAX_PARENT_LEVELS,
                  min_mi: float = MIN_MI, pseudo_count: float = PSEUDO_COUNT,
-                 root_priority: Mapping[str, float] | None = None,
+                 root_priority: Mapping[str, float] | None = None, support: Any = None
                  ) -> dict[str, ConditionalTable]:
     """Learn the Chow-Liu forest and a :class:`ConditionalTable` for every non-root column.
 
@@ -326,7 +355,7 @@ def fit_cpt_tree(codes: Mapping[str, np.ndarray], marginals: Mapping[str, np.nda
             continue
         par = parents[child]
         probs, backed = fit_cpt(codes[child], codes[par], marginals[child], levels[par],
-                                policy, pseudo_count=pseudo_count)
+                                policy, pseudo_count=pseudo_count, support=support)
         out[child] = ConditionalTable(child=child, parent=par, probs=probs, backed_off=backed,
                                       mutual_information=coarsen(mi[child], policy),
                                       pseudo_count=pseudo_count)

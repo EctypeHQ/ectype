@@ -33,7 +33,7 @@ import datetime as dt
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 
 import numpy as np
 import polars as pl
@@ -60,12 +60,7 @@ from ectype.temporal._counting import entities_counted
 from ectype.temporal.contract import TemporalRequest
 from ectype.temporal.detect import (
     KNOWN_PERIODS,
-    _calendar_cadence,
     detect_periods,
-    duration_us,
-    epoch_us,
-    format_duration,
-    is_calendar,
     is_temporal_dtype,
     whole_fractions,
 )
@@ -91,12 +86,9 @@ from ectype.temporal.panel_parts import (
     guard_bounds,
     hard_bounds,
     is_whole,
-    lifetime_summary,
     mean_sampling_var,
     outage_mask,
-    panel_window,
     rows_rank_only,
-    rows_window,
     safe_log,
     shrunk_effects,
 )
@@ -110,13 +102,20 @@ from ectype.temporal.regular import (
     _parse_time,
     fourier_basis,
 )
+from ectype.temporal.skeleton import (
+    MIN_ENTITIES,
+    alive_cells,
+    draw_lifetimes,
+    fit_grid,
+    lifetimes_and_gaps,
+    output_keys,
+)
 from ectype.types import LogicalType
 
 SECTION_KIND = "panel"
 #: 2: the robust model of ADR-0026 (format 1: engines up to 0.1.1, still read)
 SECTION_FORMAT = 2
-MIN_STEPS = 12
-MIN_ENTITIES = 3
+# (the minimums of the grid, MIN_STEPS and MIN_ENTITIES, are in temporal.skeleton)
 MAX_REGIMES = 6
 MAX_INNOVATION_SAMPLE = 20_000
 #: a GARCH fit must beat constant variance by this much AIC to be enabled
@@ -394,15 +393,6 @@ def _sqrtm(c: np.ndarray) -> np.ndarray:
     return v * np.sqrt(np.maximum(w, 0.0))
 
 
-def _mean(c: str) -> pl.Expr:
-    """The mean of column ``c`` over a group's filled cells, as their sum over their count
-    (null where none is filled, as polars' mean gives). Not polars' grouped mean: that adds a
-    group's rows in an order that changes from call to call, at any thread count, so the
-    average of duplicate rows differed in its last bits from fit to fit."""
-    x = pl.col(c).cast(pl.Float64)
-    return pl.when(x.count() > 0).then(x.sum() / x.count()).alias(c)
-
-
 # ---------------------------------------------------------------------------------------------
 # Model
 # ---------------------------------------------------------------------------------------------
@@ -555,92 +545,19 @@ class PanelModel:
         self.entity_dtype = "Int64" if df.schema[entity_col].is_integer() else "String"
         self.entity_trend = bool(entity_trend)
 
-        # ---- grid ----------------------------------------------------------------------
-        d0 = (df.select([entity_col, time_col, *cols])
-              .filter(pl.col(time_col).is_not_null() & pl.col(entity_col).is_not_null())
-              .group_by([entity_col, time_col])
-              .agg([_mean(c) for c in cols])
-              .sort([entity_col, time_col]))
+        # ---- grid (temporal/skeleton.py, with the guards of ADR-0031) ------------------
         m_cnt = count_minimum(pol)
         #: (ADR-0031) whether entities are counted as well as rows: the internal switch,
-        #: off (rows) at every level of this release
+        #: off (rows) unless the entity is the fit's privacy unit (ADR-0029)
         by_ent = entities_counted()
         self.source_rows = int(df.height)
-        tus = epoch_us(d0[time_col])
-        ent_codes = d0[entity_col].rank("dense").cast(pl.Int64).to_numpy() - 1
-        diffs = np.diff(tus)[np.diff(ent_codes) == 0]
-        diffs = diffs[diffs > 0]
-        if diffs.size < MIN_STEPS:
-            raise ProfilingError("too few within-entity time steps for a panel model")
-        step = float(np.median(diffs))
-        tdt = df.schema[time_col]
         ck = self.clock
-        ck.time_kind = "date" if tdt == pl.Date else "datetime"
-        if isinstance(tdt, pl.Datetime):
-            ck.time_unit, ck.time_zone = tdt.time_unit or "us", tdt.time_zone
-        ck.cadence = _calendar_cadence(step) or format_duration(step)
-        if m_cnt > 1:
-            # rows off the cadence (ADR-0031): fewer than the policy's minimum (with entities
-            # counted, or rows of fewer entities) are left out (as missing periods); more stop
-            # the fit, as before
-            off = _off_cadence(tus, ck.cadence)
-            if off.any() and few(int(off.sum()), pol) and (not by_ent or few(
-                    int(np.unique(ent_codes[off]).size), pol)):
-                d0 = d0.filter(pl.Series(~off))
-        ck.start, ck.end = (cast("dt.date | dt.datetime", d0[time_col].min()),
-                            cast("dt.date | dt.datetime", d0[time_col].max()))
-        steps_f = ck._steps(d0[time_col])
-        steps = np.round(steps_f).astype(np.int64)
-        if np.max(np.abs(steps_f - steps)) > 0.1:
-            raise ProfilingError(f"timestamps are not aligned to the cadence {ck.cadence!r}")
-        if m_cnt > 1 and not by_ent:
-            # the window (ADR-0031, rows counted): from the period of the m-th earliest row to
-            # that of the m-th latest; rows before and after it are left out, so that fewer
-            # rows than the minimum set neither its first nor its last period
-            win = rows_window(steps, pol)
-            if win is None:
-                raise ProfilingError(
-                    f"fewer than {2 * m_cnt} rows: under the {pol.profile!r} disclosure "
-                    f"policy a panel needs at least twice the policy's minimum of rows (its "
-                    f"window runs from the period of the {m_cnt}-th earliest row to that of "
-                    f"the {m_cnt}-th latest)")
-            if win != (0, int(np.max(steps))):
-                d0 = d0.filter(pl.Series((steps >= win[0]) & (steps <= win[1])))
-                ck.start, ck.end = (cast("dt.date | dt.datetime", d0[time_col].min()),
-                                    cast("dt.date | dt.datetime", d0[time_col].max()))
-                steps = np.round(ck._steps(d0[time_col])).astype(np.int64)
-        if m_cnt > 1 and by_ent:
-            # the window (ADR-0031, entities counted): the periods in which at least the
-            # policy's minimum of entities are alive; rows before and after it are left out,
-            # so that fewer entities than the minimum set neither its first nor its last period
-            ec = d0[entity_col].rank("dense").cast(pl.Int64).to_numpy() - 1
-            t_all = int(np.max(steps)) + 1
-            f0 = np.full(int(ec.max()) + 1, t_all, dtype=np.int64)
-            l0 = np.full(int(ec.max()) + 1, -1, dtype=np.int64)
-            np.minimum.at(f0, ec, steps)
-            np.maximum.at(l0, ec, steps)
-            win = panel_window(f0, l0, t_all, pol)
-            if win is None:
-                raise ProfilingError(
-                    f"no period has at least {m_cnt} entities alive at once: under the "
-                    f"{pol.profile!r} disclosure policy a panel needs that many (fewer "
-                    f"entities than the policy's minimum decide nothing that is stored)")
-            if win != (0, t_all - 1):
-                d0 = d0.filter(pl.Series((steps >= win[0]) & (steps <= win[1])))
-                ck.start, ck.end = (cast("dt.date | dt.datetime", d0[time_col].min()),
-                                    cast("dt.date | dt.datetime", d0[time_col].max()))
-                steps = np.round(ck._steps(d0[time_col])).astype(np.int64)
-        ent_codes = d0[entity_col].rank("dense").cast(pl.Int64).to_numpy() - 1
-        n_ent = int(ent_codes.max()) + 1
-        T = int(np.max(steps)) + 1
-        if T < MIN_STEPS or n_ent < MIN_ENTITIES:
-            raise ProfilingError(f"panel too small: {T} steps, {n_ent} entities (need >= "
-                                 f"{MIN_STEPS} steps and >= {MIN_ENTITIES} entities)")
-        ck.n_steps = T
+        grid = fit_grid(df, time_col, entity_col, cols, ck, pol)
+        d0, ent_codes, steps = grid.rows, grid.entity_codes, grid.steps
+        n_ent, T = grid.n_entities, grid.n_steps
+        ck = self.clock
         self.n_steps, self.n_entities = T, n_ent
-        Y = np.full((len(cols), n_ent, T), np.nan)
-        for j, c in enumerate(cols):
-            Y[j, ent_codes, steps] = d0[c].to_numpy()
+        Y = grid.values
         states_pre: dict[str, StateSpec] = {}
         if m_cnt > 1:
             # the fourth form of ADR-0031: the m - 1 most extreme values of a column on each
@@ -674,9 +591,7 @@ class PanelModel:
             d0 = d0.with_columns([pl.Series(c, Y[j, ent_codes, steps]).fill_nan(None)
                                   for j, c in enumerate(cols)])
         self.clean_frame = d0
-        present = np.isfinite(Y).any(axis=0)
-        first = np.argmax(present, axis=1)
-        last = T - 1 - np.argmax(present[:, ::-1], axis=1)
+        present, first, last = grid.present, grid.first, grid.last
         t = np.arange(T, dtype=np.float64)
         m_sup = max(1, pol.min_category_support)
         # (ADR-0031, rows counted) an entity with fewer rows than the policy's minimum
@@ -1006,19 +921,8 @@ class PanelModel:
                     self.lagged_xcorr[f"{series[ia]}|{series[ib]}"] = [coarsen(v, pol)
                                                                        for v in xs]
 
-        # ---- lifetimes and gaps --------------------------------------------------------
-        self.lifetimes = lifetime_summary(first, last, T, pol, own if rows_cnt else None)
-        span = int((last - first + 1).sum())
-        gaps = span - int(present.sum())
-        if m_cnt > 1:
-            # stored counts (ADR-0031): none below the minimum, a multiple of it otherwise,
-            # over the stored count of the observed cells, so that no unstored total (the
-            # sum of the lifetimes) is given back
-            g_s = stored_count(gaps, span, pol)
-            c_s = stored_count(int(present.sum()), self.source_rows, pol)
-            self.gap_rate = coarsen(g_s / (g_s + c_s), pol) if g_s else 0.0
-        else:
-            self.gap_rate = coarsen(gaps / span, pol) if gaps >= m_sup and span else 0.0
+        # ---- lifetimes and gaps (temporal/skeleton.py) ---------------------------------
+        self.lifetimes, self.gap_rate = lifetimes_and_gaps(grid, pol)
 
         # ---- what was found, for the profile output and the report ---------------------
         cells = int(present.sum())
@@ -1180,27 +1084,15 @@ class PanelModel:
         idx, steps = self._window(request)
         K, n_ent = idx.len(), int(request.n_entities or 1)
         first, length = self._lifetimes(request, K, n_ent, seed)
-        last = first + length - 1
-        k_idx = np.arange(K)
-        alive = (k_idx[None, :] >= first[:, None]) & (k_idx[None, :] <= last[:, None])
-        if request.count_policy == "natural" and self.gap_rate > 0:
-            rg = stream(seed, "temporal", "panel", "gaps")
-            inner = alive & (k_idx[None, :] > first[:, None]) & (k_idx[None, :] < last[:, None])
-            alive &= ~(inner & (rg.random(alive.shape) < self.gap_rate))
+        last, alive = alive_cells(first, length, K, self.gap_rate, request, seed)
         if self.section_format >= 2:
             out_vals, touched = self._simulate(steps, first, last, n_ent, request, seed)
         else:
             out_vals, touched = self._simulate_v1(steps, first, last, n_ent, request, seed)
 
         # long frame within lifetimes: one row per (entity, period), by construction
-        ei, ki = np.nonzero(alive)
-        width = max(6, len(str(n_ent)))
-        if self.entity_dtype == "Int64":
-            ids = pl.Series(self.entity_col, ei + 1, dtype=pl.Int64)
-        else:
-            ids = pl.Series(self.entity_col, [f"entity_{i + 1:0{width}d}" for i in ei])
-        cols: dict[str, Any] = {self.entity_col: ids,
-                                self.time_col: idx.gather(ki).alias(self.time_col)}
+        ei, ki, cols = output_keys(alive, idx, self.entity_col, self.time_col,
+                                   self.entity_dtype)
         for c in self.value_cols:
             dtype = (self.plans[c].dtype if c in self.plans else self.residual[c].dtype)
             cols[c] = _cast_values(out_vals[c][ei, ki], dtype, c)
@@ -1214,35 +1106,9 @@ class PanelModel:
 
     def _lifetimes(self, request: TemporalRequest, K: int, n_ent: int,
                    seed: int) -> tuple[np.ndarray, np.ndarray]:
-        first = np.zeros(n_ent, dtype=np.int64)
-        length = np.full(n_ent, K, dtype=np.int64)
-        if request.count_policy != "natural":
-            return first, length
-        rl = stream(seed, "temporal", "panel", "lifetimes")
-        if self.section_format < 2:
-            if not self.start_q.size:
-                return first, length
-            u = rl.random((n_ent, 2))
-            sf = np.interp(u[:, 0], self.lifetime_levels, self.start_q)
-            lf = np.interp(u[:, 1], self.lifetime_levels, self.length_q)
-            first = np.clip(np.floor(sf * K), 0, K - 1).astype(np.int64)
-            length = np.clip(np.round(lf * (K - first)), 1, K - first).astype(np.int64)
-            return first, length
-        sh = self.lifetimes.get("shares", {})
-        u = rl.random((n_ent, 4))
-        late = u[:, 2] < float(sh.get("late", 0.0))
-        early = u[:, 3] < float(sh.get("early", 0.0))
-        sq, sl = self.lifetimes.get("start_q"), self.lifetimes.get("start_levels")
-        sf = (np.interp(u[:, 0], np.asarray(sl), np.asarray(sq)) if sq is not None
-              else u[:, 0])
-        first = np.where(late, np.clip(np.floor(sf * K), 1, K - 1), 0).astype(np.int64)
-        lq, ll = self.lifetimes.get("length_q"), self.lifetimes.get("length_levels")
-        lf = (np.interp(u[:, 1], np.asarray(ll), np.asarray(lq)) if lq is not None
-              else u[:, 1])
-        rem = K - first
-        length = np.where(early, np.clip(np.round(lf * rem), 1, np.maximum(rem - 1, 1)),
-                          rem).astype(np.int64)
-        return first, length
+        return draw_lifetimes(self.lifetimes, request, K, n_ent, seed,
+                              section_format=self.section_format,
+                              legacy=(self.lifetime_levels, self.start_q, self.length_q))
 
     def _innovations(self, n_ent: int, total: int, seed: int,
                      cols: list[str]) -> np.ndarray:
@@ -1664,12 +1530,14 @@ def _within_scale(marg: MarginalModel, phi: np.ndarray, g: Garch | None,
     return float(np.clip(math.sqrt(target / w), 0.5, 2.0))
 
 
-def describe_panel(section: dict[str, Any], policy: str | None = None) -> list[str]:
+def describe_panel(section: dict[str, Any],
+                   policy: str | DisclosurePolicySpec | None = None) -> list[str]:
     """What a panel fit found and did, in plain sentences, for the profile output and the
     report (ADR-0026, section 7): the scale of each value column and why, discrete states and
     their pooled values, entities with short histories (a count), outage runs and partial
     periods (counts of periods and entities, never which), seasonality, and the grid.
-    ``policy`` names the disclosure profile, for the sentence on pooled values."""
+    ``policy``: the disclosure policy or its name, for the counts below its minimum and the
+    sentence on pooled values."""
     out: list[str] = []
     if int(section.get("format", 1)) < 2:
         out.append("Panel model of an engine before 0.2 (section format 1): raw scale, "
@@ -1679,6 +1547,7 @@ def describe_panel(section: dict[str, Any], policy: str | None = None) -> list[s
     # (ADR-0031) a count stored by the stored-count rule as none reads "fewer than m", true
     # whether no entity (row) or up to m - 1 have the property, never "0"
     m = count_minimum(resolve_policy(policy)) if policy else 1
+    name = policy.profile if isinstance(policy, DisclosurePolicySpec) else policy
 
     def n_of(v: Any) -> Any:
         return f"fewer than {m}" if m > 1 and v == 0 else v
@@ -1701,7 +1570,7 @@ def describe_panel(section: dict[str, Any], policy: str | None = None) -> list[s
             line += ((f"; {n_pool} rarer value(s)" if n_pool else "; rarer values")
                      + (f" on {n_of(rows)} rows" if rows is not None else "")
                      + " held by too few rows each for the disclosure policy"
-                     + (f" ({policy})" if policy else "")
+                     + (f" ({name})" if name else "")
                      + " were pooled away and are not generated (Profiler(policy=\"research\")"
                        " keeps every value)")
         out.append(line + ".")
@@ -1747,18 +1616,6 @@ def describe_panel(section: dict[str, Any], policy: str | None = None) -> list[s
                "window or size reproduces the source's window, cadence, number of "
                "entities and lifetimes.")
     return out
-
-
-def _off_cadence(tus: np.ndarray, cadence: str) -> np.ndarray:
-    """Rows whose time is off the grid of a fixed cadence: more than a tenth of a step from
-    the phase most rows share (a calendar cadence counts months and has none)."""
-    if is_calendar(cadence):
-        return np.zeros(tus.size, dtype=bool)
-    su = float(duration_us(cadence))
-    ph = np.mod(tus - tus.min(), su)
-    vals, cnt = np.unique(ph, return_counts=True)
-    d = np.mod(ph - vals[int(np.argmax(cnt))], su) / su
-    return np.minimum(d, 1.0 - d) > 0.1
 
 
 def _stationary_bound(phi: np.ndarray, max_root: float = AR_MAX_ROOT) -> np.ndarray:

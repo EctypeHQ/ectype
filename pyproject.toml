@@ -64,6 +64,7 @@ dev = [
   "build>=1.2",
   "twine>=5",
   "anthropic>=0.40",
+  "pytest-xdist>=3.6",
 ]
 
 [tool.hatch.version]

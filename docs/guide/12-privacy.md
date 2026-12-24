@@ -19,10 +19,10 @@ goes through it.
 
 | Control | What it prevents | `strict` | `standard` | `research` |
 | --- | --- | --- | --- | --- |
-| `min_category_support` | Storing a category seen fewer than k times. Rarer labels are pooled into `__other__` when together they hold at least the minimum of rows; a smaller pool is not stored at all. | 20 | 10 | 1 |
+| `min_category_support` | Storing a category seen fewer than k times (in k distinct [privacy units](#privacy-units-counting-entities-not-rows) when a unit is known). Rarer labels are pooled into `__other__` when together they hold at least the minimum of rows (or units); a smaller pool is not stored at all. | 20 | 10 | 1 |
 | `quantile_resolution` | Storing a quantile grid fine enough to reconstruct individual values. The grid is also capped at rows ÷ `min_category_support`, so each stored quantile summarises at least that many rows. | 50 | 100 | 1000 |
 | `tail_clip` | Storing exact extremes (the largest salary). Tails beyond these levels are modeled parametrically. | 1% / 99% | 0.5% / 99.5% | none |
-| `rare_cell_min` | Storing joint cells (combinations) with fewer than k rows. The cells left out of an entry are dropped while together they hold fewer than k rows; from k rows on they are stored as one pooled mass. | 20 | 10 | 1 |
+| `rare_cell_min` | Storing joint cells (combinations) with fewer than k rows (k distinct units when a unit is known). The cells left out of an entry are dropped while together they hold fewer than k rows; from k rows on they are stored as one pooled mass. | 20 | 10 | 1 |
 | `significant_digits` | Storing statistics to full precision. | 4 | 6 | 10 |
 | `identifiers` | Copying source keys. They are always regenerated. | regenerate | regenerate | regenerate |
 | `sensitive` | `research` is flagged sensitive in the manifest and in `inspect`. | no | no | yes |
@@ -106,14 +106,11 @@ counts rows (ADR-0031):
   least the minimum of rows move a little with any row.
 
 The step at the minimum stays: a combination or label held by exactly the minimum of rows is
-stored, one row fewer is not. A label held by the minimum number of rows is generated where
-the model's groups each hold at least the minimum of its rows, and otherwise it is not: over
-the 30 development tables, 61 of 18,290 stored labels under `standard` (75 of 15,232 under
-`strict`) are generated in no row, 0.02% of the rows in the median table; on a table of 148
-rows, one label held by 11 rows is generated in no row. Released 0.3.1 already generates some
-stored labels in no row on the same tables (35 under `standard`, 44 under `strict`), and so
-does `research` on both versions (41 of 37,552); their cause has not been traced (see the
-changelog's known limits). A numeric column whose values pass the family's
+stored, one row fewer is not. Under `standard` and
+`strict` a stored label is also generated when the model's groups each hold fewer of its rows
+than the minimum: it then gets the share of the smallest larger group that holds the minimum
+(up to 0.3.3 such a label could be missing from every generated row). Under `research` a label
+of one or two rows can still be generated in no row. A numeric column whose values pass the family's
 acceptance test is generated from the fitted family and not from its observed values under
 `standard` and `strict`; `research` keeps the observed values. `research` (minimum 1) stores every count as it
 is. Under `research` a column of one value plus empty cells is generated as in 0.3.0 and
@@ -125,6 +122,103 @@ again to store them under this rule.
 You can also pass a custom `DisclosurePolicySpec` (for example `standard` with
 `quantile_resolution=50`). The policy is part of the fingerprint's identity, and comparing
 fingerprints fitted under different policies prints a warning.
+
+## Privacy units: counting entities, not rows
+
+The minimum support counts rows unless the engine knows what one row belongs to. Where one
+entity owns many rows (a store in a weekly panel, a customer in a table of orders, a patient in
+a table of visits), one entity can reach a minimum of 10 rows on its own. The **privacy unit**
+is what a release must not single out. You choose the level, and with it what is counted:
+
+| Level | Minimum | Counts |
+| --- | --- | --- |
+| `research` | 1 | rows |
+| `standard` (default) | 10 | rows |
+| `entity` | 10 | distinct entities where the entity is known: a declared `privacy_unit=`, a [reference key](04-profiling.md#reference-keys), the entity of a confirmed `temporal=`; rows elsewhere |
+| `strict` | 20 | as `entity`, and also the entity of a suggested panel or event sequence |
+
+At a level that counts entities, every stored category, discrete value, quantile interval,
+clip bound, cell and tree leaf must stand for at least `min_category_support` distinct units
+(`rare_cell_min` for cells), not rows. The trade is realism: the fewer entities a table has,
+the more is withheld. Measure it on your table with `ectype validate` before you choose.
+
+```python
+import numpy as np
+import polars as pl
+import ectype
+
+rng = np.random.default_rng(1)
+customer = np.repeat(np.arange(200), rng.integers(1, 60, 200))
+orders = pl.DataFrame({
+    "customer": customer,
+    "channel": rng.choice(["web", "store", "phone"], customer.size),
+    "amount": np.round(rng.lognormal(4, 1, customer.size), 2),
+})
+# one customer places 30 orders through a channel no one else uses
+vip = pl.DataFrame({"customer": [999] * 30, "channel": ["concierge"] * 30,
+                    "amount": np.round(rng.lognormal(4, 1, 30), 2)})
+orders = pl.concat([orders, vip])
+
+by_rows = ectype.fit(orders)                              # no unit known: rows count
+by_customer = ectype.fit(orders, policy="entity", privacy_unit="customer")
+for name, fp in (("rows", by_rows), ("customers", by_customer)):
+    channels = ectype.Generator(fp).generate(20_000, seed=0)["channel"].unique().sort()
+    print(f"{name:<10} {channels.to_list()}")
+record = by_customer.manifest.diagnostics["privacy_unit"]
+print({k: record[k] for k in ("columns", "source", "units", "rows_per_unit")})
+```
+
+```text
+rows       ['concierge', 'phone', 'store', 'web']
+customers  ['phone', 'store', 'web']
+{'columns': ['customer'], 'source': 'declared', 'units': 200, 'rows_per_unit': 31}
+```
+
+Counted in rows, the 30 orders of one customer are enough to store the label `concierge`, and
+the synthetic orders use it. Counted in customers, one customer is one unit: the label is pooled
+and not generated.
+
+`privacy_unit` (also on `ectype.fit` and as `ectype profile --privacy-unit`) names the
+column, or a list of columns, whose distinct values are the entities; with several, the
+smallest count decides. It is a statement about the table and nothing else: naming a column at
+`research` or `standard`, which count rows, is an error that names the level that counts it.
+
+- A row whose unit is empty is a unit of its own.
+- A declared unit column that is not an identifier or a reference key becomes a reference key:
+  fresh keys are generated and no value of it is stored. A unit column with one row per value
+  (an identifier) counts as rows.
+- A unit's size is a value like any other: of the units with more rows than the tenth largest
+  (the minimum-th largest), only that many rows, drawn with the fit's seed, enter the fit. No
+  stored number is one entity's size, and one large entity weighs as much as the others at the
+  top. The fit says on the console how many rows it left out; the file does not
+  store it, so a default generation has as many rows as the fit kept.
+- At every level the profile output, `inspect` and the report say what the level protects and,
+  for a known or suggested entity it does not count, that one entity can reach the minimum on
+  its own and which level counts it.
+- With fewer units than the minimum, nothing finer than a coarse summary can be stored:
+  numeric columns become a mean and a standard deviation and categories are pooled. The fit
+  warns and never falls back to counting rows; `standard` does, if the unit is not what must
+  be protected.
+- Every rule is applied after the row rule and can only pool, merge or move a bound inward, so
+  a fingerprint fitted with a unit stores nothing the row rule would not store on the rows the
+  fit keeps (for the same model family).
+
+What was counted is in `manifest.diagnostics["privacy_unit"]`: the unit columns, how they were
+found (`declared`, `reference key`, `confirmed panel`, `suggested panel`), the number of units,
+the median rows per unit, what the unit rule withheld by kind, and two cost figures measured at
+fit time (the share of category cells whose label was pooled, the stored quantile intervals
+against those the level allows). `inspect` and the report state
+it in words. `ectype.privacy.audit_support(fp, rows, unit)` recounts, from the training rows,
+the units behind every stored label, value, interval, bound, cell and tree leaf, and lists what
+is below the minimum.
+
+Components that are not counted in units one by one (structure detectors such as entity groups,
+coordinates and calendars, identifier formats, the data quality record, the forest and mixture
+copulas, a temporal section whose entity is not the only unit) run under a stricter minimum when a unit is in force: the policy's
+minimum times the rows of the largest unit after the size rule, which no group of fewer units
+can reach. This is coarse: with units of up to 300 rows such a component needs 3,000 rows. The design and
+what remains open are in [ADR-0029](../adr/0029-privacy-units.md). This is a stricter count for
+the same policy, not differential privacy.
 
 ## Pseudonymised columns
 

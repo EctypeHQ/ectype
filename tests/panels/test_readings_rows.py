@@ -17,6 +17,7 @@ import numpy as np
 import polars as pl
 import pytest
 from floor_events import EV_ENTITY, EV_TIME, event_table
+from section_view import rows_policy
 
 import ectype
 
@@ -36,7 +37,7 @@ def _section(fp: ectype.Fingerprint) -> tuple[str, dict[str, bytes]]:
 
 def _fit(df: pl.DataFrame, policy: str, temporal: dict | None = None,
          suggest: bool = False) -> ectype.Fingerprint:
-    return ectype.Profiler(policy=policy, seed=0, effort="fast", suggest_temporal=suggest,
+    return ectype.Profiler(policy=rows_policy(policy), seed=0, effort="fast", suggest_temporal=suggest,
                            quality="off", temporal=temporal).fit(df)
 
 

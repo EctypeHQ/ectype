@@ -100,7 +100,9 @@ def test_a_few_new_labels_leave_a_category(policy, k):
 @pytest.mark.xfail(strict=True, reason="the joint model's tree of another column (noise) splits "
                    "on the label's bins and moves with any row: 26 stored paths of the joint "
                    "model differ (3 leaves against 7), the label's own stored frequencies are "
-                   "equal; open in 0.3.2, see ADR-0031, 'Open places'")
+                   "equal; and with no tree at all numbers over all rows still differ (a "
+                   "calibration frequency, the association strength, leaf shares); open, see "
+                   "ADR-0031, 'Open places'")
 def test_a_few_new_labels_leave_a_category_by_full_content():
     assert_plant_is_control("standard", _labels(1, True), _labels(1, False))
 

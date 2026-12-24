@@ -1111,7 +1111,8 @@ class StructuredEncoder:
     def missing_columns(self) -> list[str]:
         return self.inner.missing_columns
 
-    def encode(self, df: pl.DataFrame, rng: np.random.Generator) -> np.ndarray:
+    def encode(self, df: pl.DataFrame, rng: np.random.Generator,
+               policy: DisclosurePolicySpec | None = None) -> np.ndarray:
         if self.coordinates:
             from ectype.profiling.coordinates import forward as places
             df = places(df, self.coordinates, rng)
@@ -1119,7 +1120,19 @@ class StructuredEncoder:
         if self.sums:
             from ectype.profiling.sums import sums_forward
             work, _ = sums_forward(work, self.sums, self.schemas)
-        return self.inner.encode(work, rng)
+        return self.inner.encode(work, rng, policy)
+
+    def encode_columns(self, df: pl.DataFrame, names: list[str] | tuple[str, ...],
+                       rng: np.random.Generator) -> np.ndarray:
+        """The latent scores of the latent columns ``names`` that no structural step
+        replaces (the conditioning columns of a panel fill, ADR-0030, which no step takes as
+        a target): the inner encoder's :meth:`MixedEncoder.encode_columns`. A hidden latent
+        of a step (a difference, a share, a ratio, a place) is refused: it is computed from
+        a target that is not given."""
+        hidden = sorted(c for c in names if c in self.hidden)
+        if hidden:
+            raise ValueError(f"latent columns of a structural step cannot be given: {hidden}")
+        return self.inner.encode_columns(df, names, rng)
 
     def complete(self, df: pl.DataFrame) -> pl.DataFrame:
         """Compute the transform targets that ``df`` lacks, enforce the orderings, in step
@@ -1303,6 +1316,10 @@ class _Cand:
 
 
 class _Planner:
+    #: columns never made the target of a transform or of an enforced ordering (they may be
+    #: an input): the conditioning columns of a panel fill, given at generation (ADR-0030)
+    not_targets: frozenset[str] = frozenset()
+
     def __init__(self, df: pl.DataFrame, columns: Sequence[ColumnSchema],
                  policy: DisclosurePolicySpec, seed: int = 0) -> None:
         self.df = df
@@ -1443,6 +1460,8 @@ class _Planner:
                 return self.skip(cand, f"column {name!r} cannot take part ({why})")
         if any(t.target == cand.target for t in self.specs):
             return self.skip(cand, f"{cand.target!r} is already the target of a transform")
+        if cand.target in self.not_targets:
+            return self.skip(cand, f"{cand.target!r} is an input of the fit, never computed")
         if any(self.depends_on(x, cand.target) for x in (cand.a, cand.b)):
             return self.skip(cand, "would create a cycle")
         mismatch = self.null_mismatch([cand.a, cand.b], cand.target)
@@ -1485,6 +1504,9 @@ class _Planner:
         reasons: list[str] = []
         taken: list[tuple[str, str, int]] = []
         for target, base, sign in ((hi, lo, 1), (lo, hi, -1)):
+            if target in self.not_targets:
+                reasons.append(f"{target!r} is an input of the fit, never computed")
+                continue
             if any(t.target == target for t in self.specs):
                 reasons.append(f"{target!r} is already the target of a transform")
                 taken.append((target, base, sign))
@@ -1560,7 +1582,7 @@ class _Planner:
         if old is None or old.kind != "difference" or first is None:
             return False
         root, old_sign = old.inputs[0], int(old.params["sign"])  # type: ignore[call-overload]
-        if (root == base or any(t.target == root for t in self.specs)
+        if (root == base or root in self.not_targets or any(t.target == root for t in self.specs)
                 or self.depends_on(base, target) or self.depends_on(base, root)):
             return False
         new_fit = self._fits(cand, target, base, sign)
@@ -1604,6 +1626,9 @@ class _Planner:
         for target, bound, side in ((hi, lo, "lower"), (lo, hi, "upper")):
             if target in computed:
                 continue                  # no marginal of its own to redraw from
+            if target in self.not_targets:
+                why.append(f"{target!r} is an input of the fit, never redrawn")
+                continue
             if self.depends_on(bound, target):
                 why.append(f"redrawing {target!r} against {bound!r} would create a cycle")
                 continue
@@ -1959,13 +1984,16 @@ def plan_structure(df: pl.DataFrame, columns: Sequence[ColumnSchema],
                    policy: DisclosurePolicySpec | str | None,
                    confirmed_constraints: Sequence[ConstraintSpec],
                    suggestions: Sequence[SuggestedConstraint] | None,
-                   mode: str = "auto", seed: int = 0) -> StructurePlan:
+                   mode: str = "auto", seed: int = 0, *,
+                   not_targets: Sequence[str] = ()) -> StructurePlan:
     """Choose how the structural relationships of a source table are modeled (see the module
     docstring): the transforms in topological order, the orderings enforced without a
     transform, and a JSON-safe record of what was applied, enforced, what holds by
     construction through other transforms (``implied``), and what was skipped or not selected
     and why. ``suggestions=None`` (no screening was done) leaves auto mode with the confirmed
     constraints only. ``seed`` keys the random numbers of :func:`gap_dependence`.
+    ``not_targets`` names columns that may be the input of a transform or the bound of an
+    ordering but are never computed or redrawn (the conditioning columns of a panel fill).
     """
     if mode not in MODES:
         raise ValueError(f"structure must be one of {list(MODES)}, got {mode!r}")
@@ -1975,6 +2003,8 @@ def plan_structure(df: pl.DataFrame, columns: Sequence[ColumnSchema],
     if mode == "off":
         return StructurePlan([], [], diag)
     planner = _Planner(df, columns, pol, seed)
+    if not_targets:
+        planner.not_targets = frozenset(not_targets)
     cands = _confirmed_candidates(confirmed_constraints)
     if mode == "auto":
         sugg, passed_over = (_suggested_candidates(planner, suggestions)

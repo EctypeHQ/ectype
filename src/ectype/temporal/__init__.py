@@ -57,6 +57,9 @@ def fit_temporal(df: pl.DataFrame, shape: TemporalShape, value_cols: list[str] |
 def temporal_model_from_section(section: dict[str, Any], store: ArrayStore) -> TemporalModel:
     """Rebuild a fitted temporal model from its section, dispatching on ``section["kind"]``."""
     kind = section.get("kind")
+    if kind == PanelModel.kind and section.get("model") == "fill":
+        from ectype.temporal.fill import FillModel  # (format 3, ADR-0030)
+        return FillModel.from_section(section, store)  # type: ignore[return-value]
     cls = SECTION_KINDS.get(str(kind))
     if cls is None:
         raise GenerationError(f"unknown temporal section kind {kind!r}; expected one of "

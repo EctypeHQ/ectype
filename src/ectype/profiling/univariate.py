@@ -18,7 +18,7 @@ grid the fallback stores a coarse location/scale summary instead
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import polars as pl
@@ -38,6 +38,7 @@ from ectype.fingerprint.disclosure import (
     stored_partition,
 )
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec
+from ectype.fingerprint.support import Support
 from ectype.io.values import category_labels
 from ectype.models.base import MARGINALS, MarginalModel
 from ectype.models.marginals import (
@@ -50,7 +51,9 @@ from ectype.models.marginals import (
     CategoricalMarginal,
     DiscreteEmpiricalMarginal,
     bound_holds,
+    detect_granularity,
     is_bounded,
+    lattice_voters,
     natural_bounds,
     point_masses,
     values_counted,
@@ -71,6 +74,9 @@ TAIL_LEVELS = (0.01, 0.99)
 TAIL_REL_ERROR_MIN = 0.05
 TAIL_REL_ERROR_MAX = 0.2
 TAIL_Z = 4.0
+#: A count family refitted on all rows whose largest difference of the cumulative shares is not
+#: significant at this level has its tails read with a margin of m - 1 rows (ADR-0031).
+BODY_CLOSE_PVALUE = 0.2
 #: Below this many rows (or held-out rows) selection is skipped and the fallback is used.
 MIN_ROWS_FOR_SELECTION = 50
 MIN_HOLDOUT = 20
@@ -142,7 +148,8 @@ FEW_TIMES_MIN_SHARE = 0.98
 
 
 def few_valued_times(x: np.ndarray, column: ColumnSchema,
-                     policy: DisclosurePolicySpec | str | None) -> bool:
+                     policy: DisclosurePolicySpec | str | None,
+                     support: Support | None = None) -> bool:
     """Whether a timestamp column takes a few values, each held by many rows (the time a batch
     of records was exported or loaded): it is then modeled as that finite set of exact values
     (``DiscreteEmpiricalMarginal.fit_exact``), not as a quantile grid whose interpolated values
@@ -153,12 +160,15 @@ def few_valued_times(x: np.ndarray, column: ColumnSchema,
         return False
     pol = resolve_policy(policy)
     a = np.asarray(x, dtype=np.float64).ravel()
-    a = a[np.isfinite(a)]
+    ok = np.isfinite(a)
+    a = a[ok]
     if a.size < MIN_ROWS_FOR_SELECTION:
         return False
     counts = np.unique(a, return_counts=True)[1]
     m = max(int(pol.min_category_support), ATOM_MIN_COUNT)
-    kept = counts[counts >= m]
+    held = (support.take(ok).eligible_values(a)[1] if support is not None
+            else np.ones(counts.size, dtype=bool))
+    kept = counts[(counts >= m) & held]
     if kept.size < 2 or kept.size > len(quantile_levels(a.size, pol)):
         return False
     return bool(kept.sum() >= FEW_TIMES_MIN_SHARE * a.size)
@@ -172,7 +182,8 @@ DATE_SPIKE_MIN_SHARE = 0.05
 
 
 def is_day_valued(x: np.ndarray, column: ColumnSchema,
-                  policy: DisclosurePolicySpec | None = None) -> bool:
+                  policy: DisclosurePolicySpec | None = None,
+                  support: Support | None = None) -> bool:
     """Whether a datetime column holds whole days: a date column, or a timestamp whose every
     value is at midnight (a date stored as a timestamp), apart from fewer rows than the
     policy's minimum (ADR-0031; without a policy, every value). Such a column may get the
@@ -183,7 +194,10 @@ def is_day_valued(x: np.ndarray, column: ColumnSchema,
     if column.is_date or column.datetime_unit == "d":
         return True
     a = np.asarray(x, dtype=np.float64)
-    a = a[np.isfinite(a)]
+    ok = np.isfinite(a)
+    a = a[ok]
+    if support is not None and support.counts_units:
+        return bool(a.size) and support.take(ok).few(np.mod(a, _US_PER_DAY) != 0)
     return bool(a.size) and holds_on_all_but_few(np.mod(a, _US_PER_DAY) != 0, policy)
 
 
@@ -241,15 +255,17 @@ BY_RANK_AND_COUNT = frozenset({"empirical", "mixed", "discrete_empirical", "cate
 def default_candidates(x: np.ndarray, column: ColumnSchema, min_support: int = 10,
                        max_values: int | None = None,
                        policy: DisclosurePolicySpec | None = None,
-                       n_distinct: int | None = None) -> list[str]:
+                       n_distinct: int | None = None,
+                       support: Support | None = None) -> list[str]:
     """The candidate families of a column. ``n_distinct``: its distinct count, on rank-only
     values in the selection (ADR-0031: m - 1 extreme rows on distinct values or on one decide
     nothing); the counts of rows per value (point masses, the merge loss) are read on the
-    values, where fewer than the minimum on a value are none (the third form)."""
+    values, where fewer than the minimum on a value are none (the third form). ``support``
+    (aligned with ``x``) counts privacy units for the bounds and the whole days (ADR-0029)."""
     lt = column.logical_type
     distinct = np.unique(x).size if n_distinct is None else int(n_distinct)
     if lt == LogicalType.DATETIME:
-        if is_day_valued(x, column, policy) and _has_point_mass(x, min_support):
+        if is_day_valued(x, column, policy, support) and _has_point_mass(x, min_support):
             return ["empirical", "mixed"]        # dates with spikes (ADR-0022)
         return ["empirical"]
     if lt in (LogicalType.CATEGORICAL, LogicalType.BOOLEAN):
@@ -258,18 +274,23 @@ def default_candidates(x: np.ndarray, column: ColumnSchema, min_support: int = 1
             x, min_support, max_values, n_distinct=distinct):
         cands = ["poisson", "negbinom", "discrete_empirical"]
         # the alternative when the finite support does not fit: too many values for it, or
-        # too many rows on values it cannot store (fewer than the minimum each)
+        # too many rows on values it cannot store (fewer than the minimum each). It is left
+        # out only where m - 1 rows more on such values would not bring it in (ADR-0031, R1)
+        few_more = max(count_minimum(policy), 1) - 1 if policy is not None else 0
         if (distinct > DISCRETE_MAX_LEVELS
-                or discrete_merge_loss(x, min_support, max_values) > MERGE_LOSS_MAX):
+                or discrete_merge_loss(x, min_support, max_values)
+                + few_more / max(np.size(x), 1) > MERGE_LOSS_MAX):
             cands.append("mixed")
         return cands
     # a column whose natural support is [0, 1] gets no family unbounded above where the
     # minimum is above 1: lognormal and gamma would generate beyond 1 (normal is truncated to
     # the natural support); under research the released candidates
+    by_units = support is not None and support.counts_units
+    seen = support.rank_only(x) if support is not None and by_units else x
     shares = ((policy is None or count_minimum(policy) > 1)
-              and natural_bounds(x, policy)[1] == 1.0)
+              and natural_bounds(seen, policy)[1] == 1.0)
     cands = ["normal"] if shares else ["normal", "lognormal", "gamma"]
-    if is_bounded(x, column, policy):
+    if is_bounded(seen, column, policy):
         cands.append("beta")
     if lt != LogicalType.DISCRETE:
         cands.append("uniform")
@@ -312,13 +333,17 @@ def _has_jumps(model: MarginalModel) -> bool:
 
 
 def _tail_check(model: MarginalModel, holdout: np.ndarray,
-                within: tuple[float, float] | None = None) -> tuple[float, float]:
+                within: tuple[float, float] | None = None, strays: int = 0
+                ) -> tuple[float, float]:
     """(relative tail error, allowed relative error). ``within``: the range the held-out
     values were brought to by rank (ADR-0031). A family is not judged against the piles the
     bringing-in makes at its ends: the levels move to the first ones inside the piles, where
     neither the held-out quantile nor the model's is moved by it, so a family whose tails run
     far beyond the range is still seen; with piles that leave no level between them, the
-    model's quantiles are brought to the range instead."""
+    model's quantiles are brought to the range instead. ``strays``: the rows that decide
+    nothing (``m - 1``; ADR-0031, R1): a model quantile is off only by what it lies outside
+    the values ``strays`` ranks below and above the level, where the quantile of the other
+    rows can be; with 0, off the quantile itself."""
     levels = np.asarray(TAIL_LEVELS, dtype=np.float64)
     clip = False
     if within is not None:
@@ -338,7 +363,13 @@ def _tail_check(model: MarginalModel, holdout: np.ndarray,
     scale = float(hq[1] - hq[0])
     if not scale > 0:
         scale = max(float(np.std(holdout)), 1e-12)
-    rel = np.abs(mq - hq) / scale
+    off = np.abs(mq - hq)
+    if strays > 0:
+        shift = strays / holdout.size
+        lo = np.quantile(holdout, np.maximum(levels - shift, 0.0))
+        hi = np.quantile(holdout, np.minimum(levels + shift, 1.0))
+        off = np.maximum(np.maximum(lo - mq, mq - hi), 0.0)
+    rel = off / scale
     # asymptotic s.e. of a sample quantile: sqrt(p(1-p)/n) / f(q), with f from the model
     lp = model.logpdf(mq)
     dens = np.exp(lp) if lp is not None else np.full(levels.size, np.nan)
@@ -478,7 +509,7 @@ def _evaluate(model: MarginalModel, kind: str, train_n: int, holdout: np.ndarray
               column: ColumnSchema | None = None, min_support: int = 10,
               at_values: bool = False,
               within: tuple[float, float] | None = None,
-              censored: bool = False) -> dict[str, Any]:
+              censored: bool = False, lattice: float | None = None) -> dict[str, Any]:
     """``at_values``: a finite support is scored at each held-out value where it is (none off
     its stored support), not at the value it would merge it into (ADR-0031: under a minimum
     above 1 the support leaves out the values held by fewer rows, and the held-out values
@@ -486,7 +517,9 @@ def _evaluate(model: MarginalModel, kind: str, train_n: int, holdout: np.ndarray
     the held-out values were brought to by rank, for the tail check (``_tail_check``).
     ``censored`` (a discrete column under a minimum above 1, with ``within``): the held-out
     rows at the two ends of that range are the rows at or beyond them, and are scored as
-    ``P(X <= lo)`` and ``P(X >= hi)``, not as point masses (``_censored_ends``)."""
+    ``P(X <= lo)`` and ``P(X >= hi)``, not as point masses (``_censored_ends``).
+    ``lattice``: the column's step, off which fewer rows than the minimum lie: the distinct
+    count reads the held-out rows on it (ADR-0031, R1)."""
     n_h = holdout.size
     k = model.n_parameters
     problem = _parameter_problem(model)
@@ -534,7 +567,8 @@ def _evaluate(model: MarginalModel, kind: str, train_n: int, holdout: np.ndarray
     if not reasons:
         # the granularity checks (a family already rejected above is not put through them)
         step = _output_step(column)
-        d_exp, d_obs, d_allowed = _distinct_check(model, holdout, step)
+        on_step = np.rint(holdout / lattice) * lattice if lattice else holdout
+        d_exp, d_obs, d_allowed = _distinct_check(model, on_step, step)
         atom_err, atom_allowed = _atom_check(model, holdout, step, min_support)
         if parametric and abs(d_exp - d_obs) > d_allowed:
             reasons.append(f"distinct values: {d_exp:.4g} expected in a sample, {d_obs} on "
@@ -743,7 +777,8 @@ def _nonparametric_choice(cands: list[str], results: dict[str, dict[str, Any]], 
 def fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicySpec | str | None,
                  rng: np.random.Generator, *, candidates: list[str] | None = None,
                  holdout_fraction: float = 0.2,
-                 filled: np.ndarray | None = None) -> tuple[MarginalModel, dict]:
+                 filled: np.ndarray | None = None,
+                 support: Support | None = None) -> tuple[MarginalModel, dict]:
     """Select and fit a marginal for the non-null values ``x`` of ``column`` (see
     ``_fit_marginal``). Under a minimum of 1 (``research``) the beta is scored on its open
     support, as released (ADR-0031: research as released)."""
@@ -758,7 +793,7 @@ def fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicySp
             else None)
     try:
         return _fit_marginal(x, column, policy, rng, candidates=candidates,
-                             holdout_fraction=holdout_fraction, filled=filled)
+                             holdout_fraction=holdout_fraction, filled=filled, support=support)
     finally:
         if rows is not None:
             ROWS_OF_VALUES.reset(rows)
@@ -769,7 +804,8 @@ def fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicySp
 def _fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicySpec | str | None,
                   rng: np.random.Generator, *, candidates: list[str] | None = None,
                   holdout_fraction: float = 0.2,
-                  filled: np.ndarray | None = None) -> tuple[MarginalModel, dict]:
+                  filled: np.ndarray | None = None,
+                  support: Support | None = None) -> tuple[MarginalModel, dict]:
     """Select and fit a marginal for the non-null values ``x`` of ``column``.
 
     ``filled``, when given, marks which of the column's rows hold the values ``x`` (in row
@@ -778,29 +814,45 @@ def _fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicyS
     are a few rows left out of an otherwise identical split, and move no threshold).
 
     Returns ``(model, diagnostics)``; diagnostics hold per-candidate scores and checks plus the
-    reason the winner was chosen.
+    reason the winner was chosen. ``support`` (aligned with ``x``) counts privacy units for
+    every stored value, grid and bound (ADR-0029).
     """
     pol = resolve_policy(policy)
     a = np.asarray(x, dtype=np.float64).ravel()
-    a = a[np.isfinite(a)]
+    ok = np.isfinite(a)
+    a = a[ok]
+    sup = support.take(ok) if support is not None and support.counts_units else None
+    # (the record of what units coarsened counts the stored model once: selection fits are
+    # silent, and the chosen model is counted at the end)
+    record = sup
+    sup = sup.silent() if sup is not None else None
     if a.size == 0:
         raise ValueError(f"column {column.name!r}: no non-null values to fit")
+    if sup is not None and BOUND_VERDICT.get() is None:
+        # every fit below reads the column's own verdict on its stored bounds, in units
+        token = BOUND_VERDICT.set(_bound_verdict(a, column, pol, sup))
+        try:
+            return _fit_marginal(x, column, policy, rng, candidates=candidates,
+                                 holdout_fraction=holdout_fraction, filled=filled,
+                                 support=support)
+        finally:
+            BOUND_VERDICT.reset(token)
     rows_mask = (np.asarray(filled, dtype=bool) if filled is not None
                  and int(np.count_nonzero(filled)) == a.size else None)
     n_rows = int(rows_mask.size) if rows_mask is not None else int(a.size)
     n_filled = stored_count(int(a.size), n_rows, pol) if rows_mask is not None else int(a.size)
     k_min = pol.min_category_support
     max_values = len(quantile_levels(n_filled, pol))
-    if candidates is None and few_valued_times(a, column, pol):
+    if candidates is None and few_valued_times(a, column, pol, sup):
         exact = DiscreteEmpiricalMarginal.fit_exact(a, pol, max(k_min, ATOM_MIN_COUNT),
-                                                    max_values)
+                                                    max_values, support=record)
         return exact, {"column": column.name, "n": int(a.size), "candidates": {},
                        "chosen": exact.kind, "n_values": int(exact.values.size),
                        "reason": few_times_reason(exact.values.size, pol)}
     # the fourth form of the rule (ADR-0031): families fitted on magnitudes, and every score,
     # see the m - 1 most extreme values on each side only by their rank; the models built
     # from ranks and counts (quantile grids, atoms, finite supports) see the values
-    a_rank = rank_only(a, pol)
+    a_rank = rank_only(a, pol) if sup is None else sup.rank_only(a)
 
     def values_for(kind: str, v: np.ndarray, ranked: np.ndarray) -> np.ndarray:
         return v if kind in BY_RANK_AND_COUNT else ranked
@@ -819,14 +871,15 @@ def _fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicyS
     # few-valued only if its finite support, fitted as the rule fits it, keeps the rank-only
     # rows within its range (the selection's range check, ``RANGE_MAX_OUTSIDE``)
     if (discrete and n_distinct <= DISCRETE_MAX_LEVELS < sizes.size
-            and _outside_range(DiscreteEmpiricalMarginal.fit(a, column=column, policy=pol),
+            and _outside_range(DiscreteEmpiricalMarginal.fit(a, column=column, policy=pol,
+                                                             support=sup),
                                a_rank) > RANGE_MAX_OUTSIDE):
         n_distinct = int(sizes.size)
     many_valued = discrete and treat_discrete_as_continuous(a, k_min, max_values,
                                                             n_distinct=n_distinct)
     cands = (list(candidates) if candidates is not None
              else default_candidates(a, column, k_min, max_values, pol,
-                                     n_distinct=n_distinct))
+                                     n_distinct=n_distinct, support=sup))
     fallback = _fallback_kind(column)
     if many_valued:
         fallback = "empirical"   # many-level integers: continuous model, rounded on output
@@ -854,42 +907,44 @@ def _fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicyS
     if (n_filled < MIN_ROWS_FOR_SELECTION or n_hold < MIN_HOLDOUT or n_unique < 2
             or len(cands) == 1):
         kind = cands[0] if len(cands) == 1 else fallback
-        only = MARGINALS.get(kind).fit(values_for(kind, a, a_rank), column=column, policy=pol,
-                                       rng=rng)
+        only = _fit_kind(kind, values_for(kind, a, a_rank), column, pol, rng, record)
         diag.update(chosen=kind, n_train=int(a.size), n_holdout=0,
                     reason=("only candidate" if len(cands) == 1 else
                             "too few rows or distinct values for selection; fallback used"))
         return only, _note_summary(only, kind, diag)
 
     train_rows = None
+    sup_train = None
     if rows_mask is not None and n_rows > a.size and count_minimum(pol) > 1:
         # a split of the rows: the empty ones are then left out of either side
         perm = rng.permutation(n_rows)
         at = np.cumsum(rows_mask) - 1                     # the value each filled row holds
         cut = int(round(n_rows * holdout_fraction))
         hold = a[at[perm[:cut][rows_mask[perm[:cut]]]]]
-        train = a[at[perm[cut:][rows_mask[perm[cut:]]]]]
+        train_at = at[perm[cut:][rows_mask[perm[cut:]]]]
+        train = a[train_at]
         # the training split's values fill its ``n_rows - cut`` rows: a candidate's grid
         # follows the stored count of them (ADR-0031)
         train_rows = values_counted(int(train.size), n_rows - cut, pol)
     else:
         perm = rng.permutation(a.size)
-        hold, train = a[perm[:n_hold]], a[perm[n_hold:]]
+        train_at = perm[n_hold:]
+        hold, train = a[perm[:n_hold]], a[train_at]
+    if sup is not None:
+        sup_train = sup.take(train_at)
     # what the scores are computed on (ADR-0031): the training split by rank only (its own
     # m - 1 most extreme values on each side at the level of its m-th), and the hold-out brought
     # to that range, so that every candidate is scored inside the values it was fitted on; a
     # stored bound is hard for a training fit only where it is for the column (the split has
     # fewer rows beyond it, and fewer at it, than the column)
-    train_rank = rank_only(train, pol)
+    train_rank = rank_only(train, pol) if sup_train is None else sup_train.rank_only(train)
     if count_minimum(pol) > 1:
         hold = np.clip(hold, float(train_rank.min()), float(train_rank.max()))
     # under a minimum above 1 the candidates are judged as the held-out values are measured:
     # brought in by rank (their tail quantiles) and where they are (a finite support)
     brought_in = count_minimum(pol) > 1
     hold_range = ((float(train_rank.min()), float(train_rank.max())) if brought_in else None)
-    col_verdict = (
-        column.min_value is not None and bound_holds(a, column, upper=False, policy=pol),
-        column.max_value is not None and bound_holds(a, column, upper=True, policy=pol))
+    col_verdict = _bound_verdict(a, column, pol, None)
     # under a minimum of 1 a split decides its own bounds, as released (research)
     verdict = BOUND_VERDICT.set(col_verdict) if brought_in else None
     if train_rows is not None:
@@ -900,14 +955,24 @@ def _fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicyS
     else:
         diag.update(n_train=int(train.size), n_holdout=int(hold.size))
 
+    # the step of a discrete column (even numbers: 2), as the mixed model decides it: fewer
+    # rows than the minimum lie off it, and they add no distinct values of their own
+    lattice = (detect_granularity(lattice_voters(a, pol), min_support=k_min,
+                                  coarse_minimum=count_minimum(pol))[0]
+               if discrete and brought_in else 0.0)
     results: dict[str, dict[str, Any]] = {}
     split_rows = ROWS_OF_VALUES.set(train_rows) if train_rows is not None else None
     try:
         for kind in cands:
             try:
-                m = MARGINALS.get(kind).fit(values_for(kind, train, train_rank), column=column,
-                                            policy=pol, rng=rng)
+                m = _fit_kind(kind, values_for(kind, train, train_rank), column, pol, rng,
+                              sup_train)
                 if not _mixed_adds_structure(m, column):
+                    if discrete and brought_in and not many_valued:
+                        # joined by the merge loss, which fewer rows than the minimum move
+                        # by more than their number (a value they leave falls below it): a
+                        # candidate that adds nothing leaves no record (ADR-0031)
+                        continue
                     results[kind] = {"passed": False, "parametric": False, "score": -math.inf,
                                      "reject_reasons": ["no point masses or granularity beyond "
                                                         "the column's rounding: same as empirical"]}
@@ -915,7 +980,8 @@ def _fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicyS
                 with np.errstate(all="ignore"):
                     results[kind] = _evaluate(m, kind, train.size, hold, column, k_min,
                                               at_values=brought_in, within=hold_range,
-                                              censored=discrete and not many_valued)
+                                              censored=discrete and not many_valued,
+                                              lattice=lattice if lattice > 1 else None)
             except (ValueError, ArithmeticError, FloatingPointError) as exc:
                 results[kind] = {"passed": False, "parametric": kind in PARAMETRIC_KINDS,
                                  "score": -math.inf, "reject_reasons": [f"fit failed: {exc}"]}
@@ -960,8 +1026,7 @@ def _fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicyS
             told = (BOUND_VERDICT.set(col_verdict) if cand in COUNT_FAMILIES
                     and brought_in else None)
             try:
-                m = MARGINALS.get(cand).fit(values_for(cand, a, a_rank), column=column,
-                                            policy=pol, rng=rng)
+                m = _fit_kind(cand, values_for(cand, a, a_rank), column, pol, rng, sup)
             finally:
                 if told is not None:
                     BOUND_VERDICT.reset(told)
@@ -980,6 +1045,15 @@ def _fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicyS
         with np.errstate(all="ignore"):
             tail, allowed = _tail_check(
                 m, a_rank, (float(a_rank.min()), float(a_rank.max())) if brought_in else None)
+            if (tail > allowed and brought_in and cand in COUNT_FAMILIES
+                    and _body_check(m, a_rank)[1]
+                    <= float(stats.kstwo.isf(BODY_CLOSE_PVALUE, a_rank.size))):
+                # m - 1 rows at one end bring as many of the others' extreme values into view
+                # and move the 1% quantile; a count family close to all rank-only values is
+                # refused only by what those rows cannot have moved (ADR-0031, R1)
+                tail, allowed = _tail_check(m, a_rank, (float(a_rank.min()),
+                                                        float(a_rank.max())),
+                                            strays=count_minimum(pol) - 1)
         results[cand]["refit_tail_error"] = tail
         if tail > allowed:
             results[cand]["passed"] = False
@@ -1021,8 +1095,7 @@ def _fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicyS
     if model is None:
         kind, reason = _nonparametric_choice(cands, results, fallback,
                                              discrete and not many_valued)
-        model = MARGINALS.get(kind).fit(values_for(kind, a, a_rank), column=column,
-                                        policy=pol, rng=rng)
+        model = _fit_kind(kind, values_for(kind, a, a_rank), column, pol, rng, sup)
         if column.logical_type == LogicalType.DATETIME and kind == "mixed":
             spikes = 1.0 - float(getattr(model, "slab_weight", 1.0))
             diag["date_spike_share"] = float(coarsen(spikes, pol))
@@ -1032,13 +1105,45 @@ def _fit_marginal(x: np.ndarray, column: ColumnSchema, policy: DisclosurePolicyS
                 kind = "empirical"
                 reason = (f"{reason}; the dates' spikes hold {spikes:.1%} of the rows, below "
                           f"{DATE_SPIKE_MIN_SHARE:.0%}: the quantile model is kept (ADR-0022)")
-                model = MARGINALS.get(kind).fit(values_for(kind, a, a_rank), column=column,
-                                                policy=pol, rng=rng)
+                model = _fit_kind(kind, values_for(kind, a, a_rank), column, pol, rng, sup)
     diag.update(chosen=kind, reason=reason)
+    if record is not None and record.info is not None:
+        _fit_kind(kind, values_for(kind, a, a_rank), column, pol, np.random.default_rng(0), record)   # the record only
     if model.kind == "mixed":
         diag.update(atoms=int(np.size(getattr(model, "atoms", ()))),
                     granularity=float(getattr(model, "granularity", 0.0)))
     return model, _note_summary(model, kind, diag)
+
+
+def _bound_verdict(a: np.ndarray, column: ColumnSchema, pol: DisclosurePolicySpec,
+                   support: Support | None) -> tuple[bool, bool]:
+    """Whether the column's stored ``(min_value, max_value)`` are hard edges of its values."""
+    return (column.min_value is not None
+            and bound_holds(a, column, upper=False, policy=pol, support=support),
+            column.max_value is not None
+            and bound_holds(a, column, upper=True, policy=pol, support=support))
+
+
+def _takes_support(cls: Any) -> bool:
+    """Whether a marginal class's ``fit`` counts privacy units (takes ``support=``)."""
+    import inspect
+
+    if cls not in _TAKES_SUPPORT:
+        _TAKES_SUPPORT[cls] = "support" in inspect.signature(cls.fit).parameters
+    return _TAKES_SUPPORT[cls]
+
+
+_TAKES_SUPPORT: dict[type, bool] = {}
+
+
+def _fit_kind(kind: str, a: np.ndarray, column: ColumnSchema, pol: DisclosurePolicySpec,
+              rng: np.random.Generator, sup: Support | None) -> MarginalModel:
+    """``MARGINALS.get(kind).fit`` with the support when units count. A family whose ``fit``
+    takes no support stores only aggregates over all rows (its parameters)."""
+    cls = MARGINALS.get(kind)
+    if sup is not None and _takes_support(cls):
+        return cast(Any, cls).fit(a, column=column, policy=pol, rng=rng, support=sup)
+    return cls.fit(a, column=column, policy=pol, rng=rng)
 
 
 def _note_summary(model: MarginalModel, kind: str, diag: dict[str, Any]) -> dict[str, Any]:
@@ -1053,7 +1158,8 @@ def _note_summary(model: MarginalModel, kind: str, diag: dict[str, Any]) -> dict
 
 
 def fit_categorical(labels: pl.Series, column: ColumnSchema,
-                    policy: DisclosurePolicySpec | str | None) -> MarginalModel:
+                    policy: DisclosurePolicySpec | str | None,
+                    support: Support | None = None) -> MarginalModel:
     """Categorical/boolean marginal over codes, matching ``io.values.category_codes``.
 
     Booleans use the fixed categories ``["False", "True"]`` (code 0 = False) and are never pooled
@@ -1065,18 +1171,24 @@ def fit_categorical(labels: pl.Series, column: ColumnSchema,
     stored categories match ``io.values.category_codes``.
     """
     pol = resolve_policy(policy)
-    s = labels.drop_nulls()
-    if s.dtype.is_float():
-        s = s.drop_nans()
+    present = labels.is_not_null()
+    if labels.dtype.is_float():
+        present = present & ~labels.is_nan().fill_null(False)
+    s = labels.filter(present)
     if s.len() == 0:
         raise ValueError(f"column {column.name!r}: no non-null values to fit")
+    sup = (support.take(present.to_numpy()) if support is not None and support.counts_units
+           else None)
     if s.dtype == pl.Boolean:
         n_true = int(s.sum())
         return _boolean_marginal(np.array(["False", "True"]),
-                                 np.array([s.len() - n_true, n_true]), pol, int(labels.len()))
-    vc = category_labels(s).value_counts(sort=False, name="__n__")
+                                 np.array([s.len() - n_true, n_true]), pol, int(labels.len()),
+                                 sup, np.where(s.to_numpy(), "True", "False") if sup else None)
+    row_labels = category_labels(s)
+    vc = row_labels.value_counts(sort=False, name="__n__")
     lab = np.asarray(vc[:, 0].to_list(), dtype=str)
     cnt = np.asarray(vc[:, 1].to_list(), dtype=np.int64)
+    rl = row_labels.cast(pl.String).to_numpy().astype(str) if sup is not None else None
     if column.logical_type == LogicalType.BOOLEAN:
         # the two values the column is a boolean of; a few rows of any other (fewer than the
         # minimum in all, profiling.structural) are none (ADR-0031)
@@ -1088,13 +1200,17 @@ def fit_categorical(labels: pl.Series, column: ColumnSchema,
             two = np.sort(np.argsort(-cnt, kind="stable")[:2])
             lab, cnt = lab[two], cnt[two]
         order = np.argsort(lab, kind="stable")   # e.g. "0" < "1", "false" < "true"
-        return _boolean_marginal(lab[order], cnt[order], pol, int(labels.len()))
+        return _boolean_marginal(lab[order], cnt[order], pol, int(labels.len()), sup, rl)
     # the label counts as a partition of the stored count of the column's filled rows, against
     # all its rows (ADR-0031); the labels ordered by that partition, descending, then by the
     # label, ``__other__`` last (a partition does not depend on the order of its input; ties
     # go by position, and ``pool_categories`` passes labels of one count in label order)
     rows = stored_count(int(cnt.sum()), int(labels.len()), pol)
-    kept, counts, n_pooled = pool_categories(lab, cnt, pol)
+    if sup is not None:
+        rows = support.stored_count(present.to_numpy(), int(labels.len()))  # type: ignore[union-attr]
+        kept, counts, n_pooled = sup.pool_categories(lab, cnt, row_labels=rl)
+    else:
+        kept, counts, n_pooled = pool_categories(lab, cnt, pol)
     stored = stored_partition(counts, rows, pol)
     n_named = int(kept.size) - int(kept.size > 0 and kept[-1] == OTHER)
     by_count = sorted(range(n_named), key=lambda i: (-stored[i], kept[i]))
@@ -1105,14 +1221,30 @@ def fit_categorical(labels: pl.Series, column: ColumnSchema,
 
 
 def _boolean_marginal(labels: np.ndarray, counts: np.ndarray,
-                      pol: DisclosurePolicySpec, rows: int | None = None) -> CategoricalMarginal:
+                      pol: DisclosurePolicySpec, rows: int | None = None,
+                      support: Support | None = None,
+                      row_labels: np.ndarray | None = None) -> CategoricalMarginal:
     """Boolean levels are never pooled (they are the type's domain). Their counts are stored as
     a partition of the column's rows (ADR-0031): a level seen fewer times than the policy's
     count minimum is stored as none (it is not generated), so neither its count nor its
     presence is stored. ``n_pooled`` counts the levels withheld so. Where neither level holds
     the minimum, nothing is decided by the rows (R1 with its support side): equal shares,
-    whatever the split, and no level withheld."""
+    whatever the split, and no level withheld. With a ``support`` (aligned with
+    ``row_labels``) a level fewer than the minimum of privacy units hold counts as none too
+    (ADR-0029)."""
     c = np.asarray(counts, dtype=np.int64)
+    if support is not None and row_labels is not None:
+        held = support.per_label(row_labels, labels) >= support.count_minimum
+        support.tally("categories", int(((c > 0) & ~held).sum()))
+        if not held.any():
+            model = CategoricalMarginal.from_counts(labels, np.ones(c.size), pol)
+            model.n_pooled = 0
+            return model
+        if not held.all():
+            # the held level is stored as the column's filled rows, the other as none
+            model = CategoricalMarginal.from_counts(labels, np.where(held, 1.0, 0.0), pol)
+            model.n_pooled = int(((c > 0) & ~held).sum())
+            return model
     if count_minimum(pol) > 1 and c.size and few(int(c.max()), pol):
         model = CategoricalMarginal.from_counts(labels, np.ones(c.size), pol)
         model.n_pooled = 0

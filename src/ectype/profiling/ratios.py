@@ -105,11 +105,12 @@ def _corr(r: np.ndarray) -> np.ndarray:
 
 def plan_ratios(df: pl.DataFrame, columns: Sequence[ColumnSchema],
                 policy: DisclosurePolicySpec | str | None, *, mode: str = "auto",
-                exclude: Sequence[str] = (), seed: int = 0
+                exclude: Sequence[str] = (), seed: int = 0, not_targets: Sequence[str] = ()
                 ) -> tuple[list[SumSpec], dict[str, Any]]:
     """The ratio specs (``SumSpec`` with mode ``ratio``) of ``df`` and a JSON-safe record of
     the families found (``applied``) and of the members refused (``not_selected``). Only in
-    ``mode="auto"``; ``exclude`` names columns that take part in other structure."""
+    ``mode="auto"``; ``exclude`` names columns that take part in other structure;
+    ``not_targets`` columns that may be a base but never a member (a member is computed)."""
     from ectype.profiling.structure import gap_dependence
 
     pol = resolve_policy(policy)
@@ -156,7 +157,7 @@ def plan_ratios(df: pl.DataFrame, columns: Sequence[ColumnSchema],
     for b in range(len(names)):
         xb = X[:, b]
         for t in (int(x) for x in np.flatnonzero(rho[b] >= MIN_SPEARMAN)):
-            if t == b:
+            if t == b or names[t] in not_targets:
                 continue
             ok = np.isfinite(xb) & np.isfinite(X[:, t]) & (xb > 0)
             if count_without(int(ok.sum()), pol) < MIN_ROWS:

@@ -64,7 +64,9 @@ def _sec(fp: ectype.Fingerprint) -> dict:
 
 
 def _view(plant: str | None, k: int, policy: str) -> dict:
-    return decisions(_sec(_fit(plant, k, policy)), planted(plant, k, _BASE).height)
+    # (all rows: those the fit kept; at a level with units the size rule leaves rows out)
+    fp = _fit(plant, k, policy)
+    return decisions(_sec(fp), fp.manifest.dataset.source_records)
 
 
 def _section_bytes(fp: ectype.Fingerprint, tmp: Path, name: str) -> dict[str, object]:

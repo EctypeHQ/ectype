@@ -1,0 +1,53 @@
+{
+  "dependencies": {
+    "numpy": "2.5.5",
+    "polars": "2.2.0",
+    "pyarrow": "26.0.1",
+    "pydantic": "2.14.4",
+    "scipy": "1.18.1"
+  },
+  "engine_version": "0.3.0",
+  "format_1": {
+    "after": "1f0579ce73f3ed937f8548a2ea299a0a192adbce55123fcc44c4041bebc292b5",
+    "fixed": "ec9e5cd996952e1bdef3aa357eca6262c620cd7de382ae4afb27436e848961de",
+    "seed0": "beac9b67354760aa846921c1e3e022b4406db060048404620c9b7e5e0fa26f4b",
+    "seed1": "1f973819e9135194d0953b8b941fd61a33211fe1d360f85f974a813f2c8988ee"
+  },
+  "panels": {
+    "branch": {
+      "after": "75d6c8ae4fe3cde560539bc98e55869fa953c2743ca772d70ab1a764d712ee3e",
+      "fingerprint": "072bded7b0124af1fdf65b556e6cae562d062d33d25ffd6d088db95c53e2ccd0",
+      "fixed": "1c16f3390242a89b4ca7fe16795bb391e4c794f8751319aa4c0ed2ddf0393a0a",
+      "seed0": "aba444089f884c1c83d4f653c3fc01aa2dca3ebe66a56c1d696ca3d3e936f4fe",
+      "seed1": "22b5b51e0e4eb4df8aef38d35f48c65e4073e915bd6970ab366e07fb68daaa68"
+    },
+    "retail": {
+      "after": "fecb1ed08d0025204beee7ac3af376b68e8b21ab3d5d28494cd46718b8109665",
+      "fingerprint": "2cf3b7fa16772bb4a0d3abf9b50ad21452b48f90b800d6b732ae7164e9f76fe7",
+      "fixed": "d6343ca56854f06a34052d2ce9b92e04a994041798fb8ef082006310c8ecee25",
+      "seed0": "fddfdb2e1cf1eea02fb6c4f3c90851b116dd986cca2d9e55f3c3a158eacddc58",
+      "seed1": "5a902bb5fc929d9fcc5a130b2fc62efd1927cb50ffa9b17e74dd1ee03ae085aa"
+    },
+    "retail_tx": {
+      "after": "d5c0a7ad120e0e94a6af58954f81cc32648a86e619b1602bf633b87657f58a1d",
+      "fingerprint": "4d97d0c628057ae6c5e2cd481a4dff190cebb11d9899308fd358b5ff4a09388a",
+      "fixed": "273e5e423f91df40f04d57a6719614137326f4a06281aaa98a10a5f2b78d85e7",
+      "seed0": "c2cba5cc5470d31dce86ce96b39198d1142b8cb107648201d1935588e3e0d2a6",
+      "seed1": "2a86de69fa8644b9508e59773642ec35b60ccc98d4cf961e9e67643dd231fb9c"
+    },
+    "temperature": {
+      "after": "001d985b5f67001ba0e1b5658444c1be7edd1024a50848c4764240cd2626a889",
+      "fingerprint": "17bbdcbfb48240383ae72b1c96723dda5b65a4c607243319bebfba2028fefb13",
+      "fixed": "4996eb612decac6627998323432ebe35866f51ad17c1266af7debeb30ce7dd61",
+      "seed0": "f5cd743c790012297f1ff9c02cae669ef3c4dab818757617180affae425bb9cb",
+      "seed1": "1c018a76f62b45e2cb57f61312f9674e8639c7140c8b35cd291ccda7537d092d"
+    },
+    "tickets": {
+      "after": "6bfa65ce2de16f4299d45a861715976a5c037efd406cfa58519f1adb417b205e",
+      "fingerprint": "618cec9097ad396042c476f2b1915418832904172973eb930e1c68e810cb4d00",
+      "fixed": "da28d72aa10a0587b67aa827a77c5062afca7291bbd61fbb6ccba28eda33ef6c",
+      "seed0": "ed85889b9a890de783070010e909ce8c3a6864b6c916bc3c8f4bca111a75a25a",
+      "seed1": "3d1f4eb85687b8e258a757263f750c758fa2091d2f3453f05f23f0810e9e6849"
+    }
+  }
+}

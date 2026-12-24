@@ -207,7 +207,10 @@ def _measure_targets(targets: list[Target], df: pl.DataFrame,
             d = math.inf
         else:
             try:
-                cand = metric.measure(frames.get(t), [columns[c] for c in t.columns], policy)
+                from ectype.validation.metrics.base import measure_target
+
+                cand = measure_target(metric, t, frames.get(t),
+                                      [columns[c] for c in t.columns], policy)
                 d = float(metric.distance(t.value, cand))
             except Exception:  # a metric failure is a failed target, not a crash
                 d = math.inf

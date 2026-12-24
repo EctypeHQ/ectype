@@ -4,19 +4,17 @@
 A column of even numbers (2 x Poisson(30), 150 rows); the plant moves 19 rows (m - 1 under
 strict) one unit off the step, the control keeps other even values there (the sweep's frames,
 `even_support:off_step:150:19:strict:body:0`). Since 07935c0a no parametric family passes, and
-the fallback is the first non-parametric candidate whose holdout checks pass. The distinct
-check counts the holdout's distinct values exactly: the plant's odd values add values of their
-own (12 against 10 on the 30-row holdout), the finite support's violation falls under 1 (0.92
-against 1.26), and the plant's column is a coarse summary (with the warning "too few rows for
-a policy-safe quantile") where the control's is the mixed model with a level-step lattice.
-Fewer than m rows off the step decide the step nothing (dd2b4ea0); they decide this nothing
-either. Not repaired in 0.3.2: a strict expected failure, open (ADR-0031, "Open places").
+the fallback is the first non-parametric candidate whose holdout checks pass. Up to
+0.3.3 the distinct check counted the holdout's distinct values as they are: the plant's odd
+values added values of their own (12 against 10 on the 30-row holdout), the finite support's
+violation fell under 1 (0.92 against 1.26), and the plant's column was a coarse summary where
+the control's is the mixed model with a level-step lattice. Fewer than m rows off the step
+decide the step nothing, and now the count reads the held-out rows on that step.
 """
 
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from ectype.fingerprint.disclosure import resolve_policy
 from ectype.fingerprint.schema import ColumnSchema
@@ -43,8 +41,6 @@ def _fit(values):
     return model.kind, diag["chosen"], np.asarray(getattr(model, "level_steps", [])).tolist()
 
 
-@pytest.mark.xfail(strict=True, reason="fewer rows than the minimum off the step move the "
-                   "held-out distinct count and the model chosen; open, see ADR-0031")
 def test_m_minus_1_rows_off_the_step_choose_no_other_model():
     plant = list(BASE)
     for i, v in zip(ROWS, OFF):

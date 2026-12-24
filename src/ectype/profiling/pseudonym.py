@@ -343,21 +343,32 @@ def _stream(seed: int, name: str, levels: list[str], counts: list[int]) -> np.ra
 
 
 def _stored_parts(levels: list[str], counts: list[int], rows: int,
-                  policy: DisclosurePolicySpec) -> tuple[list[str], list[int], int]:
+                  policy: DisclosurePolicySpec, units: Any = None,
+                  labels: pl.Series | None = None) -> tuple[list[str], list[int], int]:
     """The counts the categorical marginal stores for a column with these levels (ADR-0031):
     the levels pooled as ``pool_categories`` does (``__other__`` last), then a partition of
     the stored count of the filled rows, as ``profiling.univariate`` stores them. Returns the
-    pooled labels, their stored counts and the stored count of the filled rows."""
-    kept, kc, _ = pool_categories(np.asarray(levels, dtype=str),
-                                  np.asarray(counts, dtype=np.int64), policy)
-    filled = stored_count(int(sum(counts)), int(rows), policy)
+    pooled labels, their stored counts and the stored count of the filled rows. ``units`` (a
+    ``Support`` that counts privacy units, aligned with ``labels``, the column's labels) pools
+    the levels too few units hold as well (ADR-0029)."""
+    if units is not None and labels is not None:
+        present = labels.is_not_null().to_numpy()
+        kept, kc, _ = units.silent().take(present).pool_categories(
+            np.asarray(levels, dtype=str), np.asarray(counts, dtype=np.int64),
+            row_labels=labels.drop_nulls().to_numpy().astype(str))
+        filled = units.stored_count(present, int(rows))
+    else:
+        kept, kc, _ = pool_categories(np.asarray(levels, dtype=str),
+                                      np.asarray(counts, dtype=np.int64), policy)
+        filled = stored_count(int(sum(counts)), int(rows), policy)
     parts = stored_partition(kc, filled, policy) if len(kc) else np.zeros(0)
     return ([str(x) for x in kept.tolist()], [int(round(float(c))) for c in parts.tolist()],
             int(filled))
 
 
 def _stored_streams(seed: int, name: str, levels: list[str], counts: list[int], rows: int,
-                    policy: DisclosurePolicySpec
+                    policy: DisclosurePolicySpec, units: Any = None,
+                    labels: pl.Series | None = None
                     ) -> tuple[np.random.Generator, np.random.Generator]:
     """The token streams under a policy with a minimum above 1 (ADR-0031): seeded from the fit
     seed, the column name, the counts the categorical marginal stores for the column (the
@@ -368,16 +379,22 @@ def _stored_streams(seed: int, name: str, levels: list[str], counts: list[int], 
     of any value decide none of them, and the file alone cannot rebuild the stream (a holder
     of the fingerprint could otherwise replay it and read a source value off a token the fit
     skipped because it equals one). Returns the stream of the kept levels and the pool, and a
-    stream of its own for the rare levels (their number is not stored)."""
+    stream of its own for the rare levels (their number is not stored). With ``units``, only
+    values that ``m`` privacy units hold are in the digest."""
     m = count_minimum(policy)
-    kept, parts, _ = _stored_parts(levels, counts, rows, policy)
+    kept, parts, _ = _stored_parts(levels, counts, rows, policy, units, labels)
+    held = [m] * len(levels)
+    if units is not None and labels is not None:
+        present = labels.is_not_null().to_numpy()
+        held = units.take(present).per_label(labels.drop_nulls().to_numpy().astype(str),
+                                             levels).tolist()
     h = hashlib.sha256()
     h.update(f"ectype.pseudonym.stored\x1f{int(seed)}\x1f{name}\x1f{int(rows)}\x1f"
              .encode("utf-8", "surrogatepass"))
     for lab, c in zip(kept, parts):
         h.update(f"{'o' if lab == OTHER else 'k'}{c}\x1f".encode())
     h.update(b"\x1d")
-    for label in sorted(lv for lv, c in zip(levels, counts) if c >= m):
+    for label in sorted(lv for lv, c, h in zip(levels, counts, held) if c >= m and h >= m):
         h.update(label.encode("utf-8", "surrogatepass") + b"\x1f")
     entropy = int.from_bytes(h.digest()[:16], "little")
     return stream(entropy, "pseudonym", name), stream(entropy, "pseudonym-rare", name)
@@ -405,7 +422,7 @@ def pool_size(pooled_rows: int, support: int) -> int:
 
 
 def _pseudonymise_column(s: pl.Series, col: ColumnSchema, policy: DisclosurePolicySpec,
-                         seed: int, expand: bool = True
+                         seed: int, expand: bool = True, support: Any = None
                          ) -> tuple[pl.Series, ColumnSchema, dict[str, Any],
                                     dict[str, Any] | None]:
     dtype = s.dtype
@@ -422,17 +439,30 @@ def _pseudonymise_column(s: pl.Series, col: ColumnSchema, policy: DisclosurePoli
     vc = labels.drop_nulls().value_counts(name="__n__")
     all_levels = [str(x) for x in vc[:, 0].to_list()]
     all_counts = [int(x) for x in vc[:, 1].to_list()]
+    units = support if support is not None and support.counts_units else None
     if count_minimum(policy) > 1:
         # seeded from what the fingerprint stores, not from the values (ADR-0031)
-        rng, rare_rng = _stored_streams(seed, col.name, all_levels, all_counts, s.len(), policy)
+        rng, rare_rng = _stored_streams(seed, col.name, all_levels, all_counts, s.len(), policy,
+                                        units, labels)
     else:
         rng = _stream(seed, col.name, all_levels, all_counts)
         rare_rng = rng
 
     support = max(1, int(policy.min_category_support))
     real = sorted((lv, c) for lv, c in zip(all_levels, all_counts) if not _is_blank(lv))
-    kept = [lv for lv, c in real if c >= support]
-    rare = [lv for lv, c in real if c < support]
+    if units is not None:
+        # (ADR-0029) a level gets a token of its own only when the minimum of privacy units
+        # hold it; the others are pooled like rare levels
+        present = labels.is_not_null().to_numpy()
+        held = units.take(present).per_label(labels.drop_nulls().to_numpy().astype(str),
+                                             [lv for lv, _ in real])
+        few = {lv for (lv, c), h in zip(real, held) if c >= support and h < units.minimum}
+        units.tally("categories", len(few))
+        real_rare = {lv for lv, c in real if c < support} | few
+    else:
+        real_rare = {lv for lv, c in real if c < support}
+    kept = [lv for lv, c in real if lv not in real_rare]
+    rare = [lv for lv, c in real if lv in real_rare]
     # kept levels first, each group in an order drawn from the stream
     ordered = ([kept[i] for i in rng.permutation(len(kept))]
                + [rare[i] for i in rare_rng.permutation(len(rare))])
@@ -444,12 +474,13 @@ def _pseudonymise_column(s: pl.Series, col: ColumnSchema, policy: DisclosurePoli
         level_series = pl.Series(col.name, kept, dtype=pl.String)
     taken = set(all_levels)
     style = "shape" if numeric else token_style(level_series)
-    pooled_rows = sum(c for _, c in real if c < support)
+    pooled_rows = sum(c for lv, c in real if lv in real_rare)
     filled = sum(c for _, c in real)
     if count_minimum(policy) > 1:
         # the pool and its note follow the pooled rows as the marginal stores them (ADR-0031):
         # the stored count of ``__other__`` in the stored partition, not the exact rows
-        labs, parts, filled_stored = _stored_parts(all_levels, all_counts, s.len(), policy)
+        labs, parts, filled_stored = _stored_parts(all_levels, all_counts, s.len(), policy,
+                                                   units, labels)
         pooled_rows = sum(c for lab, c in zip(labs, parts) if lab == OTHER)
         filled = filled_stored
     # fewer pooled rows than the policy's count minimum are none (ADR-0031): no stand-in pool
@@ -513,16 +544,17 @@ def _pseudonymise_column(s: pl.Series, col: ColumnSchema, policy: DisclosurePoli
             f"no source value of this column is stored or generated")
     notes = [*col.notes, note]
     if rare and not few_pooled:
-        share =stored_count(pooled_rows, filled, policy) / max(filled, 1)
+        by = "privacy units" if units is not None else "rows"
+        share = stored_count(pooled_rows, filled, policy) / max(filled, 1)
         if pool is not None:
             notes.append(
-                f"values held by fewer than {support} rows ({share:.1%} of the filled rows) "
+                f"values held by fewer than {support} {by} ({share:.1%} of the filled rows) "
                 f"are pooled by the model and generated as {n_pool} fresh stand-ins of this "
                 f"column's style, with sizes of 1 to {support - 1} rows drawn from a fixed law "
                 f"(not learned from the rare values); rare_stand_ins='pool' generates them "
                 f"as {OTHER!r}")
         else:
-            notes.append(f"values held by fewer than {support} rows ({share:.1%} of the filled "
+            notes.append(f"values held by fewer than {support} {by} ({share:.1%} of the filled "
                          f"rows) are pooled and generated as {OTHER!r}"
                          + (" (rare_stand_ins='pool')" if not expand else ""))
     schema = col.model_copy(update={"physical_dtype": physical, "pattern": None,
@@ -534,7 +566,7 @@ def _pseudonymise_column(s: pl.Series, col: ColumnSchema, policy: DisclosurePoli
 
 def pseudonymise(df: pl.DataFrame, columns: list[ColumnSchema], policy: DisclosurePolicySpec,
                  seed: int, *, rare_stand_ins: str = "expand",
-                 pools: dict[str, dict[str, Any]] | None = None
+                 pools: dict[str, dict[str, Any]] | None = None, support: Any = None
                  ) -> tuple[pl.DataFrame, list[ColumnSchema], dict[str, Any]]:
     """Replace the values of every ``pseudonym`` column of ``df`` by tokens.
 
@@ -559,7 +591,7 @@ def pseudonymise(df: pl.DataFrame, columns: list[ColumnSchema], policy: Disclosu
             out_cols.append(col)
             continue
         series, schema, info, pool = _pseudonymise_column(
-            df.get_column(col.name), col, policy, seed, rare_stand_ins == "expand")
+            df.get_column(col.name), col, policy, seed, rare_stand_ins == "expand", support)
         if pool is not None and pools is not None:
             pools[col.name] = pool
         replaced.append(series)

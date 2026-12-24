@@ -428,7 +428,7 @@ def _fit_encoder(ref: pl.DataFrame, features: list[ColumnSchema],
     from ectype.models.encoding import MixedEncoder
 
     accepted = inspect.signature(MixedEncoder.fit).parameters
-    kwargs = {k: False for k in ("order_categories", "conditional") if k in accepted}
+    kwargs: dict[str, Any] = {k: False for k in ("order_categories", "conditional") if k in accepted}
     return MixedEncoder.fit(ref, features, marginals, policy, stream(seed, "authoring",
                                                                      "encoder"), **kwargs)
 

@@ -11,6 +11,7 @@ from ectype.privacy.attacks import (
     nn_distance_ratio,
     run_privacy_suite,
 )
+from ectype.privacy.audit import SupportAudit, audit_support
 from ectype.privacy.dp import (
     BudgetExceededError,
     PrivacyAccountant,
@@ -39,7 +40,9 @@ __all__ = [
     "PrivacyAccountant",
     "PrivacyReport",
     "RowEncoder",
+    "SupportAudit",
     "attribute_inference",
+    "audit_support",
     "dp_categorical",
     "dp_correlation",
     "dp_quantiles",

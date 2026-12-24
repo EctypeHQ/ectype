@@ -28,6 +28,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import polars as pl
 
 from ectype.rng import stream
@@ -127,13 +128,21 @@ def sample_rows(df: pl.DataFrame, k: int, seed: int) -> pl.DataFrame:
     their relative order from ``df``."""
     if k >= df.height:
         return df
+    return df[sample_index(df, k, seed)]
+
+
+def sample_index(df: pl.DataFrame, k: int, seed: int) -> np.ndarray:
+    """The positions of the rows :func:`sample_rows` keeps, in its order (every position
+    when ``k`` is at least the number of rows). The support layer (ADR-0029) takes the units
+    of the same rows."""
+    if k >= df.height:
+        return np.arange(df.height)
     s1, s2 = (int(x) for x in stream(seed, "budget", "rows").integers(0, 2**62, size=2))
     h = df.hash_rows(seed=s1)
     occurrence = pl.DataFrame({"h": h}).select(
         "h", j=pl.int_range(pl.len(), dtype=pl.UInt64).over("h"))
     key = occurrence.hash_rows(seed=s2)
-    order = key.arg_sort()[:k]
-    return df[order]
+    return key.arg_sort()[:k].to_numpy()
 
 
 def estimate_seconds(rows: int, columns: int, effort: str = "balanced",

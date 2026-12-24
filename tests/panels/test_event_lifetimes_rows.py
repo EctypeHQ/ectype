@@ -25,7 +25,7 @@ import numpy as np
 import polars as pl
 import pytest
 from floor_events import EV_ENTITY, EV_TIME, T0, event_table
-from section_view import decisions, differing
+from section_view import decisions, differing, rows_policy
 
 import ectype
 from ectype.temporal import _counting
@@ -64,7 +64,7 @@ def _planted(groups: tuple[tuple[int, float], ...]) -> pl.DataFrame:
 @functools.cache
 def _fit(groups: tuple[tuple[int, float], ...], policy: str) -> ectype.Fingerprint:
     assert _counting.counted_over_entities() == ROWS
-    return ectype.Profiler(policy=policy, seed=0, effort="fast", suggest_temporal=False,
+    return ectype.Profiler(policy=rows_policy(policy), seed=0, effort="fast", suggest_temporal=False,
                            quality="off", temporal=OPT).fit(_planted(groups))
 
 

@@ -19,6 +19,7 @@ import numpy as np
 import polars as pl
 import pytest
 from floor_tables import ENTITY, TIME, floor_panel
+from section_view import rows_policy
 from test_readings_rows import _grade64
 
 import ectype
@@ -62,7 +63,7 @@ def _table(name: str) -> pl.DataFrame:
 
 
 def _temporal(name: str, policy: str) -> dict | None:
-    fp = ectype.Profiler(policy, seed=0, suggest_temporal=True).fit(_table(name))
+    fp = ectype.Profiler(rows_policy(policy), seed=0, suggest_temporal=True).fit(_table(name))
     return fp.manifest.model_dump(mode="json")["diagnostics"].get("temporal")
 
 

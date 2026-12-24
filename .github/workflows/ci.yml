@@ -24,7 +24,8 @@ jobs:
       - run: uv sync --locked
       - run: uv run ruff check src tests benchmarks
       - run: uv run mypy
-      - run: uv run pytest -m "not slow"
+      # whole files side by side, one worker per core; a failure in any worker fails the job
+      - run: uv run pytest -m "not slow" -n auto --dist loadfile
 
   build:
     runs-on: ubuntu-latest

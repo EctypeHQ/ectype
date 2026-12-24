@@ -26,6 +26,10 @@ from ectype.validation.validator import validate
 N = 6000
 
 
+#: these tests are about entity groups and reference keys as ADR-0013 describes them, with
+#: support counted in rows; with the default (ADR-0029) the reference key ``batch_id`` is the
+#: privacy unit, see test_the_default_counts_batches
+
 def depots(n: int = N, k: int = 150, seed: int = 0, *, typed: bool = False) -> pl.DataFrame:
     """Shipments that repeat a depot (code, yard, zone, dock count), and a batch key."""
     rng = np.random.default_rng(seed)
@@ -245,6 +249,14 @@ def test_source_dtypes_survive_the_lookup():
 @pytest.mark.parametrize("policy", ["strict", "research"])
 def test_other_policies(policy, source):
     fp = Profiler(policy=policy, seed=1, overrides=OVERRIDES).fit(source)
+    if policy == "strict":
+        # (ADR-0029: strict counts the reference key as the privacy unit, so the entity group
+        # runs under the bounded minimum of 20 * c rows: on this table that removes the group,
+        # and the depots' attributes are generated without it, the measured cost of the level)
+        assert fp.manifest.diagnostics["privacy_unit"]["columns"] == ["batch_id"]
+        if not fp.manifest.model.entities:
+            assert fp.manifest.diagnostics["privacy_unit"]["bounded_minimum"] >= 20
+            return
     group = fp.manifest.model.entities[0]
     keys = fp.arrays.get(group.keys).tolist()
     support = fp.manifest.disclosure_policy.min_category_support
@@ -289,3 +301,22 @@ def test_a_reference_key_in_a_child_table_of_a_multi_table_fit():
     shares = group_sizes(made).value_counts(normalize=True).sort("parcel_ref")
     assert set(shares["parcel_ref"].to_list()) <= {1, 2, 3, 4}
     assert shares.filter(pl.col("parcel_ref") == 1)["proportion"][0] > 0.1
+
+
+def test_the_entity_level_counts_batches(source):
+    """ADR-0029, the twin at the entity level: the reference key is the privacy unit, so the
+    record names it, the warnings say that units are counted, and the entity group's tables
+    run under the bounded minimum of m * c rows (c: the rows of the 10th largest batch)."""
+    from ectype.fingerprint.schema import ENTITY_LEVEL
+
+    fp = Profiler(seed=1, policy=ENTITY_LEVEL, overrides=OVERRIDES).fit(source)
+    rec = fp.manifest.diagnostics["privacy_unit"]
+    assert rec["columns"] == ["batch_id"] and rec["source"] == "reference key"
+    assert 0 < rec["bounded_minimum"] <= 10 * rec["largest_unit_rows"]
+    assert any("support counts privacy units" in w
+               for w in fp.manifest.disclosure_diagnostics.warnings)
+    base = Profiler(seed=1, overrides=OVERRIDES).fit(source)
+    assert "privacy_unit" not in base.manifest.diagnostics       # standard counts rows
+    n_base = sum(len(g.attributes) for g in base.manifest.model.entities)
+    n_unit = sum(len(g.attributes) for g in fp.manifest.model.entities)
+    assert n_unit <= n_base

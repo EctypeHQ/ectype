@@ -34,9 +34,11 @@ from ectype.validation.metrics.univariate import (
     frame_categories,
     frame_numeric,
     frame_ranks,
+    frame_support,
     is_category,
     is_numeric,
     is_numeric_like,
+    label_series,
     safe_float,
 )
 
@@ -231,6 +233,15 @@ class Kendall(_NumericPair):
     _stat = staticmethod(kendall)
 
 
+def _pair_mask(df: pl.DataFrame, columns: list[ColumnSchema],
+               policy: DisclosurePolicySpec) -> np.ndarray:
+    """The rows :func:`_cat_pair_codes` keeps (both labels present)."""
+    a, b = columns
+    _, ca, _ = frame_categories(df, a, policy)
+    _, cb, _ = frame_categories(df, b, policy)
+    return np.isfinite(ca) & np.isfinite(cb)
+
+
 def _cat_pair_codes(df: pl.DataFrame, columns: list[ColumnSchema], policy: DisclosurePolicySpec
                     ) -> tuple[list[str], np.ndarray, list[str], np.ndarray]:
     a, b = columns
@@ -338,14 +349,66 @@ class Contingency(_Pair):
         n = a.size
         if n == 0 or not la or not lb:
             return {"cells": [], "suppressed": 0.0}
+        sup = frame_support(df)
+        both = _pair_mask(df, columns, policy) if sup is not None else None
+        # over the stored count of the complete rows, against the table's rows
+        total = (stored_count(n, df.height, policy) if sup is None or both is None
+                 else sup.stored_count(both, df.height))
+        out = self._cells(la, a, lb, b, policy, total,
+                          None if sup is None else (sup.take(both), len(la), len(lb)))
+        if sup is not None:
+            # (ADR-0029) the label sets the cells were coded with (each label held by the
+            # minimum of units; "__other__" last when the column pooled any), so a candidate
+            # without units is coded the same way (measure_under)
+            out["labels"] = [list(la), list(lb)]
+        return out
+
+    def measure_under(self, reference: Any, df: pl.DataFrame, columns: list[ColumnSchema],
+                      policy: DisclosurePolicySpec) -> Any:
+        """The candidate coded with the reference's label sets (``"labels"``): a label the
+        reference does not list counts in its ``__other__`` cell, and so does an empty label
+        (null) when the reference's column has ``__other__`` (the rule by which the reference
+        itself was coded, :func:`category_codes_from_data`); without ``__other__`` the row is
+        left out, as in the reference. Cells then need ``rare_cell_min`` rows (the candidate
+        has no units)."""
+        labels = reference.get("labels") if isinstance(reference, dict) else None
+        if not labels:
+            return self.under_rule(reference, self.measure(df, columns, policy))
+        codes = []
+        for col, lab in zip(columns, labels):
+            mapping = {str(x): float(i) for i, x in enumerate(lab)}
+            other = mapping.get(OTHER)
+            s = label_series(df[col.name])
+            codes.append(s.replace_strict(mapping, default=other, return_dtype=pl.Float64)
+                         .fill_null(np.nan).to_numpy().astype(np.float64))
+        ok = np.isfinite(codes[0]) & np.isfinite(codes[1])
+        a, b = _codes_int(codes[0][ok]), _codes_int(codes[1][ok])
+        if a.size == 0:
+            return {"cells": [], "suppressed": 0.0}
+        return self._cells(list(labels[0]), a, list(labels[1]), b, policy,
+                           stored_count(int(a.size), df.height, policy), None)
+
+    @staticmethod
+    def _cells(la: list[str], a: np.ndarray, lb: list[str], b: np.ndarray,
+               policy: DisclosurePolicySpec, total: int, units: Any) -> dict[str, Any]:
+        """The kept cells (``rare_cell_min`` rows; with ``units = (support, na, nb)`` also
+        that many units) and the suppressed share, over ``total``, the stored count of the
+        complete rows."""
+        n = a.size
         t = _table(a, b, len(la), len(lb)).astype(np.int64)
-        big = list(zip(*np.nonzero(t >= policy.rare_cell_min)))
+        keep = t >= policy.rare_cell_min
+        sup = None
+        if units is not None:
+            # (ADR-0029) a stored cell needs the minimum of privacy units
+            sup, na, nb = units
+            keep &= sup.per_cell(a, b, na, nb) >= sup.cell_minimum
+        big = list(zip(*np.nonzero(keep)))
         # the kept cells and the suppressed mass as one partition of the rows (ADR-0031): a
         # suppressed mass below the minimum is none, its rows counted in the kept cells
         parts = np.array([float(t[i, j]) for i, j in big] + [float(n - sum(t[i, j]
                                                                        for i, j in big))])
-        # over the stored count of the complete rows, against the table's rows
-        total = stored_count(n, df.height, policy)
+        if sup is not None and sup.few(~keep[a, b]):
+            parts[-1] = 0.0           # (in privacy units, ADR-0029)
         stored = stored_partition(parts, total, policy)
         cells = [[la[i], lb[j], safe_float(q / total, policy)]
                  for (i, j), q in zip(big, stored[:-1]) if q > 0]

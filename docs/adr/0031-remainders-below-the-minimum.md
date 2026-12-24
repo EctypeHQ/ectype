@@ -1943,6 +1943,33 @@ All stages (`new` at the final commit): pending.
   later; the calibration step that moves the rejection of an ordering from one tail to the
   other is an item for the next minor release.
 
+### Model choices repaired after 0.3.3
+
+The 63 cases in 20 places of a model choice that fewer rows than the minimum tip (below) were
+fitted again one by one. About half were not the held-out distinct count: the search for sums
+lost `total = a + b`, and the table then had other columns and other models. Repaired:
+
+- **Sums.** The search's sample is taken from the rows without far values, the size of a column
+  is read by rank only, and on a table so small that its two cuts take fewer rows than `m - 1`
+  those rows are left out at once. Test: `tests/unit/test_below_minimum_sums.py`.
+- **The mixed model as a candidate of a count column.** It is left out only where `m - 1` more
+  rows on rare values would not bring it in. Test: `tests/unit/test_mixed_candidate_margin.py`.
+- **The held-out distinct count** reads the held-out rows on the column's step. Test:
+  `tests/unit/test_holdout_distinct_off_step.py`.
+- **A count family's tails on all rows.** Where the family is close to all rank-only values,
+  its 1% and 99% quantiles are read with a margin of `m - 1` ranks. Test:
+  `tests/unit/test_refit_tail_margin.py`. The same margin for the continuous families is not
+  taken: on the public development tables it replaced observed values by families that lie
+  farther from unseen rows.
+- **The period of a single series** found by the FFT must stand without the `m - 1` rows that
+  carry most of it. A season that one month a year carries, over ten years or fewer, is
+  therefore no longer found: those are at most ten rows. Test:
+  `tests/unit/test_season_as_a_peak.py`.
+
+A limit with a margin still has an edge; these repairs move the edges away from the cases
+where `m - 1` rows alone decided, and the continuous families' tail check, the check for a
+point mass the data do not have, and near ties of two families' scores stay open.
+
 ### Open places
 
 Each place measured, not repaired in 0.3.2, with the test that pins it where there is one.
@@ -1972,7 +1999,8 @@ planted rows are fewer than the minimum):
   warnings 2 / 2, a marginal 1 / 1, a calendar diagnostic 1 / 1;
 - far rows still read by value: 148 cases in 18 places (see "Far rows" below).
 
-- **A label held by the minimum number of rows.** It is stored; it is generated where the
+- **A label held by the minimum number of rows** (closed in 0.4 for `standard` and `strict`, see
+  "A label the tree splits" below; what follows is the measurement of 0.3.2). It is stored; it is generated where the
   model's groups each hold at least the minimum of its rows, and otherwise it is not. Over the
   30 development tables (a label counts when no row of nine generated samples holds it although
   its stored share expects at least five rows in each; measured on 0.3.2 at 3 threads, the four
@@ -1985,10 +2013,9 @@ planted rows are fewer than the minimum):
   `standard` (19 columns of 8 tables; labels of 1 to 83 rows) and 44 of 15,224 under `strict`
   (25 columns of 10 tables), and under `research` 41 of 37,552 stored labels in 25 columns of 6
   tables are generated in no row on 0.3.1 and 0.3.2 alike (table by table the same; labels of
-  1 to 26 rows); the cause of those has not been traced. Tests:
-  `tests/statistical/test_lone_value.py` and
-  `tests/statistical/test_rare_level_beside_rare_columns.py` (two strict expected failures
-  each).
+  1 to 26 rows). Tests: `tests/statistical/test_lone_value.py`,
+  `tests/statistical/test_rare_level_beside_rare_columns.py` and
+  `tests/unit/test_chain_split_labels.py`.
 - **A numeric column whose values pass the family's acceptance test.** Under `standard` and
   `strict` it is generated from the fitted family and not from its observed values;
   `research` keeps the observed values. Measured by detection AUC (0.5 is best; median [min,
@@ -1999,12 +2026,6 @@ planted rows are fewer than the minimum):
   `strict` 0.7649 [0.7394, 0.7747] to 0.856 [0.7585, 0.9261]. Under `research` both engines
   read the same (0.5389 [0.5154, 0.6049] and 0.7441 [0.731, 0.7622]). Test:
   `tests/statistical/test_family_replaces_observed_values.py`.
-- **Values off a column's step in the held-out split.** The selection's held-out distinct
-  count reads every value: on a column of even numbers (2 x Poisson(30), 150 rows, `strict`),
-  19 rows moved one unit off the step add values of their own (12 against 10 on the 30-row
-  held-out split), and the column is stored as a coarse summary where without them it gets
-  the mixed model. Test: `tests/unit/test_holdout_distinct_off_step.py` (a strict expected
-  failure).
 - **Closely spaced events of a panel.** Under `standard`, the event process's gamma fit reads
   the values of its smallest and largest gaps, so fewer than the minimum of closely spaced
   pairs move its stored shape and scale slightly (shape 0.793609 against 0.795984 with 9
@@ -2025,7 +2046,7 @@ planted rows are fewer than the minimum):
   remove it. Test: `tests/integration/test_pseudonym_columns.py::
   test_dependence_is_kept_as_well_as_by_an_ordinary_categorical` (an expected failure with
   this case). `research` stores unrounded partitions and is not affected.
-- **A rare level beside other rare columns.** In a table of six columns of one value (a
+- **A rare level beside other rare columns** (closed in 0.4, the same repair). In a table of six columns of one value (a
   number, a whole number, a text, a date, a timestamp and a boolean), each held by its own 10
   of 1,000 rows under `standard`, the joint model generated no filled cell of 20,000 in the
   whole-number and the timestamp column (three seeds; 200 asked) and 182 to 221 in the other
@@ -2035,11 +2056,11 @@ planted rows are fewer than the minimum):
   while 0.3.0 and 0.3.1 generate them at their share (201 to 232). In tables of 20,000 rows
   the same holds for three of the six levels held by 10 rows and one held by 20; one level
   (`strict`, 20 of 20,000 rows) is not generated by 0.3.0 and 0.3.1 either. Measured on one
-  Linux machine at 3 and at 8 threads alike; not repaired. Tests:
+  Linux machine at 3 and at 8 threads alike. Tests:
   `tests/statistical/test_rare_level_beside_rare_columns.py` and, for the columns of one
   value, `tests/statistical/test_lone_value.py::
   test_at_the_minimum_the_level_is_generated_at_its_share` and
-  `test_the_neighbour_of_one_value_is_generated_at_its_share` (strict expected failures).
+  `test_the_neighbour_of_one_value_is_generated_at_its_share`.
 - **A column of one value plus empty cells under `research` (a known limit of `research`).**
   It is generated as released:
   the value in every row, without its empty cells. The indicator under `research`, built
@@ -2054,7 +2075,40 @@ planted rows are fewer than the minimum):
   of the joint model (3 leaves against 7), while the label's own stored frequencies are equal.
   A structure that fewer than `m` rows change is not a statistic over at least `m` rows. Test:
   `tests/unit/test_below_minimum_structural.py::test_a_few_new_labels_leave_a_category_by_full_content`
-  (a strict expected failure).
+  (a strict expected failure). Read again for 0.4: the tree is not the test's only cause. With
+  every tree pruned to a single leaf, 11 stored paths still differ under `standard`: numbers
+  over all rows that a moved row moves (the label's leaf shares and tilt, a calibration
+  frequency, the association strength 0.0808 against 0.0812, the sealed targets, the count of
+  tree-growing passes). And no rule that lets the data choose a tree can be blind to every
+  change of fewer than `m` rows: two tables with different trees are joined by a chain of
+  tables that differ in one row each, and the tree changes somewhere on it. A margin on the
+  pruning makes such changes rarer, not impossible, and costs real structure. Measured on 23
+  cases of the differential test whose tree moved and 200 drawn from those it passed (42 trees
+  moved in all): 14 still move when a whole tree must gain 10 nats on the held-out rows, 13 or
+  12 when every kept branch must gain 5 or 10. The first makes two related columns of 300 rows
+  independent (Cramer's V 0.23 in the source, 0.19 generated without the margin, 0.01 with it);
+  the second raises detection AUC on five development tables by 0.006 and 0.013. No margin is
+  taken.
+- **A label the tree splits (closed in 0.4 for `standard` and `strict`).** Cause: a label of
+  `m` rows or a little more is split over leaves that each hold fewer; each leaf drops its few
+  rows with its rest, so no leaf can draw the label. A second cause, met less often: a leaf can
+  draw it, but no row the model draws reaches that leaf (it is reached through another rare
+  label that is itself not drawn). Repair, in the chain's fit only (the file's format and its
+  reading are unchanged): a label that no leaf with its rows can draw is stored in the leaves
+  below the lowest nodes that hold `m` of its rows, at that node's share, whether or not a leaf
+  holds one of the rows; a label that the calibration rows (drawn from the model) still get less
+  than a tenth of its marginal share of is added to every leaf at that share, which the
+  marginal already stores. `research` keeps the released rule: there the same mechanism drops
+  labels of one or two rows (a leaf's rest below half of its cell minimum of 5). Measured on
+  10 development tables with 3 fit seeds each, `standard`: stored labels generated in no row
+  77 before and 40 after, of 11,631 (a label counted once per seed); detection AUC changes by
+  +0.0006 on average (-0.012 to +0.013).
+- **A label of a column of many labels that is not generated (open).** The 40 that are left are
+  on one table and are not the tree's. Two causes: the label is a minority value under every
+  key of an entity group, and the group writes each key's one value; or the joint model draws
+  the label's scores at their share and the conditional table that decodes a column of more
+  than 255 labels (`cpt_tree`) turns them into other labels. The second is also the cause of
+  the three labels traced under `research` (9, 11 and 19 rows, on three tables).
 - **The number of digits of fresh keys.** Fresh keys start at the next power of ten above the
   largest source key; the largest key is one row's value, so one row decides how many digits
   fresh keys have. What holds beside it: a fresh key never equals a source key, and what a
@@ -2102,3 +2156,14 @@ planted rows are fewer than the minimum):
   suggestions, rows that break an entity group, a sum or an ordering beyond the suggestions,
   the evidence of suggested rules, the distinct count of columns with more than 20 values, the
   coordinates' trimmed rows) and the counts above.
+
+## Exact values the bringing-in stored (0.3.2 and 0.3.3; closed in 0.4)
+
+Bringing in the `m - 1` most extreme values of a column by rank piles them on the `m`-th value.
+The granularity target counted the pile as a point mass and stored the value as it stood, so a
+fingerprint at `standard` or `strict` held two exact values per continuous column that one row
+may own. A target now stores a point mass only for a value that the minimum of rows (of units)
+hold in the table as given; the two end values, where the pile is, need `m - 1` rows more, so
+that no `m - 1` rows make or take away such a heap. Found by the support audit on the merged 0.4 code; confirmed on the
+released packages 0.3.2 and 0.3.3, absent from 0.2.0, 0.3.0 and 0.3.1. Test:
+`tests/privacy/test_no_exact_rare_value.py`, which reads every number of a saved file.

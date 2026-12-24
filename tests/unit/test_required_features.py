@@ -43,9 +43,13 @@ GATE_DECISIONS: dict[str, str | None] = {
     "INTRADAY_SINCE": None,                     # timestamps come out without their time of day
     "REQUIRES_SINCE": None,                     # the field itself
 }
-#: names with no gate of their own: a kind a reader dispatches on, or a hidden column a reader
-#: must know (a constant's empty-cell indicator in the joint model, ADR-0031)
-UNGATED = {"structured_mixture", "constant_empty_indicator"}
+#: names with no gate of their own: a kind a reader dispatches on, a hidden column a reader
+#: must know (a constant's empty-cell indicator in the joint model, ADR-0031), a level a
+#: reader validates (ADR-0029: the format version does not move for the level that counts a
+#: known entity), and the fill's panel section (ADR-0030: the format bump is decided once for
+#: the whole 0.4 release at integration)
+UNGATED = {"structured_mixture", "constant_empty_indicator", "power_tail", "entity_level",
+           "panel_format_3"}
 
 
 def test_every_gate_since_0_5_is_decided():

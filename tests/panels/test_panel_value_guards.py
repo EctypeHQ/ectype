@@ -22,6 +22,7 @@ import polars as pl
 import pytest
 from floor_events import EV_ENTITY, EV_TIME, event_table
 from floor_tables import ENTITY, TIME, floor_panel, option
+from section_view import rows_policy
 
 import ectype
 
@@ -34,7 +35,7 @@ LONE = 777.25
 
 
 def _fit(df: pl.DataFrame, policy: str, temporal: dict) -> ectype.Fingerprint:
-    return ectype.Profiler(policy=policy, seed=0, effort="fast", suggest_temporal=False,
+    return ectype.Profiler(policy=rows_policy(policy), seed=0, effort="fast", suggest_temporal=False,
                            quality="off", temporal=temporal).fit(df)
 
 

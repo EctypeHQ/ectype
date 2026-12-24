@@ -350,7 +350,8 @@ def cmd_devset_run(args: argparse.Namespace) -> int:
         timeout_min=args.timeout_min, priority=args.priority, engine_src=args.engine_src,
         retry_failed=args.retry_failed, allow_mixed=args.allow_mixed_engine,
         split_seed=args.split_seed, generate_seed=args.generate_seed,
-        failing_targets=Path(args.failing_targets) if args.failing_targets else None)
+        failing_targets=Path(args.failing_targets) if args.failing_targets else None,
+        keep_fingerprints=args.keep_fingerprints, unit_from=args.privacy_unit_from)
 
 
 def _utf8_stdout() -> None:
@@ -438,6 +439,12 @@ def _devset_parser(sub: argparse._SubParsersAction) -> None:  # type: ignore[typ
                         "seed spread)")
     r.add_argument("--generate-seed", type=int, default=1,
                    help="generation seed (protocol: 1; change only to measure seed spread)")
+    r.add_argument("--keep-fingerprints", default=None, metavar="DIR",
+                   help="also save each table's fingerprint as DIR/<table>.dfp")
+    r.add_argument("--privacy-unit-from", default=None, metavar="DIR",
+                   help="protocol 0.4-R1, arm 'declared': declare as privacy unit the entity "
+                        "of the first panel or event suggestion of DIR/<table>.dfp; tables "
+                        "without one are recorded as not_in_arm")
     r.set_defaults(fn=cmd_devset_run)
     r = dsub.add_parser("report", help="Markdown page of one results file")
     r.add_argument("results")

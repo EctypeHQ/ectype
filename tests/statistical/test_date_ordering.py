@@ -277,7 +277,10 @@ def test_no_rare_gap_is_stored(fitted, real):
             assert np.sum(gaps < q) >= k - 1 and q not in gaps, (t.target, q)
         tails = spec.params["slab"]["params"] if spec.kind == "mixed" else spec.params
         if t.params.get("signed"):
-            assert tails["lower_bound"] is None        # no stored minimum either
+            # no stored minimum either: a power tail has an end, computed from its fit
+            # (ADR-0032), which is no gap of the table
+            end = tails["lower_bound"]
+            assert end is None or (tails["lower_shape"] > 0 and end not in gaps)
         else:
             # issue's gap is clamped (fewer out-of-order rows than the minimum, ADR-0031): its
             # bound is 0, less the half-day rounding pad of the slab

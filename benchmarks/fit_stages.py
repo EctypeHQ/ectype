@@ -323,7 +323,6 @@ STAGES = [
     ("specs", "ectype.models.encoding", "MixedEncoder.to_specs"),
     ("identifiers", "ectype.profiler", "_identifier_spec"),
     ("targets", "ectype.fingerprint.targets", "build_targets"),
-    ("diagnostics: associations", "ectype.fingerprint.targets", "rare_level_columns"),
     ("diagnostics: associations", "ectype.profiling.bivariate", "association_matrix"),
     ("fingerprint build", "ectype.fingerprint.core", "Fingerprint.build"),
 ]

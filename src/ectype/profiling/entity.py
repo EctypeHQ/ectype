@@ -811,8 +811,14 @@ class EntityEncoder:
     def missing_columns(self) -> list[str]:
         return list(self.base.missing_columns)
 
-    def encode(self, df: pl.DataFrame, rng: np.random.Generator) -> np.ndarray:
-        return np.asarray(self.base.encode(df, rng))
+    def encode(self, df: pl.DataFrame, rng: np.random.Generator, **options: Any
+               ) -> np.ndarray:
+        return np.asarray(self.base.encode(df, rng, **options))
+
+    def encode_columns(self, df: pl.DataFrame, names: list[str] | tuple[str, ...],
+                       rng: np.random.Generator) -> np.ndarray:
+        """The latent scores of ``names`` from the encoder it wraps (ADR-0030)."""
+        return np.asarray(self.base.encode_columns(df, names, rng))
 
     def weights(self, key: str) -> dict[str, float]:
         """Label -> probability of a key column, from its marginal."""

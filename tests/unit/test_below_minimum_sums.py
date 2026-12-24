@@ -187,3 +187,38 @@ def test_the_support_side_small_tables_decide_as_before(policy):
     for kind, make in TABLES.items():
         for planted in (True, False):
             assert _sums(fit(policy, make(1, planted)[:size]))[0] == [], kind
+
+
+def _far(k: int, how: str, n: int) -> pl.DataFrame:
+    """``total = a + b``; ``k`` rows with ``a`` far above or far below its values, or with the
+    total one off (plant), or none (``how`` empty: the control)."""
+    r = np.random.default_rng(115)
+    a, b = r.integers(1, 100, n), r.integers(1, 50, n)
+    total = a + b
+    rows = rand_rows(n, k)
+    if how == "off by one":
+        total[rows] += 1
+    elif how:
+        a[rows] = {"far high": 10_000, "far low": -10_000}[how]
+    return pl.DataFrame({"a": a, "b": b, "total": total,
+                         "noise": np.random.default_rng(3).normal(0, 1, n)})
+
+
+@pytest.mark.parametrize("n", [150, N])
+@pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize("which", ["one", "m-1"])
+@pytest.mark.parametrize("how", ["far high", "far low", "off by one"])
+def test_far_or_broken_rows_do_not_hide_a_sum(policy, which, how, n):
+    """Up to 0.3.3 one row of 1,000 with a far part turned the search's least squares, the sum
+    was not found and the table got other columns and other models; and on 150 rows ``m - 1``
+    rows off by one were more than the search leaves out."""
+    k = ks(policy)[0 if which == "one" else 1]
+    fp, fc = fit(policy, _far(k, how, n)), fit(policy, _far(k, "", n))
+    want = [(s["total"], s["parts"], s["mode"]) for s in _sums(fc)[0]]
+    assert want == [("total", ["a", "b"], "split")]
+    assert [(s["total"], s["parts"], s["mode"]) for s in _sums(fp)[0]] == want
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_2m_rows_off_by_one_end_the_sum(policy):
+    assert _sums(fit(policy, _far(2 * minimum(policy), "off by one", 150)))[0] == []

@@ -327,6 +327,26 @@ period-to-period noise. It does not hold a bound on their ratio: about 1% of the
 rows had a transactions-to-traffic ratio outside the range of the source's rows. Linked
 tables are later roadmap work.
 
+#### The fill, a second panel model
+
+`temporal={"time_col": ..., "entity_col": ..., "model": "fill"}` (0.4) builds the grid of entities
+and periods first and then draws each row from the table model, given the entity's attributes and
+level, the season and the row before. Without `model`, the panel model above is fitted.
+
+Take it when the entities differ in kind or the output needs every column:
+
+- the output has the text columns and the entities' attributes; the panel model writes numbers only;
+- entities of different seasons stay apart. In a fabricated panel of stores with a holiday peak
+  and stores with a summer season, the panel model blends the two in about three stores of ten,
+  the fill in none. It needs a column that tells the groups apart (any label);
+- runs of zeros (closed weeks, outages) come out closer to the source.
+
+It is not the default. On seven public panels it held 7 of the 15 conditions fixed before the
+run ([ADR-0030](../adr/0030-panels-grid-then-fill.md)). Against the panel model, the step from one
+period to the next, the autocorrelation at several lags and the levels of the entities were worse
+on three to five of the seven, and a fit took 1.4 to 6.4 times as long. Fit both and compare them with
+`validate` when the course over time matters most.
+
 ### Events
 
 ```python

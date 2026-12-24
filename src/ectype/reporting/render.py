@@ -1710,9 +1710,11 @@ def _privacy(p: _Page) -> str:
     policy = pv.policy or v.overview.policy
     clauses = []
     mcs = _f(pv.min_category_support)
+    # (ADR-0029) with a privacy unit the minimum counts units, not rows
+    held = f"privacy units ({_e(pv.unit)})" if pv.unit else "rows"
     if mcs is not None:
-        clauses.append(f"a value seen in fewer than {_e(fmt.count(mcs))} rows is pooled with "
-                       "other rare values")
+        clauses.append(f"a value seen in fewer than {_e(fmt.count(mcs))} {held} is pooled "
+                       "with other rare values")
     qr = _f(pv.quantile_resolution)
     clip = [x for x in (_f(t) for t in pv.tail_clip or []) if x is not None]
     if len(clip) >= 2:
@@ -1728,7 +1730,8 @@ def _privacy(p: _Page) -> str:
         clauses.append(f"stored numbers are rounded to {_e(fmt.plural(sd, 'significant digit'))}")
     sss = _f(pv.smallest_stored_support)
     if sss is not None:
-        clauses.append(f"no group of fewer than {_e(fmt.count(sss))} rows is described on its own")
+        clauses.append(f"no group of fewer than {_e(fmt.count(sss))} "
+                       f"{'units' if pv.unit else 'rows'} is described on its own")
     items = "".join(f"<li>{_sentence(c)}.</li>" for c in clauses)
     if policy:
         lead = f"This fingerprint was fitted under the <b>{_e(policy)}</b> policy"
@@ -1740,6 +1743,8 @@ def _privacy(p: _Page) -> str:
                    f'<ul class="rules">{items}</ul>')
     else:
         out.append("<p>The fingerprint does not record the policy it was fitted under.</p>")
+    for line in pv.level:
+        out.append(f"<p>{_e(line)}</p>")
     if pv.sensitive:
         out.append('<p class="notice serious">This policy keeps finer detail than usual, and the '
                    "fingerprint is marked sensitive. Share this page only with people who may see "

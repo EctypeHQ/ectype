@@ -23,7 +23,7 @@ import polars as pl
 import pytest
 from floor_rows import BASES, many_short, short_lived
 from floor_tables import ENTITY, TIME, option, start_late
-from section_view import decisions, differing
+from section_view import decisions, differing, rows_policy
 
 import ectype
 from ectype.temporal import _counting
@@ -36,7 +36,7 @@ POLICY_NAMES = ("standard", "strict")
 
 
 def _fit_df(df: pl.DataFrame, policy: str) -> ectype.Fingerprint:
-    return ectype.Profiler(policy=policy, seed=0, effort="fast", suggest_temporal=False,
+    return ectype.Profiler(policy=rows_policy(policy), seed=0, effort="fast", suggest_temporal=False,
                            quality="off", temporal=option()).fit(df)
 
 

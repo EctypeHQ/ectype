@@ -6,7 +6,7 @@ your first pull request.
 
 ```bash
 uv sync                                   # create the dev environment
-uv run pytest -m "not slow"               # fast suite
+uv run pytest -m "not slow" -n auto --dist loadfile  # fast suite, test files side by side
 uv run pytest                             # everything, including slow statistical tests
 uv run ruff check src tests benchmarks
 uv run mypy

@@ -228,6 +228,11 @@ CYCLE_SHIFTS = 999
 #: how much of a well-known season's pattern a fraction of it must repeat to be a season too
 #: (echoes of one peak: at most 0.12; quarters beside a yearly peak as high: 0.40 and more)
 MIN_OWN_SHARE = 0.35
+#: how far above its neighbours' power a period found by the FFT must still stand when the
+#: ``m - 1`` rows that carry most of it are taken out: less than the FFT's own threshold (25),
+#: because those rows are chosen against the period (a period only they make falls to the level
+#: of noise, which passes 10 in fewer than 1 series in 100)
+REST_THRESHOLD = 10.0
 
 
 def _cycles(n: int, period: float) -> np.ndarray:
@@ -356,6 +361,60 @@ def whole_fractions(periods: list[float], n: int, cadence: str | None) -> list[f
     return out
 
 
+def _less_strongest(y: np.ndarray, period: float, min_rows: int,
+                    without: Callable[[np.ndarray], np.ndarray] | None = None) -> np.ndarray:
+    """``y`` without the ``min_rows - 1`` rows that add most to its wave of ``period``, taken
+    out one at a time (ADR-0031). A step taken out is set to what the line and the wave fitted
+    to the other steps say, so that a season they show stays whole. ``without``: as in
+    :func:`_cycles_agree`, for steps of more rows than one."""
+    n = y.size
+    t = np.arange(n, dtype=np.float64)
+    turn = 2.0 * np.pi * t / period
+    basis = np.column_stack([np.ones(n), t / n - 0.5, np.cos(turn), np.sin(turn)])
+    use = np.ones(n, dtype=bool)
+    for _ in range(max(int(min_rows), 1) - 1):
+        beta = np.linalg.lstsq(basis[use], y[use], rcond=None)[0]
+        wave = basis[:, 2:] @ beta[2:]
+        if without is not None:
+            y = without(wave)
+            continue
+        use[int(np.argmax(np.where(use, (y - basis[:, :2] @ beta[:2]) * wave, -np.inf)))] = False
+    if use.all():
+        return y
+    beta = np.linalg.lstsq(basis[use], y[use], rcond=None)[0]
+    return np.where(use, y, basis @ beta)
+
+
+def _guarded_fft_periods(y: np.ndarray, *, min_rows: int,
+                         without: Callable[[], Callable[[np.ndarray], np.ndarray]] | None,
+                         **options: Any) -> list[float]:
+    """:func:`_fft_periods`, each period found again without the ``min_rows - 1`` rows that
+    carry most of it, so that fewer rows than the minimum make no season (ADR-0031). Where one
+    is refused, the periods of the series without its rows (a quarter it had hidden as its
+    harmonic) are read in the same way."""
+    found = _fft_periods(y, **options)
+    if min_rows <= 1 or y.size <= 2 * min_rows:
+        return found
+    kept: list[float] = []
+    seen: list[float] = []
+
+    def near(p: float, others: list[float]) -> bool:
+        return any(abs(y.size / p - y.size / q) <= 1.0 for q in others)
+
+    queue = list(found)
+    while queue and len(seen) < 4 * options["max_periods"]:
+        p = queue.pop(0)
+        seen.append(p)
+        rest = _less_strongest(y, p, min_rows, without() if without is not None else None)
+        if near(p, _fft_periods(rest, **{**options, "max_periods": 16,
+                                         "threshold": min(REST_THRESHOLD, options["threshold"])})):
+            kept.append(p)
+        else:
+            again = _fft_periods(rest, **options)
+            queue += [q for q in again if not near(q, seen) and not near(q, queue)]
+    return sorted(kept[:options["max_periods"]])
+
+
 def detect_periods(y: np.ndarray, *, max_periods: int = 3, cadence: str | None = None,
                    min_cycles: float = 2.0, threshold: float = 25.0,
                    min_rows: int = 1,
@@ -369,12 +428,13 @@ def detect_periods(y: np.ndarray, *, max_periods: int = 3, cadence: str | None =
     season taken out, so that the harmonics of a peak are not taken for seasons of their own;
     a fraction of it that repeats within it (a quarter) stays (:func:`_repeats_within`).
     ``min_rows`` and ``without`` (which starts anew, with every row, at each call): see
-    :func:`_cycles_agree`.
+    :func:`_cycles_agree`; the FFT's peaks are held to them too (:func:`_guarded_fft_periods`).
     """
     x = np.asarray(y, dtype=np.float64)
     x = x[np.isfinite(x)]
-    found = _fft_periods(x, max_periods=max_periods, cadence=cadence, min_cycles=min_cycles,
-                         threshold=threshold)
+    options: dict[str, Any] = {"max_periods": max_periods, "cadence": cadence,
+                               "min_cycles": min_cycles, "threshold": threshold}
+    found = _guarded_fft_periods(x, min_rows=min_rows, without=without, **options)
     if x.size < 8:
         return found
     for p in KNOWN_PERIODS.get(cadence or "", ()):
@@ -396,8 +456,13 @@ def detect_periods(y: np.ndarray, *, max_periods: int = 3, cadence: str | None =
                 return np.asarray(less(step(w)))
 
         if p in found or _cycles_agree(less(x), p, min_rows, again):
-            rest = _fft_periods(_without_season(x, p), max_periods=max_periods,
-                                cadence=cadence, min_cycles=min_cycles, threshold=threshold)
+            bare = None
+            if without is not None:
+                def bare(p: float = p) -> Callable[[np.ndarray], np.ndarray]:
+                    step = without()
+                    return lambda w: _without_season(np.asarray(step(w)), p)
+            rest = _guarded_fft_periods(_without_season(x, p), min_rows=min_rows,
+                                        without=bare, **options)
             # (what is left beside the season's own peak, within the window's lobe, is its
             # remainder: cycles of a source calendar are not exactly the period long)
             own = [q for q in found if q < p and _repeats_within(x, p, q)]

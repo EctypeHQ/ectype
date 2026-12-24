@@ -425,30 +425,50 @@ class NumericMark:
 
 
 def transition_matrix(seqs: list[np.ndarray], k: int, marginal: np.ndarray,
-                      rare_cell_min: int) -> tuple[np.ndarray, np.ndarray]:
+                      rare_cell_min: int, *, by_sequence: bool = False
+                      ) -> tuple[np.ndarray, np.ndarray]:
     """Row-normalised transition probabilities with rare cells backed off to the marginal.
 
     Cells with fewer than ``rare_cell_min`` transitions keep no own probability: the row mass
     they held, when it is at least ``rare_cell_min`` transitions, is redistributed over them in
     proportion to the marginal; a smaller mass is dropped, so those cells get what they get
     when no transition goes there (ADR-0031). Rows with fewer than ``rare_cell_min``
-    transitions in total become the marginal. Returns ``(P, counts)``.
+    transitions in total become the marginal. With ``by_sequence`` (each sequence one privacy
+    unit, ADR-0029) a cell also needs ``rare_cell_min`` sequences that make the transition, a
+    row as many sequences that leave the state, and the redistributed mass as many sequences
+    that make one of its transitions. Returns ``(P, counts)``.
     """
     cnt = np.zeros((k, k))
+    seen = np.zeros((k, k))                    # sequences making each transition
     for s in seqs:
         if s.size > 1:
             np.add.at(cnt, (s[:-1], s[1:]), 1.0)
+            if by_sequence:
+                pairs = np.unique(s[:-1] * k + s[1:])
+                seen[pairs // k, pairs % k] += 1.0
+    leaving = np.zeros(k)
+    if by_sequence:
+        for s in seqs:
+            if s.size > 1:
+                leaving[np.unique(s[:-1])] += 1.0
     p = np.empty((k, k))
     for i in range(k):
         row = cnt[i]
         n = row.sum()
-        if n < rare_cell_min or n == 0:
+        if n < rare_cell_min or n == 0 or (by_sequence and leaving[i] < rare_cell_min):
             p[i] = marginal
             continue
         keep = row >= rare_cell_min
+        if by_sequence:
+            keep &= seen[i] >= rare_cell_min
         rest = n - row[keep].sum()
         out = np.where(keep, row, 0.0)
-        if (~keep).any() and rest >= rare_cell_min:
+        held = rest >= rare_cell_min
+        if held and by_sequence:
+            rare = np.flatnonzero(~keep)
+            held = sum(bool(np.isin(s[1:][s[:-1] == i], rare).any())
+                       for s in seqs if s.size > 1) >= rare_cell_min
+        if (~keep).any() and held:
             w = np.where(~keep, marginal, 0.0)
             out = out + (rest * w / w.sum() if w.sum() > 0 else 0.0)
         p[i] = out / out.sum()
@@ -496,10 +516,17 @@ class EventModel:
     def fit(self, df: pl.DataFrame, time_col: str, entity_col: str | None = None,
             mark_cols: list[str] | str | None = None,
             policy: DisclosurePolicySpec | str | None = None, seed: int = 0, *,
-            processes: tuple[str, ...] = PROCESSES, calendar: str = "auto") -> EventModel:
+            processes: tuple[str, ...] = PROCESSES, calendar: str = "auto",
+            count_entities: bool = False,
+            calendar_policy: DisclosurePolicySpec | None = None) -> EventModel:
         """Fit on ``df``. ``calendar`` is ``"auto"`` (significance-tested profiles) or
-        ``"off"``; ``processes`` restricts the interarrival candidates."""
+        ``"off"``; ``processes`` restricts the interarrival candidates. ``count_entities``
+        (ADR-0029, the entity is the privacy unit): the marks count entities, not events (a
+        label, a value grid, a transition cell needs the policy's minimum of entities);
+        ``calendar_policy`` is the policy of the calendar's shrinkage (a prior, not a
+        threshold: the bounded policy then), the fit's policy by default."""
         pol = resolve_policy(policy)
+        cal_pol = pol if calendar_policy is None else resolve_policy(calendar_policy)
         marks = [] if mark_cols is None else ([mark_cols] if isinstance(mark_cols, str)
                                               else list(mark_cols))
         if time_col not in df.columns:
@@ -580,7 +607,7 @@ class EventModel:
             self.calendar, cal_diag = fit_calendar(
                 t_us[in_win].astype(np.int64), lo_us, hi_us,
                 hourly=self.time_kind == "datetime",
-                policy=pol, time_zone=self.time_zone)
+                policy=cal_pol, time_zone=self.time_zone)
         else:
             self.calendar, cal_diag = Calendar(), {"reason": "disabled"}
             self.calendar.finalize()
@@ -652,9 +679,15 @@ class EventModel:
         self.categorical, self.numeric = {}, {}
         type_col: str | None = None
         type_codes: np.ndarray | None = None
+        # (ADR-0029) the entity of every event, as a support: marks count entities
+        sup = None
+        if count_entities and entity_col is not None:
+            from ectype.fingerprint.support import Support
+            sup = Support(pol, units=ent)
+            sup = sup if sup.counts_units else None
         for c in marks:
             if _is_categorical(d.schema[c]):
-                cm, codes = _fit_categorical(d[c], bounds, pol)
+                cm, codes = _fit_categorical(d[c], bounds, pol, sup)
                 self.categorical[c] = cm
                 if type_col is None:
                     type_col, type_codes = c, codes
@@ -665,7 +698,7 @@ class EventModel:
                 raise ProfilingError(f"mark column {c!r} has unsupported dtype {d.schema[c]}")
             v = d[c].cast(pl.Float64).to_numpy()
             self.numeric[c] = self._fit_numeric(c, v, type_col, type_codes, str(d.schema[c]),
-                                                pol, seed)
+                                                pol, seed, sup)
 
         lam_s = self.process.rate / self.scale_s
         self.diagnostics = {
@@ -680,27 +713,32 @@ class EventModel:
 
     def _fit_numeric(self, c: str, v: np.ndarray, type_col: str | None,
                      codes: np.ndarray | None, dtype: str, pol: DisclosurePolicySpec,
-                     seed: int) -> NumericMark:
+                     seed: int, sup: Any = None) -> NumericMark:
         schema = ColumnSchema(name=c, logical_type=LogicalType.CONTINUOUS,
                               physical_dtype="Float64")
 
-        def fit(x: np.ndarray, name: str | int) -> MarginalModel:
+        def fit(mask: np.ndarray, name: str | int) -> MarginalModel:
             r = stream(seed, "temporal", "events", "mark", c, name)
-            x = x[np.isfinite(x)]
+            x = v[mask]
+            s = sup.take(mask) if sup is not None else None
             if x.size > MAX_MARK_SAMPLE:
-                x = x[np.sort(r.choice(x.size, MAX_MARK_SAMPLE, replace=False))]
-            return fit_marginal(x, schema, pol, r)[0]
+                pick = np.sort(r.choice(x.size, MAX_MARK_SAMPLE, replace=False))
+                x = x[pick]
+                s = s.take(pick) if s is not None else None
+            # (ADR-0029: with the entities as support, grids, values and bounds count them)
+            return fit_marginal(x, schema, pol, r, support=s)[0]
 
         if not np.isfinite(v).any():
             raise ProfilingError(f"mark column {c!r} has no non-null values")
-        pooled = fit(v, "pooled")
+        pooled = fit(np.isfinite(v), "pooled")
         per: dict[int, MarginalModel] = {}
         if type_col is not None and codes is not None:
             need = max(MIN_STATE_EVENTS, 2 * pol.min_category_support)
             for k in range(self.categorical[type_col].labels.size):
-                x = v[(codes == k) & np.isfinite(v)]
-                if x.size >= need:
-                    per[k] = fit(x, k)
+                mask = (codes == k) & np.isfinite(v)
+                if int(mask.sum()) >= need and (
+                        sup is None or sup.unit_count(mask) >= pol.min_category_support):
+                    per[k] = fit(mask, k)
         return NumericMark(type_col if per else None, pooled, per, dtype)
 
     def _assumptions(self) -> list[str]:
@@ -1003,15 +1041,21 @@ def _is_categorical(dtype: pl.DataType) -> bool:
     return dtype in (pl.String, pl.Categorical, pl.Boolean) or isinstance(dtype, pl.Enum)
 
 
-def _fit_categorical(s: pl.Series, bounds: np.ndarray, pol: DisclosurePolicySpec
-                     ) -> tuple[CategoricalMark, np.ndarray]:
+def _fit_categorical(s: pl.Series, bounds: np.ndarray, pol: DisclosurePolicySpec,
+                     sup: Any = None) -> tuple[CategoricalMark, np.ndarray]:
     dtype = "Boolean" if s.dtype == pl.Boolean else (
         "Categorical" if s.dtype == pl.Categorical or isinstance(s.dtype, pl.Enum)
         else "String")
     lab = s.cast(pl.String).fill_null("__null__")
     vc = lab.value_counts(sort=True, name="__n__")
-    labels, counts, _ = pool_categories(vc[lab.name].to_numpy().astype(str),
-                                        vc["__n__"].to_numpy(), pol)
+    if sup is not None:
+        # (ADR-0029) a label is kept only when the minimum of entities hold it
+        labels, counts, _ = sup.pool_categories(vc[lab.name].to_numpy().astype(str),
+                                                vc["__n__"].to_numpy(),
+                                                row_labels=lab.to_numpy().astype(str))
+    else:
+        labels, counts, _ = pool_categories(vc[lab.name].to_numpy().astype(str),
+                                            vc["__n__"].to_numpy(), pol)
     index = {str(v): i for i, v in enumerate(labels.tolist())}
     # a pool too small to be stored has no "__other__" (ADR-0031): its events count as the
     # most frequent label (labels are ordered by count)
@@ -1023,7 +1067,7 @@ def _fit_categorical(s: pl.Series, bounds: np.ndarray, pol: DisclosurePolicySpec
     raw = stored_partition(raw, raw.sum(), pol)
     marginal = raw / raw.sum()
     seqs = [codes[bounds[i]: bounds[i + 1]] for i in range(bounds.size - 1)]
-    p, _ = transition_matrix(seqs, k, marginal, pol.rare_cell_min)
+    p, _ = transition_matrix(seqs, k, marginal, pol.rare_cell_min, by_sequence=sup is not None)
     p = coarsen_array(p, pol)
     p = p / p.sum(axis=1, keepdims=True)
     marginal = coarsen_array(marginal, pol)

@@ -34,7 +34,7 @@ orders = pl.DataFrame({
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `policy` | `"standard"` | Disclosure policy: `"strict"`, `"standard"`, `"research"` or a `DisclosurePolicySpec`. See [Concepts](03-concepts.md#disclosure-policies). |
+| `policy` | `"standard"` | The disclosure level: `"research"`, `"standard"`, `"entity"` (counts a known entity) or `"strict"`, or a `DisclosurePolicySpec`; you choose the trade. See [Concepts](03-concepts.md#disclosure-policies). |
 | `sealed_fraction` | `0.3` | Share of pairwise column groups sealed away from calibration. |
 | `seed` | `0` | Fit seed: holdout splits for model selection, the target partition, randomized encodings. |
 | `overrides` | `None` | Per-column structural corrections, `{"col": {"logical_type": ..., "role": ...}}`. |
@@ -47,6 +47,7 @@ orders = pl.DataFrame({
 | `row_limit` | `"default"`: by `effort` | The most rows the statistics are learned from: 200,000 for `"fast"`, 500,000 for `"balanced"`, every row for `"best"`; `None` uses every row. See [Large tables](#large-tables). |
 | `progress` | `None` | A callable that receives each step of the fit and the expected fit time (`ectype.budget.FitProgress`). See [Large tables](#large-tables). |
 | `quality` | `"auto"` | `"auto"` analyses the data quality of the table while it is fitted (six pillars scored from 0 to 100, shown at the fit and stored in the fingerprint under `research`); `"off"` skips it. See [Data quality](21-data-quality.md). |
+| `privacy_unit` | `None` | The column(s) whose distinct values are the entities to protect (`"customer_id"`, `["customer_id", "store_id"]`). Counted at the levels `entity` and `strict` (with the reference keys and a confirmed panel's entity; `strict` also a suggested entity), where a stored category, value, interval, bound, cell or tree leaf stands for that many distinct entities, not rows; naming a column at `research` or `standard` is an error. See [Privacy units](12-privacy.md#privacy-units-counting-entities-not-rows). |
 | `max_pairs` | `200` | Cap on the number of column pairs that get bivariate targets. |
 | `suggest_constraints` | `True` | Infer candidate constraints (never binding until confirmed). |
 | `temporal` | `None` | `"auto"`, `{"time_col": ..., "entity_col": ..., "value_cols": [...]}` or a suggestion from `fp.temporal_suggestions`. See [Time series](10-time-series.md). |
@@ -1678,7 +1679,7 @@ ectype inspect orders.dfp --format yaml
 ```text
 Fingerprint: orders
   format version : 0.5.0
-  engine version : 0.3.3
+  engine version : 0.4.0
   created        : …
   source         : 1000 rows x 8 columns
   policy         : standard

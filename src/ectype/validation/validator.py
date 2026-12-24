@@ -72,7 +72,11 @@ from ectype._version import __version__
 from ectype.fingerprint.core import Fingerprint
 from ectype.fingerprint.disclosure import OTHER, RANK_ONLY_PARAM, resolve_policy
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec, SumSpec, Target
-from ectype.fingerprint.targets import CandidateFrames, measured_as_reference
+from ectype.fingerprint.targets import (
+    UNIT_RANGE_PARAM,
+    CandidateFrames,
+    measured_as_reference,
+)
 from ectype.io import read_table
 from ectype.io.values import category_labels
 from ectype.rng import stream
@@ -207,6 +211,7 @@ def _rank_only_note(targets: list[Target], frames: CandidateFrames) -> str | Non
     marked = [t for t in targets if frames.per_side(t) > 0]
     if not marked:
         return None
+    ranged = sum(1 for t in marked if t.params.get(UNIT_RANGE_PARAM))
     kinds = sorted({t.metric for t in marked})
     names = ", ".join(_RANK_ONLY_NAMES.get(k, k) for k in kinds)
     levels = sorted({(frames.per_side(t), int(t.params[RANK_ONLY_PARAM]), int(t.params["n"]))
@@ -217,7 +222,10 @@ def _rank_only_note(targets: list[Target], frames: CandidateFrames) -> str | Non
     return (f"{len(marked)} target{'s' if len(marked) != 1 else ''} ({names}) "
             f"{'were' if len(marked) != 1 else 'was'} measured with values brought in by rank, "
             f"as {'their references were' if len(marked) != 1 else 'its reference was'}: "
-            f"{how} (ADR-0031). How far beyond those values the most extreme lie is not "
+            f"{how} (ADR-0031). "
+            + (f"For {ranged} of them the values are brought in to a range that the fit's "
+               f"minimum of privacy units reach on each side (ADR-0029). " if ranged else "")
+            + "How far beyond those values the most extreme lie is not "
             "measured, because the file does not know it for the source either.")
 
 
@@ -248,9 +256,12 @@ def evaluate_one(target: Target, df: pl.DataFrame, columns: dict[str, ColumnSche
         return TargetResult(target.id, target.metric, family, list(target.columns), math.inf,
                             tol, False, target.value, None, "metric requires row-level data")
     try:
+        from ectype.validation.metrics.base import measure_target
+
         frame = (frames.get(target) if frames is not None
                  else measured_as_reference(target, df, columns))
-        cand = metric.measure(frame, [columns[c] for c in target.columns], policy)
+        cand = measure_target(metric, target, frame, [columns[c] for c in target.columns],
+                              policy)
         reference = target.value
         if target.metric == _FREQUENCIES and label_free & set(target.columns):
             reference, cand = rank_profiles(reference, cand)
@@ -694,7 +705,8 @@ def _holdout_section(fp: Fingerprint, syn: pl.DataFrame, holdout: pl.DataFrame,
             continue
         # re-measured raw on the holdout rows, so the candidate is measured raw too
         ht = t.model_copy(update={"value": ref, "params": {
-            k: v for k, v in t.params.items() if k != RANK_ONLY_PARAM}})
+            k: v for k, v in t.params.items() if k not in (RANK_ONLY_PARAM,
+                                                           UNIT_RANGE_PARAM)}})
         sec.results.append(evaluate_one(ht, syn, columns, policy,
                                         tolerance=_holdout_tolerance(t, metric, holdout.height),
                                         label_free=label_free))
@@ -948,6 +960,13 @@ def _panel_section(fp: Fingerprint) -> dict[str, Any] | None:
     return data if data.get("kind") == "panel" else None
 
 
+def _panel_values(sec: dict[str, Any]) -> list[str]:
+    """The value columns panel output has: a fill (format 3) leaves out a declared attribute
+    its entity component does not draw (``attributes_not_drawn``)."""
+    gone = set((sec.get("diagnostics") or {}).get("attributes_not_drawn") or [])
+    return [c for c in sec["value_cols"] if c not in gone]
+
+
 def is_panel_output(fp: Fingerprint, df: pl.DataFrame) -> bool:
     """Whether ``df`` is time-ordered panel output of ``fp``: the fingerprint has a panel
     section, ``df`` has exactly its entity, time and value columns, and either those are not
@@ -956,7 +975,7 @@ def is_panel_output(fp: Fingerprint, df: pl.DataFrame) -> bool:
     sec = _panel_section(fp)
     if sec is None:
         return False
-    cols = {sec["entity_col"], sec["time_col"], *sec["value_cols"]}
+    cols = {sec["entity_col"], sec["time_col"], *_panel_values(sec)}
     if set(df.columns) != cols:
         return False
     if set(df.columns) != set(expected_columns(fp)):
@@ -967,7 +986,7 @@ def is_panel_output(fp: Fingerprint, df: pl.DataFrame) -> bool:
 
 def _panel_structural(fp: Fingerprint, df: pl.DataFrame, sec: dict[str, Any],
                       expected_rows: int | None) -> list[Check]:
-    e, t, values = sec["entity_col"], sec["time_col"], list(sec["value_cols"])
+    e, t, values = sec["entity_col"], sec["time_col"], _panel_values(sec)
     expected = [e, t, *values]
     by_name = {c.name: c for c in fp.manifest.columns}
     plans = sec.get("columns") or {}
@@ -994,6 +1013,8 @@ def _panel_structural(fp: Fingerprint, df: pl.DataFrame, sec: dict[str, Any],
     nonwhole: dict[str, int] = {}
     negative: dict[str, int] = {}
     for c in values:
+        if c in df.columns and not df.schema[c].is_numeric():
+            continue                  # (a fill's labels and attributes: no number to check)
         sch = by_name.get(c)
         plan = plans.get(c) or {}
         whole = bool(plan.get("whole")) or bool(sch is not None and (
@@ -1022,6 +1043,20 @@ def _panel_structural(fp: Fingerprint, df: pl.DataFrame, sec: dict[str, Any],
                         if not negative else
                         "; ".join(f"{k}: {v} row(s) below zero" for k, v in negative.items()),
                         negative))
+    if sec.get("format") == 3 and sec.get("attributes"):
+        # (ADR-0030 section 6: an attribute holds one value per entity; nothing stored)
+        varying: dict[str, int] = {}
+        for c in sec["attributes"]:
+            if c in df.columns and e in df.columns and df.height:
+                k = int((df.group_by(e).agg(pl.col(c).drop_nulls().n_unique().alias("n"))
+                         ["n"] > 1).sum())
+                if k:
+                    varying[c] = k
+        checks.append(Check("constant", not varying,
+                            "every attribute holds one value per entity" if not varying else
+                            "; ".join(f"{k}: {v} entit{'y' if v == 1 else 'ies'} with more "
+                                      f"than one value" for k, v in varying.items()),
+                            varying))
     if df.height == 0:
         checks.append(Check("row_count", False, "panel output is empty", {"n_rows": 0}))
     elif expected_rows is not None and df.height != int(expected_rows):
@@ -1053,11 +1088,19 @@ def validate_panel(fp: Fingerprint, df: pl.DataFrame, *,
     pt = sec.get("panel_targets") or {}
     st = sec.get("season_targets") or {}
     too_short = set(st.get("not_assessed", []))
+    fill = sec.get("format") == 3
+    if fill:
+        from ectype.temporal.pipeline import _model_from_fp
+
+        model = _model_from_fp(fp)
     results: list[TargetResult] = []
     for tg in [*pt.get("targets", []), *st.get("targets", [])]:
         dom = ((plans.get(tg["column"]) or {}).get("state") or {}).get("dominant")
         try:
-            cand, n_c = pv.measure_target(tg, df, e, t, policy, dom)
+            if fill and tg["metric"] != "panel.season":
+                cand, n_c = pv.measure_fill_target(tg, df, model, policy)
+            else:
+                cand, n_c = pv.measure_target(tg, df, e, t, policy, dom)
             if tg["metric"] == "panel.season" and n_c == 0:
                 too_short.add(tg["lag"])      # shorter than the cycle: nothing to compare
                 continue
@@ -1072,6 +1115,14 @@ def validate_panel(fp: Fingerprint, df: pl.DataFrame, *,
                                         f"{type(exc).__name__}: {exc}"))
     p_values = {r.id: (0.0 if r.error is not None else pv.p_value(r.distance, r.tolerance))
                 for r in results}
+    table = None
+    if fill:
+        # (ADR-0030 section 6, ruling Q1 of 2026-11-28: the fingerprint's own table-model
+        # targets on the output's rows, as for Generator output; nothing new is stored)
+        table = validate(fp, df, output="table", sensitivity=sensitivity,
+                         include_multivariate=False)
+        p_values = {**(table.sealed_decision or {}).get("p_values", {}), **p_values}
+        results = [*table.sealed.results, *results]
     # the season targets are a family of their own: judged with the others they would widen the
     # cut, and a panel target that failed before 0.3.3 could pass because of them
     seasonal = {r.id for r in results if r.metric == "panel.season"}
@@ -1085,7 +1136,21 @@ def validate_panel(fp: Fingerprint, df: pl.DataFrame, *,
     if seasonal:
         decision["season"] = {"n_tests": len(seasonal), "p_cut": season_cut}
     sealed = Section("sealed", "Panel targets", SEALED_EVIDENCE, results)
-    if results:
+    if fill and table is not None:
+        sealed.notes.append(
+            f"Fill output (format 3): the fingerprint's {table.sealed.n} sealed table-model "
+            f"targets on the output's rows, as for Generator output (the same targets every "
+            f"fingerprint of this table carries, counted as its level counts them: rows "
+            f"under 'standard' unless a privacy unit is set), and "
+            f"{len(results) - table.sealed.n} panel targets recorded at fit time on the "
+            f"source rows, outage periods included, counted in the panel's entities "
+            f"({pt.get('counted', 'entities')}): the entity statistics of format 2, shares "
+            f"(outside the stored range, a state's dominant value, label changes, zero runs, "
+            f"empty cells inside and outside a column window) and the period total of the "
+            f"first numeric column. A share whose rows come from fewer than the minimum of "
+            f"entities is stored as 0 (or 1), never as itself. Benjamini-Hochberg over all "
+            f"{len(results)} (sensitivity {decision['sensitivity']}, q={q:g}).")
+    elif results:
         sealed.notes.append(
             "Panel output: the panel targets recorded at fit time (between-entity spread, "
             "within-entity variation, lag-1 correlation, change from one period to the next, "
@@ -1104,8 +1169,13 @@ def validate_panel(fp: Fingerprint, df: pl.DataFrame, *,
         sealed.notes.append("Season not assessed at " + ", ".join(
             str(x) for x in sorted(too_short)) + " steps: the history or the validated output "
             "is too short for the cycle.")
-    calib = Section("calibration", "Calibration targets", CALIBRATION_EVIDENCE, [])
-    calib.notes.append("Panel output: a panel model has no calibration targets.")
+    if table is not None:
+        calib = table.calibration
+        calib.notes.append("Fill output (format 3): the fingerprint's table-model calibration "
+                           "targets on the output's rows (the fill is not calibrated).")
+    else:
+        calib = Section("calibration", "Calibration targets", CALIBRATION_EVIDENCE, [])
+        calib.notes.append("Panel output: a panel model has no calibration targets.")
     constraints = [c for c in constraint_checks(fp, df) if c.error is None]
     m = fp.manifest
     header: dict[str, Any] = {

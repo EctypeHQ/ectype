@@ -272,11 +272,13 @@ class AttenuationFactors(np.ndarray):
 
 
 def _kept_cells(child: np.ndarray, parent: np.ndarray, kc: int, policy: DisclosurePolicySpec,
-                name: str) -> np.ndarray:
+                name: str, support: Any = None) -> np.ndarray:
     """``child`` codes with the rows of a dropped remainder (``fit_cpt``: a parent level of at
     least ``rare_cell_min`` rows whose cells below it hold fewer than ``rare_cell_min`` rows
     together) given a kept cell of their level instead, in proportion to the kept counts (a
-    seeded stream of the column). Nothing changes where no such remainder exists."""
+    seeded stream of the column). Nothing changes where no such remainder exists. ``support``
+    (aligned with the rows) withholds the cells and pools too few privacy units hold, as
+    ``fit_cpt`` does (ADR-0029)."""
     from ectype.rng import stream
 
     rare = float(policy.rare_cell_min)
@@ -292,15 +294,19 @@ def _kept_cells(child: np.ndarray, parent: np.ndarray, kc: int, policy: Disclosu
         # the stored partition ``fit_cpt`` forms the level's row from (ADR-0031, R6; place
         # 10): rows of a cell or pool it withholds are encoded as rows of its kept cells, in
         # proportion to their stored counts
-        from ectype.profiling.conditional import stored_level
+        from ectype.profiling.conditional import level_units, stored_level
 
+        units = level_units(support, p, c, int(np.max(pi)) + 1, kc)
         for level in np.unique(pi):
             at = pi == level
             counts = np.bincount(ci[at], minlength=kc).astype(np.float64)
-            if count_without(int(counts.sum()), policy) < rare:
+            if count_without(int(counts.sum()), policy) < rare or (
+                    units is not None and count_without(int(units[1][level]), policy) < rare):
                 continue
-            kept, pool = stored_level(counts, float(ok.sum()), policy)
-            small = counts < rare
+            small = counts < rare if units is None else (counts < rare) | (units[0][level] < rare)
+            kept, pool = stored_level(counts, float(ok.sum()), policy, small=small,
+                                      pool_held=(units is None
+                                                 or units[2](int(level), small) >= rare))
             drop = (counts > 0) & np.where(small, pool <= 0, kept <= 0)
             if not drop.any() or kept.sum() <= 0:
                 continue
@@ -1008,7 +1014,8 @@ class MixedEncoder:
             rng: np.random.Generator, *, order_categories: bool = True,
             conditional: bool = True, max_parent_levels: int = MAX_PARENT_LEVELS,
             min_mi: float = MIN_MI, pseudo_count: float = PSEUDO_COUNT,
-            tree_ordinals: bool = False) -> MixedEncoder:
+            tree_ordinals: bool = False, separate: tuple[str, ...] | list[str] = (),
+            support: Any = None) -> MixedEncoder:
         """Build the encoder for the columns in ``columns`` that have a marginal.
 
         With ``conditional=True`` (default) categorical/boolean columns get a Chow-Liu forest
@@ -1020,6 +1027,10 @@ class MixedEncoder:
         tables (mutual information) but the Rosenblatt children lose rank dependence with
         the numeric columns, so it is off by default. ``conditional=False`` keeps the plain frequency-interval
         encoding. ``rng`` is accepted for interface symmetry; fitting is deterministic.
+        ``separate`` names columns whose conditional forest is learned apart from the other
+        columns': none of them is the parent or the child of a column outside it (the
+        conditioning columns of a panel fill, which are given at generation and so may not
+        be encoded given a column that is drawn, ADR-0030).
         """
         used = [c for c in columns if c.name in marginals]
         numeric = [c.name for c in used if c.logical_type in _NUMERIC]
@@ -1060,7 +1071,11 @@ class MixedEncoder:
                         # a value the support does not store is encoded where its rows go
                         codecs[-1].snap_support = np.sort(fs[0])
                         v = snap_to_support(v, codecs[-1].snap_support)
-                    r = rank_only(v, policy)
+                    if support is not None and support.counts_units:
+                        at = np.isfinite(codecs[-1].values(df.get_column(col.name)))
+                        r = support.take(at).rank_only(v)
+                    else:
+                        r = rank_only(v, policy)
                     if r.size:
                         codecs[-1].rank_edges = (float(r.min()), float(r.max()))  # type: ignore[attr-defined]
             codecs[-1].factor = coarsen(codecs[-1].factor, policy)
@@ -1070,17 +1085,26 @@ class MixedEncoder:
             observed = 0.0
             if col.name in df.columns and df.height > 0:
                 # the stored-count rule (ADR-0031): none below the minimum, multiples of it
-                observed = stored_share(int(null_mask(df.get_column(col.name)).sum()),
-                                        df.height, policy)
+                empty = null_mask(df.get_column(col.name))
+                observed = (support.stored_share(empty, df.height)
+                            if support is not None and support.counts_units
+                            else stored_share(int(empty.sum()), df.height, policy))
             # a share of empty cells below the minimum is none: no indicator (ADR-0031)
             nf = col.null_fraction if col.null_fraction * max(df.height, 1) >=                 count_minimum(policy) else 0.0
+            if support is not None and support.counts_units and col.name in df.columns:
+                # (ADR-0029: the empty cells of few privacy units are none, whatever share of
+                # the rows the schema counted)
+                nf = 0.0
             if nf > 0 or observed > 0:
                 rate = observed if observed > 0 else nf
                 rate = float(np.clip(coarsen(float(rate), policy), 1e-12, 1.0 - 1e-12))
                 rates[col.name] = rate
         if conditional:
-            _attach_tree(codecs, df, policy, max_parent_levels=max_parent_levels,
-                         min_mi=min_mi, pseudo_count=pseudo_count)
+            apart = set(separate)
+            for group in ([c for c in codecs if c.col.name in apart],
+                          [c for c in codecs if c.col.name not in apart]) if apart else (codecs,):
+                _attach_tree(group, df, policy, max_parent_levels=max_parent_levels,
+                             min_mi=min_mi, pseudo_count=pseudo_count, support=support)
             _untree_ordinals(codecs, df, policy)
         enc = cls(codecs, rates)
         enc._moments = enc._fit_moments(df)
@@ -1088,7 +1112,8 @@ class MixedEncoder:
 
     # -- encode / decode -----------------------------------------------------------------
     def encode(self, df: pl.DataFrame, rng: np.random.Generator,
-               policy: DisclosurePolicySpec | None = None) -> np.ndarray:
+               policy: DisclosurePolicySpec | None = None, support: Any = None
+               ) -> np.ndarray:
         """(n, d) latent normal scores in ``latent_columns`` order.
 
         Missing values get an independent ``N(0, 1)`` latent score (see module doc). With a
@@ -1096,7 +1121,8 @@ class MixedEncoder:
         conditional table dropped (fewer rows than the minimum in the level's suppressed
         cells together, ADR-0031) are encoded as rows of the level's kept cells, drawn in
         proportion to their counts: the table counts them there, and the joint model fitted
-        on these scores then sees nothing of the dropped cells either.
+        on these scores then sees nothing of the dropped cells either. ``support`` (the fit's,
+        aligned with ``df``) drops the cells too few privacy units hold too (ADR-0029).
         """
         n = df.height
         z = np.empty((n, len(self.latent_columns)), dtype=np.float64)
@@ -1108,7 +1134,7 @@ class MixedEncoder:
             if isinstance(codec, _FrequencyCodec) and codec.parent is not None:
                 if policy is not None:
                     v = _kept_cells(v, values[codec.parent], len(codec.probs), policy,
-                                    codec.col.name)
+                                    codec.col.name, support)
                 zj = codec.encode(v, rng, parent=values[codec.parent])
             else:
                 zj = codec.encode(v, rng)
@@ -1125,6 +1151,58 @@ class MixedEncoder:
             hi = np.where(miss, 1.0, 1.0 - rate)
             z[:, base + i] = _ndtri(_jitter(lo, hi, rng))
         return z
+
+    def encode_columns(self, df: pl.DataFrame, names: list[str] | tuple[str, ...],
+                       rng: np.random.Generator) -> np.ndarray:
+        """(n, ``len(names)``) latent scores of the latent columns ``names``, in that order,
+        as :meth:`encode` gives them: the same codecs, the same ``N(0, 1)`` score for a
+        missing value, the same jitter inside a missingness indicator's interval, drawn from
+        ``rng`` in the order :meth:`encode` draws them (encoded columns in latent order, then
+        the indicators), so ``encode_columns(df, latent_columns, rng)`` is ``encode(df, rng)``.
+
+        ``df`` needs every column named and, for an indicator ``"__missing__<col>"``, the
+        column ``<col>``. A conditionally encoded column is refused unless its parent is among
+        ``names``: its interval depends on the parent's value, which would not be given (the
+        conditioning columns of a conditional draw, ADR-0030)."""
+        names = [str(c) for c in names]
+        unknown = [c for c in names if c not in self.latent_columns]
+        if unknown:
+            raise ValueError(f"not latent columns of the encoder: {unknown}")
+        if len(set(names)) != len(names):
+            raise ValueError(f"a column is named more than once: {names}")
+        want = set(names)
+        parents = self.conditional_parents
+        outside = {c: parents[c] for c in names if c in parents and parents[c] not in want}
+        if outside:
+            raise ValueError(f"encoded conditionally on a column that is not among the columns "
+                             f"given: {outside}")
+        out: dict[str, np.ndarray] = {}
+        values = {c.col.name: c.values(df.get_column(c.col.name)) for c in self._codecs
+                  if c.col.name in want}
+        for codec in self._codecs:
+            name = codec.col.name
+            if name not in want:
+                continue
+            v = values[name]
+            if isinstance(codec, _FrequencyCodec) and codec.parent is not None:
+                zj = codec.encode(v, rng, parent=values[codec.parent])
+            else:
+                zj = codec.encode(v, rng)
+            bad = ~np.isfinite(zj)
+            if bad.any():
+                zj[bad] = rng.standard_normal(int(bad.sum()))
+            out[name] = zj
+        for name in self.missing_columns:
+            if missing_name(name) not in want:
+                continue
+            rate = self.missing_rates[name]
+            miss = null_mask(df.get_column(name))
+            lo = np.where(miss, 1.0 - rate, 0.0)
+            hi = np.where(miss, 1.0, 1.0 - rate)
+            out[missing_name(name)] = _ndtri(_jitter(lo, hi, rng))
+        if not names:
+            return np.empty((df.height, 0), dtype=np.float64)
+        return np.column_stack([out[c] for c in names]).astype(np.float64, copy=False)
 
     def decode(self, z: np.ndarray, rng: np.random.Generator | None = None) -> pl.DataFrame:
         """Latent scores -> table in source dtypes, with nulls applied from the indicators.
@@ -1232,7 +1310,8 @@ class MixedEncoder:
 
 
 def _attach_tree(codecs: list[_Codec], df: pl.DataFrame, policy: DisclosurePolicySpec, *,
-                 max_parent_levels: int, min_mi: float, pseudo_count: float) -> None:
+                 max_parent_levels: int, min_mi: float, pseudo_count: float,
+                 support: Any = None) -> None:
     """Learn the Chow-Liu forest over the categorical codecs and make children conditional."""
     cats = [c for c in codecs if isinstance(c, _FrequencyCodec) and c.col.name in df.columns]
     if len(cats) < 2 or df.height == 0:
@@ -1241,7 +1320,8 @@ def _attach_tree(codecs: list[_Codec], df: pl.DataFrame, policy: DisclosurePolic
     probs = {c.col.name: c.probs for c in cats}
     priority = {c.col.name: c.order_strength for c in cats}
     tables = fit_cpt_tree(codes, probs, policy, max_parent_levels=max_parent_levels,
-                          min_mi=min_mi, pseudo_count=pseudo_count, root_priority=priority)
+                          min_mi=min_mi, pseudo_count=pseudo_count, root_priority=priority,
+                          support=support)
     by_name = {c.col.name: c for c in cats}
     for child, t in tables.items():
         codec, parent = by_name[child], by_name[t.parent]

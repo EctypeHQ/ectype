@@ -30,7 +30,7 @@ from floor_rows import BASES, FAR_PLANTS, ROW_PLANTS, after, before
 from floor_tables import ENTITY, REFERENCES, TIME, floor_panel, option
 from floor_tables import PLANTS as ENTITY_PLANTS
 from panel_tables import retail_panel
-from section_view import decisions, differing
+from section_view import decisions, differing, rows_policy
 
 import ectype
 from ectype.errors import ProfilingError
@@ -45,7 +45,7 @@ _HASH = re.compile(r"-[0-9a-f]{12}\.npy")
 
 
 def _fit_df(df: pl.DataFrame, policy: str) -> ectype.Fingerprint:
-    return ectype.Profiler(policy=policy, seed=0, effort="fast", suggest_temporal=False,
+    return ectype.Profiler(policy=rows_policy(policy), seed=0, effort="fast", suggest_temporal=False,
                            quality="off", temporal=option()).fit(df)
 
 
@@ -302,7 +302,7 @@ def test_the_documented_small_panels_fit_and_generate(policy, n_stores):
     """ADR-0026's examples of 3 and 10 stores fit and generate under both policies; the
     window loses the periods before the m-th earliest row and after the m-th latest."""
     df = retail_panel(0, n_stores=n_stores, n_late=min(7, max(0, n_stores - 3)))
-    fp = ectype.Profiler(policy=policy, seed=1, effort="fast", suggest_temporal=False,
+    fp = ectype.Profiler(policy=rows_policy(policy), seed=1, effort="fast", suggest_temporal=False,
                          temporal={"time_col": "week", "entity_col": "store",
                                    "value_cols": ["traffic", "traffic_days"]}).fit(df)
     sec = _sec(fp)

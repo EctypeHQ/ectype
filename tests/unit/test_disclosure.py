@@ -30,7 +30,7 @@ RESEARCH = POLICIES["research"]
 
 
 def test_policies_present_and_ordered_by_strictness():
-    assert set(POLICIES) == {"strict", "standard", "research"}
+    assert set(POLICIES) == {"strict", "entity", "standard", "research"}
     assert (STRICT.min_category_support > STANDARD.min_category_support
             > RESEARCH.min_category_support)
     assert STRICT.quantile_resolution < STANDARD.quantile_resolution < RESEARCH.quantile_resolution

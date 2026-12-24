@@ -94,8 +94,14 @@ class ColumnSchema(_Model):
 # ---------------------------------------------------------------------------------------------
 
 
+#: the name of the level between ``standard`` and ``strict`` that counts a known entity
+#: (ADR-0029, the dial). A working name: the one place it is spelled (the ``Literal`` below
+#: repeats it for the JSON Schema, and a test checks that the two agree).
+ENTITY_LEVEL: Final = "entity"
+
+
 class DisclosurePolicySpec(_Model):
-    profile: Literal["strict", "standard", "research", "custom"] = "standard"
+    profile: Literal["strict", "entity", "standard", "research", "custom"] = "standard"
     min_category_support: int = Field(default=10, ge=1)
     quantile_resolution: int = Field(default=100, ge=2)
     tail_clip: tuple[float, float] = (0.005, 0.995)

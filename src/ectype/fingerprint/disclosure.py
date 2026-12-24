@@ -14,7 +14,7 @@ import numpy as np
 import polars as pl
 
 from ectype.errors import PolicyError
-from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec
+from ectype.fingerprint.schema import ENTITY_LEVEL, ColumnSchema, DisclosurePolicySpec
 
 OTHER = "__other__"
 
@@ -25,6 +25,10 @@ POLICIES: dict[str, DisclosurePolicySpec] = {
     "standard": DisclosurePolicySpec(profile="standard", min_category_support=10,
                                      quantile_resolution=100, tail_clip=(0.005, 0.995),
                                      rare_cell_min=10, significant_digits=6),
+    # (ADR-0029) the minima of standard, counted in units where the entity is known
+    ENTITY_LEVEL: DisclosurePolicySpec(profile=ENTITY_LEVEL, min_category_support=10,
+                                       quantile_resolution=100, tail_clip=(0.005, 0.995),
+                                       rare_cell_min=10, significant_digits=6),
     "research": DisclosurePolicySpec(profile="research", min_category_support=1,
                                      quantile_resolution=1000, tail_clip=(0.0, 1.0),
                                      rare_cell_min=1, significant_digits=10, sensitive=True),
@@ -156,21 +160,33 @@ def pool_categories(labels: np.ndarray, counts: np.ndarray,
     order was taken from, provided the partition of a label does not depend on the order of
     its input (ties by label). Under ``research`` (``m = 1``) the stored count is the count
     itself: by count, then label, the order as it was."""
+    return pool_categories_where(labels, counts, policy, None, total=total)
+
+
+def pool_categories_where(labels: np.ndarray, counts: np.ndarray, policy: DisclosurePolicySpec,
+                          eligible: np.ndarray | None, *, total: float | None = None,
+                          pool_eligible: bool = True) -> tuple[np.ndarray, np.ndarray, int]:
+    """``pool_categories`` where a label is kept only when it has the row support and
+    ``eligible`` (aligned with ``labels``; ``None``: every label) is true, and a pool is stored
+    only when it has the row support and ``pool_eligible`` is true. The support layer
+    (``fingerprint.support``, ADR-0029) passes what the minimum of distinct units hold."""
     labels = np.asarray(labels).astype(str)
     counts = np.asarray(counts, dtype=np.int64)
+    ok = (np.ones(labels.size, dtype=bool) if eligible is None
+          else np.asarray(eligible, dtype=bool))
     # A literal "__other__" label in the source is merged into the pool, never kept twice.
     src_other = int(counts[labels == OTHER].sum())
-    labels, counts = labels[labels != OTHER], counts[labels != OTHER]
+    labels, counts, ok = labels[labels != OTHER], counts[labels != OTHER], ok[labels != OTHER]
     canon = np.argsort(labels, kind="stable")          # label order, independent of the counts
-    labels, counts = labels[canon], counts[canon]
-    keep = counts >= policy.min_category_support
+    labels, counts, ok = labels[canon], counts[canon], ok[canon]
+    keep = (counts >= policy.min_category_support) & ok
     n_pooled = int((~keep).sum())
     pooled_mass = int(counts[~keep].sum()) + src_other
     kept_l, kept_c = labels[keep], counts[keep]
     # a pool below the minimum is not stored, not even rounded up: its presence alone would
     # say that a label outside the kept ones is held by someone
     with_other = (n_pooled > 0 or src_other > 0) and not (
-        pooled_mass < count_minimum(policy) and kept_l.size)
+        (pooled_mass < count_minimum(policy) or not pool_eligible) and kept_l.size)
     parts = np.append(kept_c, pooled_mass) if with_other else kept_c
     rows = int(counts.sum()) + src_other if total is None else total
     stored = stored_partition(parts, rows, policy)

@@ -209,6 +209,9 @@ MIN_PART_ROWS = 3
 MIN_REPEATED = 0.8
 #: joint models for which shares were measured to beat scaled parts on repetitive parts
 SHARE_JOINTS = ("chain_copula",)
+#: a value is far when it is beyond this many times the ``m``-th largest of its column (in
+#: size): its row takes no part in the search, whose least squares one such row can turn
+FAR = 3.0
 _NUMERIC = (LogicalType.CONTINUOUS, LogicalType.DISCRETE)
 _REL = 1e-9
 
@@ -887,10 +890,21 @@ class _Table:
         present = np.maximum((~self.null).sum(axis=0), 1)
         #: mean absolute value, an empty cell counted as zero: totals are visited in this order
         self.size = np.abs(self.X).mean(axis=0) if self.n else np.zeros(p)
-        self.policy = policy
         #: the rows any allowance of the search leaves standing: never fewer than m - 1
         #: (ADR-0031, R1)
         self.strays = allowed_strays(0, 0.0, policy)
+        #: rows with a far value (:data:`FAR`), and the sizes with the ``m - 1`` most extreme
+        #: values by rank only (fourth form); none, and the sizes as they are, under a
+        #: minimum of 1
+        self.far = np.zeros(self.n, dtype=bool)
+        if self.n > self.strays > 0:
+            assert policy is not None
+            for j in range(p):
+                v = np.abs(self.X[:, j])
+                top = float(np.partition(v, self.n - 1 - self.strays)[self.n - 1 - self.strays])
+                if top > 0:
+                    self.far |= v > FAR * top
+                    self.size[j] = float(np.abs(rank_only(self.X[:, j], policy)).mean())
         negative = (self.X < 0).sum(axis=0)
         # fewer than m negative values beside at least m others refuse nothing (R1); with
         # fewer than m others the test is as it was (the support side)
@@ -1063,11 +1077,33 @@ class _Search:
             if not (res[keep] > 3 * self.tol[keep]).any():
                 self.kept = keep
                 return np.asarray(beta / width, dtype=np.float64)
+            if attempt == 0:
+                first = res
             if attempt == 2 or int(keep.sum()) < 4 * max(len(cand), 10):
                 break
             cut = np.quantile(res[keep], 0.98)
             keep &= res < cut
+        # a sample so small that the two cuts take fewer rows than the m - 1 that may break
+        # the sum (ADR-0031, R1): the rows farthest from the solution are left out at once, and
+        # chosen again from each solution of the others
+        out = self.strays + int(0.02 * y.size)
+        if self.strays <= 0.04 * y.size or y.size - out < 4 * max(len(cand), 10):
+            return None
+        res = first
+        for _ in range(10):
+            keep = np.zeros(y.size, dtype=bool)
+            keep[np.argsort(res, kind="stable")[:y.size - out]] = True
+            self.budget[0] -= 1
+            beta = np.linalg.lstsq(M[keep], y[keep], rcond=1e-10)[0]
+            res = np.abs(M @ beta - y)
+            if not (res[keep] > 3 * self.tol[keep]).any():
+                self.kept = keep
+                return np.asarray(beta / width, dtype=np.float64)
         return None
+
+    def few_rows(self, broken: np.ndarray) -> bool:
+        """At most 1% of the sampled rows, or fewer than the minimum (ADR-0031, R1)."""
+        return bool(np.mean(broken) <= 0.01 or int(np.count_nonzero(broken)) <= self.strays)
 
     def dominated(self, y: np.ndarray, cand: Sequence[int]) -> list[int]:
         """The candidates that fit inside a non-negative remainder on almost every row."""
@@ -1075,7 +1111,7 @@ class _Search:
         for c in cand:
             x = self.A[:, c]
             outside = (x < -self.tol) | (x > y + self.tol)
-            if np.mean(outside) <= 0.01 or int(outside.sum()) <= self.strays:
+            if self.few_rows(outside):
                 out.append(c)
         return out
 
@@ -1098,9 +1134,9 @@ class _Search:
         for c in list(left):
             rest = y - self.A[:, c]
             left.remove(c)
-            if np.mean(rest < -self.tol) > 0.01:
+            if not self.few_rows(rest < -self.tol):
                 continue
-            if np.mean(np.abs(rest) <= self.tol) >= 0.99:
+            if self.few_rows(np.abs(rest) > self.tol):
                 return [c]
             sol = self.solve(rest, self.dominated(rest, left))
             if sol is not None:
@@ -1140,7 +1176,7 @@ class _Search:
         except RuntimeError:
             return True
         res = np.abs((M / width) @ beta - y[keep])
-        return bool(np.mean(res > 3 * self.tol[keep]) <= 0.01)
+        return self.few_rows(res > 3 * self.tol[keep])
 
 
 class _Planner:
@@ -1332,6 +1368,9 @@ class _Planner:
             rows = np.flatnonzero(~table.null[:, t] & (table.X[:, t] != 0) & ~table.withheld)
         else:
             rows = np.flatnonzero(~table.withheld)
+        near = rows[~table.far[rows]]
+        if count_without(int(near.size), self.policy) >= MIN_SUPPORT:
+            rows = near
         if count_without(int(rows.size), self.policy) < MIN_SUPPORT:
             return None
         if rows.size > SEARCH_ROWS:

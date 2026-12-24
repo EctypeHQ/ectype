@@ -83,9 +83,10 @@ from ectype.fingerprint.schema import (
     Target,
     TargetSet,
 )
+from ectype.fingerprint.support import Support, inward_bound
 from ectype.profiling.bivariate import association_matrix
 from ectype.rng import stream
-from ectype.types import MODELED_ROLES, Role
+from ectype.types import MODELED_ROLES, LogicalType, Role
 from ectype.validation.metrics import (  # noqa: F401  (registration side effects)
     bivariate,
     missingness,
@@ -97,6 +98,8 @@ from ectype.validation.metrics.missingness import null_mask
 from ectype.validation.metrics.univariate import (
     is_category,
     is_numeric_like,
+    label_series,
+    measured_with,
     value_cache,
 )
 
@@ -129,8 +132,24 @@ def _requires_data(cls: type[Metric]) -> bool:
     return bool(getattr(cls, "requires_data", False))
 
 
+def _one_value_by_units(s: pl.Series, units: Support) -> bool:
+    """Whether the values of ``s`` other than its most frequent one are held by fewer privacy
+    units than the minimum together (the smallest value when several are as frequent)."""
+    lab = label_series(s)
+    vc = lab.drop_nulls().value_counts(name="__n__")
+    names = vc[vc.columns[0]].to_numpy().astype(str)
+    top = min(names[vc["__n__"].to_numpy() == vc["__n__"].max()].tolist())
+    return units.few((lab != top).fill_null(False).to_numpy())
+
+
+#: the parameter of a target of the fourth form stored under privacy units: per column, the
+#: range the reference's values were brought in to (:func:`unit_ranges`)
+UNIT_RANGE_PARAM = "unit_range"
+
+
 def _feature_columns(df: pl.DataFrame, columns: list[ColumnSchema],
-                     policy: DisclosurePolicySpec | None = None) -> list[ColumnSchema]:
+                     policy: DisclosurePolicySpec | None = None,
+                     units: Support | None = None) -> list[ColumnSchema]:
     m = 1 if policy is None else count_minimum(policy)
     out = []
     for c in columns:
@@ -148,6 +167,8 @@ def _feature_columns(df: pl.DataFrame, columns: list[ColumnSchema],
             counts = s.unique_counts().to_numpy()
             if int(counts.sum() - counts.max()) < m:
                 continue
+            if units is not None and _one_value_by_units(df[c.name], units):
+                continue               # (ADR-0029) the others are held by too few units
         out.append(c)
     return out
 
@@ -175,6 +196,116 @@ def _select_pairs(df: pl.DataFrame, feats: list[ColumnSchema], policy: Disclosur
     return [(a, b) for a, b in pairs], assoc["diagnostics"]
 
 
+def _frame_values(s: pl.Series) -> np.ndarray | None:
+    """The values of a numeric or temporal series as the frames are clipped on them (days of a
+    date, microseconds of a timestamp, a number as it is; NaN for null), or ``None``."""
+    if s.dtype == pl.Boolean:
+        return None
+    if isinstance(s.dtype, pl.Datetime):
+        s = s.dt.cast_time_unit("us").cast(pl.Int64)
+    elif s.dtype == pl.Date:
+        s = s.cast(pl.Int32)
+    elif not s.dtype.is_numeric():
+        return None
+    v = s.cast(pl.Float64).fill_null(np.nan).to_numpy().astype(np.float64)
+    return np.where(np.isfinite(v), v, np.nan)
+
+
+def _clip_series(s: pl.Series, lo: float, hi: float) -> pl.Series:
+    """``s`` brought into ``[lo, hi]`` (in the units of :func:`_frame_values`)."""
+    ends = pl.Series([lo, hi], dtype=pl.Float64)
+    if isinstance(s.dtype, pl.Datetime):
+        ends = (ends.cast(pl.Int64).cast(pl.Datetime("us", s.dtype.time_zone))
+                .dt.cast_time_unit(s.dtype.time_unit))
+    elif s.dtype == pl.Date:
+        ends = ends.cast(pl.Int32).cast(pl.Date)
+    elif s.dtype.is_integer():
+        ends = ends.cast(s.dtype)
+    out: pl.Series = s.clip(ends[0], ends[1])
+    return out
+
+
+def unit_ranges(df: pl.DataFrame, columns: Sequence[ColumnSchema], units: Support
+                ) -> dict[str, list[float]]:
+    """Per numeric and date-time column of ``df``, the range its values are brought in to when
+    the ``m - 1`` most extreme privacy units on each side count by rank only
+    (``Support.rank_range``; ADR-0029 with ADR-0031's fourth form), rounded inwards to the
+    policy's digits: at least the minimum of units hold a value at or beyond each end. Columns
+    held by fewer units than the minimum have none."""
+    out: dict[str, list[float]] = {}
+    for c in columns:
+        if c.name not in df.columns or c.logical_type not in (
+                LogicalType.CONTINUOUS, LogicalType.DISCRETE, LogicalType.DATETIME):
+            continue
+        s = df.get_column(c.name)
+        v = _frame_values(s)
+        if v is None:
+            continue
+        ok = np.isfinite(v)
+        within = units.take(ok).rank_range(v[ok]) if ok.any() else None
+        if within is None:
+            continue
+        lo, hi = within
+        if not (c.logical_type == LogicalType.DATETIME and not isinstance(s.dtype, pl.Datetime)):
+            # (a day, or a day written as a number, is as coarse as it can be)
+            a, b = inward_bound(lo, units.policy, up=True), inward_bound(hi, units.policy, up=False)
+            if a <= b:
+                lo, hi = a, b
+        out[c.name] = [float(lo), float(hi)]
+    return out
+
+
+def clip_frame(df: pl.DataFrame, ranges: dict[str, Any]) -> pl.DataFrame:
+    """``df`` with every column of ``ranges`` brought into its range (:func:`unit_ranges`):
+    the one helper for both sides of a target of the fourth form stored under privacy units."""
+    out = [_clip_series(df.get_column(c), float(r[0]), float(r[1])) for c, r in ranges.items()
+           if c in df.columns and _frame_values(df.get_column(c)) is not None]
+    return df.with_columns(out) if out else df
+
+
+def _has_unit_bounds(df: pl.DataFrame, col: ColumnSchema, units: Support) -> bool:
+    """Whether a value with the minimum of units at or beyond it exists on both sides."""
+    from ectype.validation.metrics.univariate import frame_numeric
+
+    v = frame_numeric(df, col)
+    ok = np.isfinite(v)
+    if not ok.any():
+        return False
+    lo, hi = units.silent().take(ok).clip_bounds(v[ok])
+    return bool(np.isfinite(lo) and np.isfinite(hi))
+
+
+def _held_values(given: pl.DataFrame, measured: pl.DataFrame, columns: list[ColumnSchema],
+                 pol: DisclosurePolicySpec, per_side: int, units: Support | None
+                 ) -> dict[str, np.ndarray]:
+    """Per numeric column, the only values a target may store as point masses (ADR-0031): those
+    that the minimum of rows (and of privacy units) hold in ``given``, the table before its
+    ``per_side`` most extreme values were brought in by rank. The two end values of
+    ``measured``, where the values brought in pile up, need ``per_side`` more: a heap that so
+    few rows could make or take away is none."""
+    from ectype.validation.metrics.univariate import frame_numeric
+
+    k = max(int(pol.min_category_support), 1)
+    out: dict[str, np.ndarray] = {}
+    for c in columns:
+        if c.name not in given.columns or c.logical_type not in (LogicalType.CONTINUOUS,
+                                                                 LogicalType.DISCRETE):
+            continue
+        v, seen = frame_numeric(given, c), frame_numeric(measured, c)
+        ok, seen = np.isfinite(v), seen[np.isfinite(seen)]
+        vals, counts = np.unique(v[ok], return_counts=True)
+        if not seen.size:
+            continue
+        end = (vals == seen.min()) | (vals == seen.max())
+        enough = counts >= np.where(end, k + per_side, k)
+        if units is not None:
+            sup = units.take(ok)
+            enough &= sup.eligible_values(v[ok])[1]
+            enough &= ~end | sup.eligible_values(v[ok], sup.minimum + per_side)[1]
+        out[c.name] = vals[enough]
+    return out
+
+
 def _is_scalar(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
@@ -184,17 +315,29 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
                   sealed_fraction: float = 0.3, max_pairs: int = 200,
                   metrics: list[str] | None = None,
                   sealed_families: Sequence[str] | None = None,
-                  n_boot: int = N_BOOT, rank_only: int = 0) -> tuple[TargetSet, TargetSet]:
+                  n_boot: int = N_BOOT, rank_only: int = 0,
+                  support: Support | None = None) -> tuple[TargetSet, TargetSet]:
     """Measure targets on ``df`` and partition them into (calibration, sealed).
 
     ``rank_only``: the number of the most extreme values on each side of every numeric and
     date-time column brought in by rank before anything is measured (the fit passes
     ``m - 1``, ADR-0031); it is written into every target of the fourth form, so that its
     candidate is measured the same way. 0 (the default): measured on the values as given,
-    and no target says otherwise."""
+    and no target says otherwise.
+
+    ``support`` (aligned with ``df``'s rows): with privacy units, every stored target value
+    counts units (ADR-0029): labels, quantile grids, point masses, tail quantiles, cells and
+    missing rates; and the values of the ``m - 1`` most extreme units are brought in to a
+    range that the minimum of units reach (:func:`unit_ranges`), which a target of the fourth
+    form stores (``params["unit_range"]``), so that its candidate is brought in to it too."""
+    units = support if support is not None and support.counts_units else None
     pol = resolve_policy(policy)
     rank_only = max(int(rank_only), 0)
+    given = df
     df = rank_only_frame(df, columns, rank_only)
+    ranges = (unit_ranges(df, columns, units) if units is not None and rank_only > 0 else {})
+    df = clip_frame(df, ranges)
+    held = (_held_values(given, df, columns, pol, rank_only, units) if rank_only > 0 else None)
     seal_fams = set(SEALED_FAMILIES if sealed_families is None else sealed_families)
     kinds = list(METRICS) if metrics is None else list(metrics)
     classes = {k: METRICS.get(k) for k in kinds}
@@ -203,7 +346,7 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
     uni = [k for k in inst if inst[k].arity == 1]
     bi = [k for k in inst if inst[k].arity == 2]
 
-    feats = _feature_columns(df, columns, pol)
+    feats = _feature_columns(df, columns, pol, units)
     by_name = {c.name: c for c in feats}
     n = df.height
 
@@ -213,6 +356,9 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
         for k in uni:
             # (a missing rate is a stored share: none for fewer empty cells than the minimum,
             # so the target is built for every column, ADR-0031)
+            if (k == "univariate.tail" and units is not None and inst[k].applies_to((c,))
+                    and not _has_unit_bounds(df, c, units)):
+                continue                 # (ADR-0029) no tail quantile with m units beyond
             if inst[k].applies_to((c,)):
                 specs.append((k, (c.name,)))
     pairs, _ = _select_pairs(df, feats, pol, seed, max_pairs)
@@ -225,17 +371,20 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
     if "missingness.co_missing" in inst:
         # fewer empty cells than the minimum are none (ADR-0031)
         with_nulls = [c.name for c in feats
-                      if int(null_mask(df[c.name]).sum()) >= count_minimum(pol)]
+                      if int(null_mask(df[c.name]).sum()) >= count_minimum(pol)
+                      and (units is None or not units.few(null_mask(df[c.name])))]
         for a, b in list(combinations(with_nulls, 2))[:max_pairs]:
             specs.append(("missingness.co_missing", (a, b)))
 
     # ---- shared bootstrap resamples ----------------------------------------------------------
     names = [c.name for c in feats]
     base = df.select(names)
+    sup_sub = units.silent() if units is not None else None
     if base.height > BOOT_MAX_ROWS:
         idx = np.sort(stream(seed, "targets", "subsample").choice(base.height, BOOT_MAX_ROWS,
                                                                   replace=False))
         base_sub = base[idx]
+        sup_sub = sup_sub.take(idx) if sup_sub is not None else None
     else:
         base_sub = base
     m = min(n, BOOT_SAMPLE_SIZE)
@@ -244,8 +393,16 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
     n_extra = max([int(getattr(inst[k], "n_boot_min", 0)) for k, _ in specs] + [0]) - n_boot
     if m > 1 and n_boot > 0 and base_sub.height > 1:   # a 0/1-row table has no resamples
         brng = stream(seed, "targets", "bootstrap")
-        boots = [base_sub[brng.integers(0, base_sub.height, size=m)] for _ in range(n_boot)]
+        boot_idx = [brng.integers(0, base_sub.height, size=m) for _ in range(n_boot)]
+        boots = [base_sub[i] for i in boot_idx]
         extra_idx = [brng.integers(0, base_sub.height, size=m) for _ in range(max(n_extra, 0))]
+    # (privacy units of every frame measured, by identity: the stored values are measured on
+    # ``base``; a resample's units are the units of the rows it repeats)
+    supports: dict[int, Any] = {}
+    if units is not None:
+        supports[id(base)] = units.silent()
+        for b_idx, bdf in zip(boot_idx if boots else [], boots):
+            supports[id(bdf)] = sup_sub.take(b_idx) if sup_sub is not None else None
     inflate = math.sqrt(1.0 + m / n) if n > 0 else 1.0
     ci_scale = math.sqrt(m / n) if n > 0 else 1.0
     # A reference column (ADR-0013) holds the size of its group on every row of the group: its
@@ -269,7 +426,7 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
     dists: list[list[float]] = []
     scalars: list[list[float]] = []
     wants: list[int] = []
-    with value_cache():
+    with value_cache(), measured_with(supports, held):
         for k, cols in specs:
             metric = inst[k]
             schemas = [by_name[c] for c in cols]
@@ -290,6 +447,8 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
             need = [j for j, w in enumerate(wants) if w > i]
             names_i = sorted({c for j in need for c in specs[j][1]}, key=names.index)
             bdf = base_sub.select(names_i)[extra_idx[i]]
+            if units is not None and sup_sub is not None:
+                supports[id(bdf)] = sup_sub.take(extra_idx[i])
             for j in need:
                 k, cols = specs[j]
                 metric = inst[k]
@@ -300,6 +459,8 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
     targets: list[Target] = []
     for (k, cols), ref, ds, vals in zip(specs, refs, dists, scalars):
         metric = inst[k]
+        if units is not None and isinstance(ref, dict) and ref.get("levels") == []:
+            continue    # (ADR-0029) no quantile has the minimum of units: nothing to compare
         grouped = max([design.get(c, 1.0) for c in cols] + [1.0])
         nf = float(np.quantile(ds, 0.95)) * inflate * grouped if ds else 0.0
         tol = max(float(metric.default_tolerance), nf)
@@ -313,6 +474,11 @@ def build_targets(df: pl.DataFrame, columns: list[ColumnSchema],
                                   "noise_floor": coarsen(nf, pol), "arity": metric.arity}
         if rank_only > 0 and getattr(metric, "rank_only", False):
             params[RANK_ONLY_PARAM] = rank_only
+            own = {c: ranges[c] for c in cols if c in ranges}
+            if own:
+                params[UNIT_RANGE_PARAM] = own
+        if units is not None:
+            params["unit_rule"] = True   # (ADR-0029: compared with generated rows under it)
         targets.append(Target(
             id=target_id(k, cols), metric=k, columns=list(cols), value=ref, ci=ci,
             tolerance=coarsen(tol, pol), family=metric.family, params=params,
@@ -355,7 +521,13 @@ def candidate_rank_only(target: Target, rows: int) -> int:
 def measured_as_reference(target: Target, df: pl.DataFrame,
                           columns: dict[str, ColumnSchema]) -> pl.DataFrame:
     """``df`` as ``target``'s reference was measured: its columns brought in by rank at the
-    reference's level (``candidate_rank_only``), or as it is for a target measured raw."""
+    reference's level (``candidate_rank_only``), or as it is for a target measured raw; a
+    column whose reference was brought in to a range of privacy units is brought in to that
+    range instead (``params["unit_range"]``, ADR-0029)."""
+    ranges = target.params.get(UNIT_RANGE_PARAM) or {}
+    if ranges:
+        df = clip_frame(df, ranges)
+        columns = {c: v for c, v in columns.items() if c not in ranges}
     k = candidate_rank_only(target, df.height)
     if k <= 0:
         return df
@@ -369,13 +541,19 @@ class CandidateFrames:
     def __init__(self, df: pl.DataFrame, columns: dict[str, ColumnSchema]) -> None:
         self.df = df
         self.columns = columns
-        self._frames: dict[int, pl.DataFrame] = {}
+        self._frames: dict[Any, pl.DataFrame] = {}
 
     def per_side(self, target: Target) -> int:
         return candidate_rank_only(target, self.df.height)
 
     def get(self, target: Target) -> pl.DataFrame:
         k = self.per_side(target)
+        ranges = target.params.get(UNIT_RANGE_PARAM) or {}
+        if ranges:
+            key = (k, tuple((c, *map(float, r)) for c, r in sorted(ranges.items())))
+            if key not in self._frames:
+                self._frames[key] = measured_as_reference(target, self.df, self.columns)
+            return self._frames[key]
         if k <= 0:
             return self.df
         if k not in self._frames:
@@ -396,7 +574,9 @@ def evaluate_target(target: Target, df: pl.DataFrame, columns: dict[str, ColumnS
         raise ValueError(f"{target.metric} requires row-level data; use compare_samples")
     if any(c not in df.columns or c not in columns for c in target.columns):
         return float("inf"), False
-    cand = metric.measure(measured_as_reference(target, df, columns),
+    from ectype.validation.metrics.base import measure_target
+
+    cand = measure_target(metric, target, measured_as_reference(target, df, columns),
                           [columns[c] for c in target.columns], pol)
     d = float(metric.distance(target.value, cand))
     tol = target.tolerance if target.tolerance is not None else metric.default_tolerance

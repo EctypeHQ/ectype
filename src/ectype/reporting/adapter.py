@@ -131,6 +131,7 @@ KNOWN_KEYS: dict[str, frozenset[str]] = {
         "budget",            # not shown: the row limit of the fit (ADR-0024); `ectype profile`
                              # and `ectype inspect` print its notes
         "quality",           # read_quality (ADR-0027), when written to the manifest
+        "privacy_unit",      # read_privacy: what the minimum support counts (ADR-0029)
         # written by mutate and merge; the page says how the fingerprint was made (lineage)
         # and does not show their detail
         "targets_source", "merge_dropped_constraints", "merge_scoped_constraints",
@@ -1779,6 +1780,17 @@ class _Builder:
                                          (_value_text(val) or "")))
         dd = _d(_get(self.m, "disclosure_diagnostics"))
         pv.smallest_stored_support = _int(_get(dd, "smallest_stored_support"))
+        unit = _d(_get(self.mdiag, "privacy_unit"))
+        cols = [_s(c) for c in _l(_get(unit, "columns")) if _s(c)]
+        if cols and not _get(unit, "counted_as"):
+            pv.unit = ("distinct values of " + " and ".join(f"'{c}'" for c in cols)
+                       + (f" ({_s(_get(unit, 'source'))})" if _get(unit, "source") else ""))
+        try:
+            from ectype.fingerprint.levels import level_lines
+
+            pv.level = level_lines(self.m)
+        except Exception:  # a page is built from any manifest, also a damaged one
+            pv.level = []
         nn = _num(_get(dd, "nn_distance_ratio"))
         if nn is not None:
             pv.other_facts.append(v.Fact(label="nearest-neighbour distance ratio", number=nn))

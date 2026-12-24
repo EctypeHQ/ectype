@@ -13,8 +13,10 @@ SCHEMA = Path(__file__).resolve().parents[2] / "docs" / "format" / "manifest.sch
 def test_published_schema_matches_code():
     published = json.loads(SCHEMA.read_text(encoding="utf-8"))
     assert published == json.loads(json.dumps(manifest_json_schema())), (
-        "manifest schema changed: regenerate docs/format/manifest.schema.json, add an ADR "
-        "and bump FORMAT_VERSION")
+        "manifest schema changed: regenerate docs/format/manifest.schema.json and add an ADR; "
+        "bump FORMAT_VERSION, or, for a value an older reader would get wrong that a file "
+        "announces in `requires` (ADR-0028), name the feature there (the version is bumped "
+        "once per release)")
 
 
 def test_no_pickle_or_eval_in_package():

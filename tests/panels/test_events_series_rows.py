@@ -21,7 +21,7 @@ import numpy as np
 import polars as pl
 import pytest
 from floor_events import EV_ENTITY, EV_TIME, EVENT_PLANTS, SR_TIME, daily_series, event_table
-from section_view import decisions, differing
+from section_view import decisions, differing, rows_policy
 
 import ectype
 from ectype.temporal import _counting
@@ -40,7 +40,7 @@ _HASH = re.compile(r"-[0-9a-f]{12}\.npy")
 
 def _fit(df: pl.DataFrame, opt: dict, policy: str) -> ectype.Fingerprint:
     assert _counting.counted_over_entities() == ROWS
-    return ectype.Profiler(policy=policy, seed=0, effort="fast", suggest_temporal=False,
+    return ectype.Profiler(policy=rows_policy(policy), seed=0, effort="fast", suggest_temporal=False,
                            quality="off", temporal=opt).fit(df)
 
 

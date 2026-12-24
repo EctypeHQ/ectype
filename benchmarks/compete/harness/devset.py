@@ -184,10 +184,49 @@ def default_out(identity: dict[str, str]) -> Path:
     return DEVSET_RESULTS / f"{identity['ectype_version']}-{identity['ectype_src_hash'][:8]}.jsonl"
 
 
-def protocol(split_seed: int, generate_seed: int) -> dict[str, Any]:
+def protocol(split_seed: int, generate_seed: int,
+             unit_from: str | None = None) -> dict[str, Any]:
+    """The protocol of a results file. ``unit_from`` (protocol 0.4-R1, arm ``declared``):
+    the fit declares as privacy unit the entity of the first panel or per-entity event
+    suggestion of the table's fingerprint kept in that directory; the arm is recorded so its
+    rows never mix with a file of default fits."""
     return {"cap": CAP, "read_cap": READ_CAP, "holdout": HOLDOUT_FRACTION,
             "split_seed": split_seed, "generate_seed": generate_seed,
-            "metric_seed": METRIC_SEED, "profiler": "defaults"}
+            "metric_seed": METRIC_SEED,
+            "profiler": "defaults" if unit_from is None else "privacy_unit=first suggestion"}
+
+
+def fingerprint_file(directory: Path, table_id: str) -> Path:
+    """Where ``--keep-fingerprints`` puts a table's fingerprint."""
+    return Path(directory) / f"{_safe(table_id)}.dfp"
+
+
+#: suggestion kinds whose entity column the ``declared`` arm of protocol 0.4-R1 declares
+UNIT_KINDS = ("panel", "events")
+
+
+def suggested_unit(fp: Any) -> tuple[str | None, str]:
+    """The entity column of a fingerprint's first temporal suggestion when that suggestion is
+    a panel or per-entity event sequences (protocol 0.4-R1, arm ``declared``), with a word on
+    why there is none otherwise."""
+    sugg = list(getattr(fp, "temporal_suggestions", None) or [])
+    if not sugg:
+        return None, "no temporal suggestion"
+    first = sugg[0]
+    get = (first.get if isinstance(first, dict) else lambda k, d=None: getattr(first, k, d))
+    kind = str(get("shape", "") or "")
+    entity = get("entity_col", None)
+    if kind not in UNIT_KINDS or not entity:
+        return None, f"first suggestion is {kind or 'unnamed'} without an entity"
+    return str(entity), kind
+
+
+def rows_hash(df: Any) -> str:
+    """SHA-256 of the generated rows written as CSV (the same engine and seeds give the same
+    rows, so the same hash)."""
+    import hashlib
+
+    return hashlib.sha256(df.write_csv().encode("utf-8")).hexdigest()
 
 
 # ------------------------------------------------------------------------------ worker
@@ -306,9 +345,32 @@ def run_one(job_path: Path) -> int:
                    rows_used=train.height + hold.height, columns=train.width)
 
         stage("fit")
+        kwargs: dict[str, Any] = {}
+        if job.get("unit_from"):
+            # protocol 0.4-R1, arm "declared": the entity of the first panel or event
+            # suggestion of the base fingerprint is declared as the privacy unit
+            base_fp = ectype.Fingerprint.load(str(fingerprint_file(Path(job["unit_from"]),
+                                                                   job["table"])))
+            unit, why = suggested_unit(base_fp)
+            rec["declared_unit"] = unit
+            rec["declared_unit_source"] = why
+            if unit is None:
+                rec["status"] = "not_in_arm"
+                rec.pop("stage", None)
+                rec["finished_at"] = now_iso()
+                save()
+                return 0
+            kwargs["privacy_unit"] = unit
+            # (ADR-0029: a declared unit is counted at the entity level, the level that
+            # counts a known entity; standard counts rows)
+            from ectype.fingerprint.levels import unit_level
+            kwargs["policy"] = unit_level()
         t = time.perf_counter()
-        fp = ectype.Profiler().fit(train)
+        fp = ectype.Profiler(**kwargs).fit(train)
         rec["fit_s"] = round(time.perf_counter() - t, 2)
+        diag = getattr(fp.manifest, "diagnostics", None) or {}
+        if isinstance(diag, dict) and diag.get("privacy_unit") is not None:
+            rec["privacy_unit"] = diag["privacy_unit"]
         facts = ectype_fit_facts(fp)
         rec["joint"] = facts.get("joint_kind")
         rec["joint_facts"] = facts
@@ -319,6 +381,12 @@ def run_one(job_path: Path) -> int:
                 fp_path = Path(d) / "fingerprint.dfp"
                 fp.save(str(fp_path))
                 rec["fingerprint_bytes"] = fp_path.stat().st_size
+                if job.get("keep_fingerprints"):
+                    import shutil
+
+                    kept = fingerprint_file(Path(job["keep_fingerprints"]), job["table"])
+                    kept.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(fp_path, kept)
         except Exception as exc:  # noqa: BLE001 - the size is informational
             rec["fingerprint_bytes"] = None
             rec["fingerprint_error"] = scrub(_error_text(exc))
@@ -329,6 +397,7 @@ def run_one(job_path: Path) -> int:
                                             seed=int(job["protocol"]["generate_seed"]))
         rec["generate_s"] = round(time.perf_counter() - t, 2)
         rec["synthetic_rows"], rec["synthetic_columns"] = syn.height, syn.width
+        rec["synthetic_sha256"] = rows_hash(syn)
 
         stage("validate")
         t = time.perf_counter()
@@ -447,7 +516,8 @@ def _log_tail(path: Path, limit: int = 1500) -> str:
 def run_tables(*, tables: list[Table], root: Path, out: Path | None, threads: int,
                timeout_min: float, priority: str, engine_src: str | None,
                retry_failed: bool, allow_mixed: bool, split_seed: int,
-               generate_seed: int, failing_targets: Path | None = None) -> int:
+               generate_seed: int, failing_targets: Path | None = None,
+               keep_fingerprints: str | None = None, unit_from: str | None = None) -> int:
     from harness.devset_report import load_results
 
     identity = engine_identity()
@@ -468,7 +538,7 @@ def run_tables(*, tables: list[Table], root: Path, out: Path | None, threads: in
               f"({', '.join(sorted(h for h in hashes if h))}); use a new --out, or "
               "--allow-mixed-engine", file=sys.stderr)
         return 2
-    proto = protocol(split_seed, generate_seed)
+    proto = protocol(split_seed, generate_seed, unit_from)
     old = [r.get("protocol") for r in previous.values() if r.get("protocol")]
     if any(p != proto for p in old) and not allow_mixed:
         print(f"refusing to add to {out.name}: its rows used another protocol", file=sys.stderr)
@@ -505,7 +575,11 @@ def run_tables(*, tables: list[Table], root: Path, out: Path | None, threads: in
         result_path.unlink(missing_ok=True)
         job: dict[str, Any] = {"table": t.id, "path": str(path), "threads": threads,
                                "priority": priority, "result": str(result_path),
-                               "protocol": proto, "comment_prefix": t.comment_prefix}
+                               "protocol": proto, "comment_prefix": t.comment_prefix,
+                               "keep_fingerprints": (str(Path(keep_fingerprints).resolve())
+                                                     if keep_fingerprints else None),
+                               "unit_from": (str(Path(unit_from).resolve())
+                                             if unit_from else None)}
         if failing_targets is not None:
             failing_targets.mkdir(parents=True, exist_ok=True)
             job["failing_targets"] = str((failing_targets / f"{safe}.failing.json").resolve())
@@ -529,7 +603,7 @@ def run_tables(*, tables: list[Table], root: Path, out: Path | None, threads: in
             rec["status"] = "timeout"
             rec["error"] = (f"stopped after {timeout_min:g} min, during stage "
                             f"{rec.get('stage', 'start')}")
-        elif rec.get("status") not in ("ok", "error"):
+        elif rec.get("status") not in ("ok", "error", "not_in_arm"):
             rec["status"] = "crashed"
             rec["error"] = (f"worker exited with code {proc.returncode} during stage "
                             f"{rec.get('stage', 'start')}: "

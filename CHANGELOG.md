@@ -1,5 +1,87 @@
 # Changelog
 
+## 0.4.0 (2026-12-24)
+
+Fingerprints made with 0.3.2 or 0.3.3 at `standard` or `strict`: fit the table again (see Privacy).
+
+### Privacy
+- **Minimum support counted in privacy units** ([ADR-0029](docs/adr/0029-privacy-units.md)).
+  Where one entity owns many rows (a store, a customer, a patient), one entity could reach the
+  policy's minimum of rows on its own, and a value only it holds was stored and generated. You
+  choose the level: a new level `entity` (minimum 10, between `standard` and `strict`) counts
+  distinct entities where the entity is known: a declared `privacy_unit="customer_id"` (also
+  `ectype.fit` and `ectype profile --privacy-unit`), reference keys and the entity of a
+  confirmed `temporal=`. Every stored category, discrete value, quantile interval, clip bound,
+  cell of a stored target or conditional table and chain-copula leaf then stands for at least
+  `min_category_support` entities (`rare_cell_min` for cells). `strict` counts them too, and
+  also the entity of a suggested panel or event sequence. `research` and `standard` count
+  rows, as before. A unit's size counts like any other value: of
+  the entities larger than the minimum-th largest, only that many rows (a seeded draw) enter
+  the fit. A declared unit column becomes a reference key, so none of its values is stored.
+  What was counted and withheld is in `manifest.diagnostics["privacy_unit"]`; the profile
+  output, `inspect` and the report state at every level what it protects and, for an entity it
+  does not count, which level counts it. A fingerprint at `entity` names the feature
+  `entity_level`, so an older engine refuses it by name. Validation compares a target stored
+  under units with generated rows under the target's own rule. This is not differential
+  privacy.
+- **`ectype.privacy.audit_support`** recounts, from the training rows, the distinct units
+  behind every stored label, value, interval, bound, cell and tree leaf of a fingerprint and
+  reports what is below the minimum.
+- **Two exact values per numeric column are no longer stored.** 0.3.2 and 0.3.3 wrote the
+  10th smallest and 10th largest value of a continuous column (the 20th at `strict`) into the
+  fingerprint's validation targets exactly as they stood in the table, although fewer rows than
+  the policy's minimum held them. They were not used to generate data. Fingerprints made with
+  those two versions at `standard` or `strict` keep these values until they are fitted again;
+  0.3.1 and older versions did not store them, and `research` stores exact values by design.
+
+### Added
+- **A panel filled from the table model, on request**
+  ([ADR-0030](docs/adr/0030-panels-grid-then-fill.md)). `temporal={"time_col": ...,
+  "entity_col": ..., "model": "fill"}` builds the grid of entities and periods first and draws
+  each row's values from the table model given the entity, its attributes and levels, the
+  season and the row before. It counts in entities at `standard`, `entity` and `strict`. The
+  panel model of 0.3 stays the default. Such a fingerprint names the feature `panel_format_3`,
+  so an older engine refuses it by name. It keeps stores of different seasons apart,
+  which the panel model blends, when a column tells them apart, and its output has every column.
+  On seven public panels it held 7 of the 15 conditions set for a new default, fixed before the
+  run: the course over time was often worse and a fit slower ([guide](docs/guide/10-time-series.md)).
+
+### Fixed
+- **A stored label that was generated in no row.** Under `standard` and `strict`, a label held
+  by the minimum number of rows or a little more could be missing from every generated row,
+  because the default joint model's tree split its rows over groups that each held fewer. It is
+  now generated ([ADR-0031](docs/adr/0031-remainders-below-the-minimum.md)). Fits of tables with
+  such a label store and generate something else than before; `research` is unchanged, and older
+  fingerprints generate as before. Labels can still be missing for other reasons, such as the
+  size limit of the tree: on ten public tables 40 of 11,631 stored labels, down from 77.
+- **Fewer rows than the policy's minimum tip fewer model choices.** A few far or broken rows no
+  longer hide a sum of columns; a count column's candidates, its held-out distinct count and
+  its tail check leave a margin of that many rows; and the seasons a single series' spectrum
+  shows must stand without them. A season carried by one month a year over ten years or fewer
+  is no longer found under `standard` and `strict`. In 5,408 fabricated cases the choices that so
+  few rows tip fell from 63 to 25; the rest is a known limit. `research` is unchanged.
+- **Amounts in large tables with heavy tails and small groups**
+  ([ADR-0032](docs/adr/0032-heavy-tails-and-rare-labels.md)). Where the largest values fall off
+  slowly, the stored tail is now a power tail, so totals no longer come out too low (at
+  `research`, too high). A small group that differs clearly, a store with 1% of the rows, keeps
+  its own amounts. This changes the output at `research` too: for tables with a text column of
+  more than 16 values and for large tables with very heavy tails. Where privacy units are
+  counted, the tail is as before. Two nearly equal columns can agree less in their most extreme
+  rows. Such a fingerprint names the feature `power_tail`, so an older engine refuses it by name.
+  On 30 public tables the output is on average as close to the source as before or a little
+  closer; one with 4,888 rows and 117 columns fails about 80 of 917 of its checks, before 72.
+  A panel's period-to-period changes can get such a tail too, so a panel fit can generate other
+  rows than before; on seven public panels no measure got better or worse.
+- A disclosure policy of one's own (`DisclosurePolicySpec`) can fit a panel: 0.3.3 raised
+  `PolicyError` while it wrote the panel's description.
+
+### What changes at `strict`
+- A `strict` fit of a table with a reference key, a confirmed panel or event entity, or a
+  suggested one counts those entities where 0.3 counted rows, and stores less.
+- A confirmed panel with fewer than 20 entities alive in any one period is refused at `strict`
+  (fewer than 10 at `entity`), with a message that says so; 0.3 fitted it by rows. `standard`
+  still does, and so does a custom policy with `strict`'s minimum.
+
 ## 0.3.3 (2026-12-23)
 
 Fixes for panels and drift. The fingerprint format version is unchanged.

@@ -108,16 +108,33 @@ def test_fewer_rows_than_the_minimum_make_no_season(n: int, period: int, cadence
     """Nine extreme values on the same steps of every cycle, with a minimum of ten (ADR-0031)."""
     cycles = n // period
     at = [c * period + period - 3 + j for c in range(cycles) for j in range(9 // cycles)]
-    unguarded = 0
+    unguarded = guarded = 0
     for seed in range(40):
         y = np.random.default_rng([seed, n]).standard_t(4, n)
         y[at] = 8.0
         known = {"1w": YEAR, "1mo": 12.0}[cadence]
         unguarded += known in detect_periods(y, cadence=cadence)
-        # (the FFT's own finds, which are older than this test, are not its doing)
-        fft = _fft_periods(y, max_periods=3, cadence=cadence, min_cycles=2.0, threshold=25.0)
-        assert known in fft or known not in detect_periods(y, cadence=cadence, min_rows=10)
+        guarded += known in detect_periods(y, cadence=cadence, min_rows=10)
     assert unguarded > 0          # the plant is one the test without a minimum takes
+    # (up to 0.3.3 the FFT's own finds had no guard: 11 of the 40 monthly series of 96 steps)
+    assert guarded <= 1
+
+
+@pytest.mark.parametrize("n, period, cadence", [(60, 12.0, "1mo"), (96, 12.0, "1mo"),
+                                                (120, 7.0, "1d"), (208, YEAR, "1w")])
+@pytest.mark.parametrize("min_rows", [10, 20])
+def test_a_season_of_many_rows_stands_without_the_strongest(n: int, period: float, cadence: str,
+                                                            min_rows: int) -> None:
+    """The guard costs the FFT at most 2 finds in 40 of a season that every step shows."""
+    before = after = 0
+    for seed in range(40):
+        rng = np.random.default_rng([seed, n])
+        y = (3.0 if n == 60 else 2.0) * np.sin(2 * np.pi * np.arange(n) / period) + rng.standard_t(4, n)
+        before += period in _fft_periods(y, max_periods=3, cadence=cadence, min_cycles=2.0,
+                                         threshold=25.0)
+        after += period in detect_periods(y, cadence=cadence, min_rows=min_rows)
+    assert before >= 28
+    assert after >= before - 2
 
 
 @pytest.mark.parametrize("entities", [12, 30])

@@ -20,7 +20,17 @@ from __future__ import annotations
 
 from typing import Any
 
+from ectype.fingerprint.disclosure import resolve_policy
+from ectype.fingerprint.schema import DisclosurePolicySpec
 from ectype.temporal._counting import entities_counted
+
+
+def rows_policy(name: str) -> DisclosurePolicySpec:
+    """The minima of the level ``name`` with rows counted, whatever a confirmed entity is: the
+    level ``strict`` counts a confirmed ``temporal=`` entity since ADR-0029, so the tests of the
+    guards over rows at a minimum of 20 ask for them as a custom policy (which counts rows)."""
+    pol = resolve_policy(name)
+    return pol.model_copy(update={"profile": "custom"}) if name == "strict" else pol
 
 
 def _plan(p: dict[str, Any]) -> dict[str, Any]:

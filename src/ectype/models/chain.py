@@ -61,7 +61,9 @@ NumPy histogram trees, nothing is pickled, and no leaf stores a real value.
   - a cell with at least ``cell_min`` of the leaf's rows is stored with its share;
   - the other rows are pooled into a *rest*. A rest below ``cell_min`` is dropped (the leaf is
     what it is when no row holds those cells); a rest of ``cell_min`` rows or more is kept as
-    it is. Nothing is rounded up. Under ``research`` (a minimum of 1; ``cell_min`` is the leaf
+    it is. Nothing is rounded up. A cell of ``cell_min`` rows that no leaf could draw because
+    of this is stored in the leaves below the first node with ``cell_min`` of its rows, at
+    that node's share (:func:`_split_cells`). Under ``research`` (a minimum of 1; ``cell_min`` is the leaf
     floor) the released rule holds: under ``cell_min / 2`` rows are dropped, more count as at
     least ``cell_min``;
   - the rest of a nominal or continuous column is spread over the other cells like its parent
@@ -86,7 +88,9 @@ NumPy histogram trees, nothing is pickled, and no leaf stores a real value.
 * **Re-standardisation.** At fit time ``GRID_SAMPLE`` seeded rows are drawn through the chain
   (model-derived, not data). Column by column, the leaf probabilities are tilted by one
   factor per atom until the model's atom frequencies equal the encoder's (iterative
-  proportional fitting), and the density draws are mapped through a ``GRID_POINTS`` quantile
+  proportional fitting; an atom of a nominal or ordinal column that the drawn rows never get
+  although the marginal stores it is first added to every leaf at its marginal share, but not under ``research``), and the
+  density draws are mapped through a ``GRID_POINTS`` quantile
   grid so that the continuous part is exactly N(0, 1), as in ``forest_copula`` (copies stay
   copies: the grid sends the other draws to what N(0, 1) leaves beside them). A draw beyond
   the grid's ends (``GRID_Z``, about one in 11,000 on either side) gets a score from N(0, 1)'s
@@ -187,6 +191,17 @@ RIDGE_SHARE = 0.01
 MIN_VALUE_LEVELS = 16
 #: classes of the split criterion (the most frequent atoms, or groups of adjacent atoms)
 MAX_CLASSES = 16
+#: a small group of rows that differs clearly in a continuous column is split off before its
+#: tree is grown: at most this share of the rows and at least this many times the leaf minimum,
+#: with a gain of at least ``GROUP_GAIN`` per row of the group, and at most ``GROUP_MOST`` times
+GROUP_SHARE = 0.05
+GROUP_LEAVES = 10
+GROUP_GAIN = 0.25
+GROUP_MOST = 8
+#: classes the less frequent atoms of a nominal column are dealt over when it has more than
+#: ``MAX_CLASSES``. In one common class a tree cannot see that a group of rows holds other rare
+#: atoms than its neighbours: of 201 stores it saw 15
+OTHER_CLASSES = 8
 #: bins of a continuous target's residual used as classes of the split criterion
 RESIDUAL_CLASSES = 8
 #: most equal-count blocks a leaf stores for its rest
@@ -210,6 +225,11 @@ CONTINUOUS_LEAF_BLOCKS = 1
 LINE_R2 = 0.1
 #: least-trimmed-squares passes of a line fit
 TRIM_PASSES = 2
+#: under privacy units (ADR-0029) a leaf keeps its line only when the ``u_min - 1`` units that
+#: hold the most of the rows its trimmed fit keeps hold at most this share of them (and those
+#: rows come from at least ``u_min`` units): fewer than the minimum of units never hold the
+#: majority of the rows that decide a line (ruling of 2026-11-28)
+LINE_TOP_SHARE = 0.5
 #: pseudo-count of the parent distribution in the predictive class probabilities (pruning)
 PRUNE_PSEUDO_COUNT = 1.0
 #: tolerance (latent ``u``) when a score is assigned to an atom: above the error of the
@@ -229,6 +249,9 @@ MIN_GRID_ROWS = 2000
 #: iterations of the proportional fitting of the atom frequencies
 TILT_ITERATIONS = 6
 MAX_TILT = 1e3
+#: a cell counts as not drawn when the calibration rows give it less than this part of its
+#: marginal share after the proportional fitting
+UNDRAWN = 0.1
 
 KIND_CONTINUOUS, KIND_NOMINAL, KIND_ORDINAL = 0, 1, 2
 MISSING_PREFIX = "__missing__"
@@ -398,16 +421,23 @@ def _encode(z: np.ndarray, cols: list[_Column], order: Sequence[int]) -> _State:
     st = _State(n, d)
     u = special.ndtr(z)
     for j in order:
-        col = cols[j]
-        missing = st.atom[:, col.indicator] == 1 if col.indicator >= 0 else None
-        prow = col.table_rows(st.atom, st.missing)
-        atom = col.assign(u[:, j], prow)
-        up = np.full(n, np.nan)
-        if col.kind == KIND_CONTINUOUS:
-            cont = atom < 0
-            up[cont] = col.excise(u[cont, j])
-        st.put(j, col, z[:, j], atom, up, prow, missing)
+        _put_given(st, j, cols[j], z[:, j], u[:, j])
     return st
+
+
+def _put_given(st: _State, j: int, col: _Column, z: np.ndarray, u: np.ndarray) -> None:
+    """Column ``j`` of ``st`` from given latent scores ``z`` (``u = Phi(z)``): its atom, its
+    predictor bin and de-jittered score, missing where its indicator (already in ``st``) says
+    so, its interval row from its parent's atom. How training rows enter the model, and how a
+    given prefix enters a conditional draw (:meth:`ChainCopula.sample_given`)."""
+    missing = st.atom[:, col.indicator] == 1 if col.indicator >= 0 else None
+    prow = col.table_rows(st.atom, st.missing)
+    atom = col.assign(u, prow)
+    up = np.full(z.shape[0], np.nan)
+    if col.kind == KIND_CONTINUOUS:
+        cont = atom < 0
+        up[cont] = col.excise(u[cont])
+    st.put(j, col, z, atom, up, prow, missing)
 
 
 def _layout(columns: list[str], atoms: Mapping[str, Any] | None
@@ -662,12 +692,65 @@ def _grow(xb: np.ndarray, feats: Sequence[int], n_values: np.ndarray, rows: np.n
     return _Tree(*(np.concatenate([lv[i] for lv in levels]) for i in range(4)))
 
 
+def _grow_groups(xb: np.ndarray, feats: Sequence[int], n_values: np.ndarray, rows: np.ndarray,
+                 target: _Target, *, groups: Sequence[int], min_leaf: int, max_depth: int,
+                 work: list[float] | None = None) -> _Tree:
+    """:func:`_grow`, with the small groups that differ clearly split off first. A group is
+    given by the labels of one of the predictors ``groups``, not by the end of a number's range.
+
+    A greedy tree takes the split that gains most over all rows, so a group of 1% of the rows is
+    first cut along the splits of the other 99%, and pruning then finds its pieces too small to
+    keep. Here a group is found while it is whole; the tree goes on in it and in the rest."""
+    r = np.asarray(rows, dtype=np.int64)
+    top: list[tuple[int, int, bool, np.ndarray]] = []
+    floor = GROUP_LEAVES * min_leaf
+    while target.y is not None and len(groups) and len(top) < min(GROUP_MOST, max_depth):
+        most = int(GROUP_SHARE * r.size)
+        if most < floor:
+            break
+        if work is not None:
+            work[0] += float(len(groups)) * (r.size + WORK_ROW_OVERHEAD)
+        gains, cuts = _node_gains(xb, groups, n_values, r, target, floor, most, GROUP_GAIN)
+        best = int(np.argmax(np.round(gains, 9)))
+        if gains[best] <= 1e-9:
+            break
+        f, t = int(groups[best]), int(cuts[best])
+        left = xb[r, f] <= t
+        small = 2 * int(np.count_nonzero(left)) <= r.size
+        top.append((f, t, small, r[left] if small else r[~left]))
+        r = r[~left] if small else r[left]
+    k = len(top)
+    parts = [_grow(xb, feats, n_values, g, target, min_leaf=min_leaf,
+                   max_depth=max_depth - i - 1, work=work) for i, (_, _, _, g) in enumerate(top)]
+    parts.append(_grow(xb, feats, n_values, r, target, min_leaf=min_leaf,
+                       max_depth=max_depth - k, work=work))
+    if not k:
+        return parts[0]
+    at = k + np.concatenate([[0], np.cumsum([p.feature.size for p in parts])])
+    rest = [i + 1 if i + 1 < k else int(at[k]) for i in range(k)]
+    side = [(int(at[i]), rest[i]) if g[2] else (rest[i], int(at[i])) for i, g in enumerate(top)]
+
+    def child(a: np.ndarray, i: int) -> np.ndarray:
+        return np.where(a >= 0, a + at[i], a)
+
+    return _Tree(
+        np.concatenate([[g[0] for g in top], *(p.feature for p in parts)]).astype(np.int64),
+        np.concatenate([[g[1] for g in top], *(p.threshold for p in parts)]).astype(np.int64),
+        np.concatenate([[a for a, _ in side],
+                        *(child(p.left, i) for i, p in enumerate(parts))]).astype(np.int64),
+        np.concatenate([[b for _, b in side],
+                        *(child(p.right, i) for i, p in enumerate(parts))]).astype(np.int64))
+
+
 def _node_gains(xb: np.ndarray, feats: Sequence[int], n_values: np.ndarray, r: np.ndarray,
-                target: _Target, min_leaf: int) -> tuple[np.ndarray, np.ndarray]:
+                target: _Target, min_leaf: int, most: int | None = None, per_row: float = 0.0
+                ) -> tuple[np.ndarray, np.ndarray]:
     """For the node holding the rows ``r``: the gain of the best split on each predictor (the
     criterion of :func:`_grow`: the classes' Gini decrease plus the score's variance decrease,
     in rows, over every bin boundary that leaves ``min_leaf`` rows on both sides; 0 when
-    there is none) and its threshold."""
+    there is none) and its threshold. With ``most``, only the splits whose smaller side has at
+    most that many rows and gains at least ``per_row`` for each of them, and the gain is the
+    gain per row of that side: the most distinct group, not the largest."""
     q = int(target.n_classes)
     c_r = target.cls[r]
     n = float(r.size)
@@ -688,7 +771,8 @@ def _node_gains(xb: np.ndarray, feats: Sequence[int], n_values: np.ndarray, r: n
                        dtype=np.float64)[:-1]
         nl = lc.sum(axis=1)
         nr = n - nl
-        ok = np.flatnonzero((nl >= min_leaf) & (nr >= min_leaf))
+        ok = np.flatnonzero((nl >= min_leaf) & (nr >= min_leaf)
+                            & (np.minimum(nl, nr) <= (n if most is None else most)))
         if not ok.size:
             continue
         lc, nl, nr = lc[ok], nl[ok], nr[ok]
@@ -700,6 +784,9 @@ def _node_gains(xb: np.ndarray, feats: Sequence[int], n_values: np.ndarray, r: n
             rw, ry = ny - lw, sy - ly
             score = (score + np.where(lw > 0, ly * ly / np.maximum(lw, 1e-12), 0.0)
                      + np.where(rw > 0, ry * ry / np.maximum(rw, 1e-12), 0.0))
+        if per_row > 0:                                   # the gain per row of the smaller side
+            gain = (score - par) / np.minimum(nl, nr)
+            score = np.where(gain >= per_row, gain, 0.0) + par
         k = int(np.argmax(score))
         gains[i], cuts[i] = max(float(score[k]) - par, 0.0), int(ok[k])
     return gains, cuts
@@ -1177,6 +1264,47 @@ def _pool(counts: np.ndarray, total: np.ndarray, cell_min: int,
     return big, kept / denom[:, None], rest / denom
 
 
+def _split_cells(tree: _Tree, counts: np.ndarray, total: np.ndarray, big: np.ndarray,
+                 rest: np.ndarray, density: bool) -> np.ndarray:
+    """Shares (nodes x cells) for the cells of ``cell_min`` rows or more that the tree split
+    over leaves which each hold fewer of them and drop their rest (:func:`_pool`), so that no
+    leaf with rows of the cell could draw it; 0 for every other cell.
+
+    Such a cell is judged at the lowest nodes that hold ``cell_min`` of its rows: every leaf
+    below such a node gets the node's share, whether or not it holds one of the rows (which
+    leaf does is a fact about fewer rows than the minimum); the rows elsewhere are fewer than
+    the minimum there and stay dropped. ``density``: a rest is spread by a density over the
+    atoms (ordinal columns), not like the parent node."""
+    parent, leaf = _parents(tree), tree.feature < 0
+    drawn = big.copy()                                      # what a draw from a node can give
+    for v in range(tree.feature.size):                      # parents precede their children
+        if rest[v] > 0:
+            drawn[v] |= counts[v] > 0 if density else (parent[v] < 0) | drawn[parent[v]]
+    lost = big[0] & ~(drawn & (counts > 0))[leaf].any(axis=0)
+    lowest = big & lost
+    lowest[~leaf] &= ~(big[tree.left[~leaf]] | big[tree.right[~leaf]])
+    out = np.where(lowest, counts / np.maximum(total, 1.0)[:, None], 0.0)
+    for v in range(1, tree.feature.size):
+        out[v] += out[parent[v]]
+    return np.where(leaf[:, None], out, 0.0)
+
+
+def _add_cells(ds: _Dists, cells: np.ndarray, shares: np.ndarray) -> _Dists:
+    """``ds`` with ``cells`` at ``shares`` in every row that does not have them (a row's
+    shares are relative: :meth:`_Runtime._dense` divides by their sum)."""
+    row = np.repeat(np.arange(ds.n), np.diff(ds.cell_offsets))
+    has = np.zeros((ds.n, cells.size), dtype=bool)
+    at, i = np.nonzero(ds.cell_atom[:, None] == cells[None, :])
+    has[row[at], i] = True
+    new, i = np.nonzero(~has)
+    row = np.concatenate([row, new])
+    atom = np.concatenate([ds.cell_atom, cells[i]])
+    o = np.lexsort((atom, row))
+    return ds._replace(
+        cell_offsets=np.concatenate([[0], np.cumsum(np.bincount(row, minlength=ds.n))]),
+        cell_atom=atom[o], cell_prob=np.concatenate([ds.cell_prob, shares[i]])[o])
+
+
 def _line_fit(group: np.ndarray, n_groups: int, s: np.ndarray, v: np.ndarray,
               w: np.ndarray | None = None) -> tuple[np.ndarray, ...]:
     """Per group, the least-squares line of ``v`` on ``s``: ``(rows, slope, intercept, r2)``
@@ -1199,14 +1327,16 @@ def _line_fit(group: np.ndarray, n_groups: int, s: np.ndarray, v: np.ndarray,
 
 def _trim_lines(group: np.ndarray, n_groups: int, s: np.ndarray, v: np.ndarray,
                 slope: np.ndarray, icpt: np.ndarray, min_rows: int
-                ) -> tuple[np.ndarray, np.ndarray]:
+                ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Least-trimmed-squares refinement of per-group lines: twice, refit every line on the
     half of its group's rows nearest to it, so that a line follows the rows that lie on a
     ridge instead of being pulled off it by the others. Groups with fewer than ``min_rows``
-    rows keep their line (their half would describe too few rows)."""
+    rows keep their line (their half would describe too few rows). Also returns which rows
+    the final line of their group was fitted on (all rows of a group not refitted)."""
     size = np.bincount(group, minlength=n_groups)
     start = np.concatenate([[0], np.cumsum(size)[:-1]])
     refit = size >= min_rows
+    kept = np.ones(v.size, dtype=bool)
     for _ in range(TRIM_PASSES):
         r = np.abs(v - slope[group] * s - icpt[group])
         o = np.lexsort((r, group))
@@ -1216,11 +1346,36 @@ def _trim_lines(group: np.ndarray, n_groups: int, s: np.ndarray, v: np.ndarray,
         _, a, b, _ = _line_fit(group, n_groups, s, v, near)
         moved = refit & (a != 0)
         slope, icpt = np.where(moved, a, slope), np.where(moved, b, icpt)
-    return slope, icpt
+        kept = np.where(moved[group], near > 0, kept)
+    return slope, icpt, kept
+
+
+def _top_share(units: Any, group: np.ndarray, n_groups: int, top: int) -> np.ndarray:
+    """Per group, the share of its rows held by the ``top`` units that hold the most of them
+    (the largest share over the unit columns; ``units`` aligned with ``group``)."""
+    out = np.zeros(n_groups)
+    size = np.bincount(group, minlength=n_groups).astype(np.float64)
+    if top <= 0 or not group.size:
+        return out
+    for j in range(units.units.shape[1]):
+        u = units.units[:, j].astype(np.int64)
+        nu = int(u.max()) + 1
+        pair, count = np.unique(group * nu + u, return_counts=True)
+        g = pair // nu
+        o = np.lexsort((-count, g))
+        g, count = g[o], count[o]
+        first = np.concatenate([[0], np.flatnonzero(g[1:] != g[:-1]) + 1])
+        rank = np.arange(g.size) - np.repeat(first, np.diff(np.append(first, g.size)))
+        top_rows = rank < top
+        held = np.bincount(g[top_rows], weights=count[top_rows], minlength=n_groups)
+        out = np.maximum(out, held / np.maximum(size, 1.0))
+    return out
 
 
 def _local_lines(row: np.ndarray, n_rows: int, v: np.ndarray, scores: np.ndarray,
-                 cand: Sequence[int], cell_min: int) -> tuple[np.ndarray, np.ndarray]:
+                 cand: Sequence[int], cell_min: int, units: Any = None, u_min: int = 0,
+                 record: list[dict[str, Any]] | None = None
+                 ) -> tuple[np.ndarray, np.ndarray]:
     """For every leaf, the earlier column along which its rows' values ``v`` lie closest to a
     line, and that line's slope (``-1`` / 0 when no column explains ``LINE_R2`` of their
     variance or the leaf has fewer than ``cell_min`` scored rows).
@@ -1228,6 +1383,12 @@ def _local_lines(row: np.ndarray, n_rows: int, v: np.ndarray, scores: np.ndarray
     ``row`` is each scored row's leaf, ``scores`` the candidates' de-jittered scores. A leaf
     of rows that copy another column (a bill equal to last month's) is then drawn *relative
     to that column*, which a distribution of the value alone cannot say.
+
+    With privacy units (``units`` aligned with the scored rows, ADR-0029) a leaf keeps its line
+    only when the rows its trimmed fit keeps come from at least ``u_min`` units and the
+    ``u_min - 1`` units holding the most of them hold at most ``LINE_TOP_SHARE`` of them.
+    ``record`` (the fit state, for the audit; never stored) gets every leaf's line: the
+    positions of those rows among the scored rows, their units, that share, the verdict.
     """
     col = np.full(n_rows, -1, dtype=np.int64)
     slope, icpt = np.zeros(n_rows), np.zeros(n_rows)
@@ -1242,21 +1403,121 @@ def _local_lines(row: np.ndarray, n_rows: int, v: np.ndarray, scores: np.ndarray
     if not (col >= 0).any():
         return col, slope
     s = scores[np.arange(v.size), pick[row]]
-    slope, _ = _trim_lines(row, n_rows, s, v, slope, icpt, 2 * cell_min)
+    slope, _, kept = _trim_lines(row, n_rows, s, v, slope, icpt, 2 * cell_min)
+    if units is not None:
+        lined = col >= 0
+        on = kept & lined[row]
+        held = units.take(on).per_code(row[on], n_rows)
+        share = _top_share(units.take(on), row[on], n_rows, u_min - 1)
+        ok = (held >= u_min) & (share <= LINE_TOP_SHARE)
+        units.tally("local_lines", int((lined & ~ok).sum()))
+        if record is not None:
+            for leaf in np.flatnonzero(lined).tolist():
+                record.append({"leaf": int(leaf), "rows": np.flatnonzero(on & (row == leaf)),
+                               "units": int(held[leaf]), "top_share": float(share[leaf]),
+                               "kept": bool(ok[leaf]),
+                               "why": None if ok[leaf] else (
+                                   "units" if held[leaf] < u_min else "share")})
+        col = np.where(ok, col, -1)
     return col, np.where(col >= 0, slope, 0.0)
+
+
+def _unit_min(units: Any) -> int:
+    """The privacy units a leaf, a cell, a density block or a fallback moment of the chain
+    stands for (ADR-0029): ``max(min_category_support, rare_cell_min)``."""
+    return int(max(units.minimum, units.cell_minimum, 1))
+
+
+def _node_units(tree: _Tree, xb: np.ndarray, rows: np.ndarray, units: Any,
+                pick: np.ndarray | None = None) -> np.ndarray:
+    """Distinct privacy units among the rows (of ``pick``, a mask over ``rows``) that reach
+    each node of ``tree``. Every node is reached at one depth only, so each is counted once."""
+    m = tree.feature.size
+    out = np.zeros(m, dtype=np.int64)
+    for idx, nd in _walk(tree, xb, rows):
+        if pick is not None:
+            keep = pick[idx]
+            idx, nd = idx[keep], nd[keep]
+        if not idx.size:
+            continue
+        cnt = units.take(rows[idx]).per_code(nd, m)
+        reached = np.unique(nd)
+        out[reached] = cnt[reached]
+    return out
+
+
+def _unit_collapse(tree: _Tree, xb: np.ndarray, rows: np.ndarray, units: Any,
+                   u_min: int) -> _Tree:
+    """Keep a split only when both of its sides hold at least ``u_min`` privacy units among
+    ``rows`` (ADR-0029): after growth and pruning, with ``_collapse``. Every leaf of the
+    result then holds ``u_min`` units: its parent's split was kept, or it is the root."""
+    inner = tree.feature >= 0
+    if not inner.any():
+        return tree
+    held = _node_units(tree, xb, rows, units)
+    keep = inner.copy()
+    keep[inner] = (held[tree.left[inner]] >= u_min) & (held[tree.right[inner]] >= u_min)
+    if bool((keep == inner).all()):
+        return tree
+    out = _collapse(tree, keep)
+    units.tally("tree_splits", int((tree.feature >= 0).sum() - (out.feature >= 0).sum()))
+    return out
+
+
+def _merge_blocks(key: np.ndarray, rows_o: np.ndarray, lr_o: np.ndarray, mean_off: np.ndarray,
+                  n_leaf: int, units: Any, u_min: int) -> tuple[np.ndarray, np.ndarray]:
+    """Merge each leaf's consecutive density blocks until every block holds ``u_min`` privacy
+    units (a short last block joins the one before): ``(new key per row, new offsets)``. A
+    merged block is a union of the row rule's blocks (ADR-0029)."""
+    new_key = np.empty_like(key)
+    counts = np.zeros(n_leaf, dtype=np.int64)
+    k = units.units.shape[1]
+    for leaf in range(n_leaf):
+        lo, hi = int(mean_off[leaf]), int(mean_off[leaf + 1])
+        if hi <= lo:
+            continue
+        here = np.flatnonzero((key >= lo) & (key < hi))
+        if not here.size:
+            counts[leaf] = hi - lo
+            new_key[np.flatnonzero(lr_o == leaf)] = 0
+            continue
+        u = units.units[rows_o[here]]
+        groups: list[int] = []
+        seen: list[set[int]] = [set() for _ in range(k)]
+        g = 0
+        for b in range(lo, hi):
+            sel = key[here] == b
+            for jj in range(k):
+                seen[jj].update(u[sel, jj].tolist())
+            groups.append(g)
+            if min(len(x) for x in seen) >= u_min:
+                g += 1
+                seen = [set() for _ in range(k)]
+        if min(len(x) for x in seen) < u_min and g > 0 and groups[-1] == g:
+            groups = [min(x, g - 1) for x in groups]       # the short last block joins
+        n_groups = max(groups) + 1
+        counts[leaf] = n_groups
+        new_key[here] = np.asarray(groups, dtype=np.int64)[key[here] - lo]
+    new_off = np.concatenate([[0], np.cumsum(counts)])
+    use = np.isin(lr_o, np.flatnonzero(counts > 0))
+    new_key[use] = new_key[use] + new_off[lr_o[use]]
+    return new_key, new_off
 
 
 def _fit_dists(tree: _Tree, xb: np.ndarray, rows: np.ndarray, kind: int, n_cells: int,
                atom: np.ndarray, value: np.ndarray, policy: DisclosurePolicySpec,
                cell_min: int, scores: np.ndarray | None = None,
-               cand: Sequence[int] = ()) -> tuple[_Tree, _Dists]:
+               cand: Sequence[int] = (), units: Any = None,
+               u_min: int = 0, lines: list[dict[str, Any]] | None = None
+               ) -> tuple[_Tree, _Dists]:
     """Fit the distribution of every leaf (and of the ancestors a nominal or continuous
     column's rest is spread like) on ``rows``. ``atom`` is each row's cell: an atom of an
     atomic column; an atom, "continuous" or a ridge of a continuous one. ``value`` is the
     score a density describes (the latent score of an ordinal column, the residual of the
     rows in a continuous column's "continuous" cell; NaN where the row has none). With
     ``scores`` (rows x columns) and candidate columns ``cand`` every leaf of a continuous
-    column may get a local line."""
+    column may get a local line (with privacy units, under the rule of :func:`_local_lines`;
+    ``lines`` gets its record, rows as positions in the fit frame)."""
     m, k = tree.feature.size, int(n_cells)
     a_r, v_r = atom[rows], value[rows].copy()
     counts = np.zeros((m, k))
@@ -1275,7 +1536,41 @@ def _fit_dists(tree: _Tree, xb: np.ndarray, rows: np.ndarray, kind: int, n_cells
             sv1 += np.bincount(nd, weights=v0[idx], minlength=m)
             sv2 += np.bincount(nd, weights=v0[idx] ** 2, minlength=m)
         leaf[idx] = nd
+    if units is not None:
+        # (ADR-0029) a cell needs ``u_min`` privacy units: the others join the rest
+        ucell = np.zeros((m, k))
+        for idx, nd in _walk(tree, xb, rows):
+            ok = a_r[idx] >= 0
+            if k and ok.any():
+                c = units.take(rows[idx][ok]).per_code(nd[ok] * k + a_r[idx][ok], m * k)
+                reached = np.unique(nd[ok])
+                ucell[reached] = c.reshape(m, k)[reached]
+        poor = (counts >= cell_min) & (ucell < u_min)
+        units.tally("cells", int(poor[tree.feature < 0].sum()))
+        counts = np.where(poor, 0.0, counts)
     big, share, rest = _pool(counts, total, cell_min, policy)
+    if units is not None:
+        # the rest of a node is stored only when ``u_min`` units hold it (``Support.remainder``)
+        r_units = np.zeros(m, dtype=np.int64)
+        for idx, nd in _walk(tree, xb, rows):
+            aa = a_r[idx]
+            isbig = np.zeros(idx.size, dtype=bool)
+            okk = aa >= 0
+            if k:
+                isbig[okk] = big[nd[okk], aa[okk]]
+            sel = ~isbig
+            if sel.any():
+                c = units.take(rows[idx][sel]).per_code(nd[sel], m)
+                reached = np.unique(nd[sel])
+                r_units[reached] = c[reached]
+        for vr in np.flatnonzero(rest > 0).tolist():
+            if units.remainder(int(r_units[vr]), float(rest[vr])) == 0.0:
+                kept_sum = float(share[vr].sum())
+                if kept_sum > 0:
+                    share[vr] = share[vr] / kept_sum
+                    rest[vr] = 0.0
+    if k and count_minimum(policy) > 1:                     # research: as released
+        share = share + _split_cells(tree, counts, total, big, rest, kind == KIND_ORDINAL)
     parent = _parents(tree)
     needed = tree.feature < 0
     inherits = kind != KIND_ORDINAL               # the rest is spread like the parent node's
@@ -1298,7 +1593,14 @@ def _fit_dists(tree: _Tree, xb: np.ndarray, rows: np.ndarray, kind: int, n_cells
     line_slope = np.zeros(n_rows)
     if kind == KIND_CONTINUOUS and scores is not None and len(cand) and has_v.any():
         sv = scores[np.ix_(rows[has_v], list(cand))]
-        line_col, line_slope = _local_lines(lr[has_v], n_rows, v_r[has_v], sv, cand, cell_min)
+        rec: list[dict[str, Any]] | None = [] if lines is not None else None
+        line_col, line_slope = _local_lines(
+            lr[has_v], n_rows, v_r[has_v], sv, cand, cell_min,
+            units=units.take(rows[has_v]) if units is not None else None, u_min=u_min,
+            record=rec)
+        if lines is not None and rec:
+            scored = rows[has_v]
+            lines.extend(dict(r, rows=scored[r["rows"]]) for r in rec)
         line_slope = _f32(_round_rel(_coarsen(line_slope, policy), STORE_BITS))
         on = line_col[lr[has_v]]
         v_r[has_v] -= line_slope[lr[has_v]] * scores[rows[has_v], np.maximum(on, 0)] * (on >= 0)
@@ -1318,6 +1620,15 @@ def _fit_dists(tree: _Tree, xb: np.ndarray, rows: np.ndarray, kind: int, n_cells
         start = np.concatenate([[0], np.cumsum(n_o)[:-1]])
         cap = max(1, min(MAX_BLOCKS, int(policy.quantile_resolution)))
         g = np.where(n_o >= cell_min, np.clip(n_o // cell_min, 1, cap), 0)
+        rows_o = rows[outside][o]
+        if units is not None:
+            # (ADR-0029) a leaf whose scored rows come from fewer than ``u_min`` units has no
+            # density of its own (it takes the fallback below)
+            held_o = np.zeros(n_rows, dtype=np.int64)
+            if lr_o.size:
+                c = units.take(rows_o).per_code(lr_o, n_rows)
+                held_o[:] = c
+            g = np.where(held_o >= u_min, g, 0)
         # a leaf whose cells may send a draw to the density always has one
         fallback = (g == 0) & is_leaf & ((rest[nodes] > 0) | (kind == KIND_CONTINUOUS))
         mean_off = np.concatenate([[0], np.cumsum(np.where(fallback, 1, g))])
@@ -1325,6 +1636,17 @@ def _fit_dists(tree: _Tree, xb: np.ndarray, rows: np.ndarray, kind: int, n_cells
         use = g[lr_o] > 0
         rank = np.arange(v_o.size) - start[lr_o]
         key = mean_off[lr_o[use]] + (rank[use] * g[lr_o[use]]) // np.maximum(n_o[lr_o[use]], 1)
+        if units is not None and use.any():
+            # merge each leaf's blocks until every block holds ``u_min`` units
+            blocks = np.where(fallback, 1, g)
+            new_key, new_off = _merge_blocks(key, rows_o[use], lr_o[use], mean_off, n_rows,
+                                             units, u_min)
+            merged = np.diff(new_off)
+            units.tally("density_blocks", int(blocks.sum() - merged.sum()))
+            g = np.where(fallback, 0, merged)
+            mean_off = new_off
+            key = new_key
+            means, sds = np.zeros(int(mean_off[-1])), np.ones(int(mean_off[-1]))
         size = np.bincount(key, minlength=means.size)
         filled = size > 0
         means[filled] = np.bincount(key, weights=v_o[use], minlength=means.size)[filled] \
@@ -1337,17 +1659,23 @@ def _fit_dists(tree: _Tree, xb: np.ndarray, rows: np.ndarray, kind: int, n_cells
             # too few rows outside the cells for a density of their own: every scored row of
             # the leaf, or of its nearest ancestor with at least ``cell_min`` of them
             anc = nodes[fb].copy()
+            nvu = (_node_units(tree, xb, rows, units, pick=has_v) if units is not None
+                   else nv)
+            need_u = u_min if units is not None else cell_min
             for _ in range(m):
-                short = (nv[anc] < cell_min) & (parent[anc] >= 0)
+                short = ((nv[anc] < cell_min) | (nvu[anc] < need_u)) & (parent[anc] >= 0)
                 if not short.any():
                     break
                 anc[short] = parent[anc[short]]
-            okf = nv[anc] >= cell_min
+            okf = (nv[anc] >= cell_min) & (nvu[anc] >= need_u)
             mu = np.where(okf, sv1[anc] / np.maximum(nv[anc], 1.0), 0.0)
             var = np.where(okf, sv2[anc] / np.maximum(nv[anc], 1.0) - mu * mu, 1.0)
             means[mean_off[fb]] = mu
             sds[mean_off[fb]] = np.sqrt(np.maximum(var, 0.0))
             line_col[fb], line_slope[fb] = -1, 0.0      # an ancestor's moments have no line
+    if lines is not None:
+        for r in lines:
+            r["stored"] = bool(line_col[r["leaf"]] >= 0)
     # -- coarsen -------------------------------------------------------------------------------
     share_n, rest_n = share[nodes], rest[nodes]
     ci, ca = np.nonzero(share_n > 0) if k else (np.zeros(0, np.int64), np.zeros(0, np.int64))
@@ -1465,6 +1793,8 @@ class _Runtime:
         if col.kind != KIND_CONTINUOUS and col.n_rows > 1 and not self.ridges.n:
             self.feasible = col.width >= PARENT_MIN_LIFT * col.width[-1][None, :]
         self.base = self._dense()
+        #: share of every cell among the calibration rows (set by :meth:`fit_tilt`)
+        self.drawn = self.target[:col.n_cells]
         self.set_tilt(tilt)
 
     def _dense(self) -> np.ndarray:
@@ -1566,6 +1896,7 @@ class _Runtime:
                 got += np.bincount(self.group, weights=share[r] @ p, minlength=want.size)
             tilt *= np.where(got > 1e-12, want / np.maximum(got, 1e-12), 1.0)
             tilt = np.clip(tilt, 1.0 / MAX_TILT, MAX_TILT)
+        self.drawn = got
         return tilt / max(float(np.max(tilt)), _TINY)
 
     # -- draws ----------------------------------------------------------------------------------
@@ -1709,13 +2040,14 @@ def _quantile_grid(raw: np.ndarray, levels: np.ndarray, fixed: np.ndarray | None
 
 def _group_classes(count: np.ndarray, nominal: bool) -> np.ndarray:
     """Class of every atom for the split criterion: the atoms themselves when few; otherwise
-    the most frequent ones plus "other" (nominal) or runs of adjacent atoms of about equal
-    mass, atoms of at least a class's share on their own (ordinal)."""
+    the most frequent ones and the rest dealt by position over ``OTHER_CLASSES`` (nominal) or
+    runs of adjacent atoms of about equal mass, atoms of at least a class's share on their own
+    (ordinal)."""
     k = count.size
     if k <= MAX_CLASSES:
         return np.arange(k, dtype=np.int64)
     if nominal:
-        out = np.full(k, MAX_CLASSES - 1, dtype=np.int64)
+        out = MAX_CLASSES - 1 + np.arange(k, dtype=np.int64) % OTHER_CLASSES
         top = np.argsort(-count, kind="stable")[:MAX_CLASSES - 1]
         out[top] = np.arange(MAX_CLASSES - 1)
         return out
@@ -1751,7 +2083,7 @@ def _line_residual(zt: np.ndarray, scores: np.ndarray) -> np.ndarray | None:
     s = scores[:, int(np.argmax(corr))]
     one = np.zeros(zt.size, dtype=np.int64)
     _, a, b, _ = _line_fit(one, 1, s, zt)
-    a, b = _trim_lines(one, 1, s, zt, a, b, 2)
+    a, b, _ = _trim_lines(one, 1, s, zt, a, b, 2)
     return zt - a[0] * s - b[0]
 
 
@@ -1761,6 +2093,7 @@ class _Fitted(NamedTuple):
     dists: _Dists
     beta: np.ndarray
     ridges: _Ridges
+    whole: bool = False         # the cells no model row got have been added (once)
 
 
 def _fit_column(j: int, preds: list[int], st: _State, cols: list[_Column], n_values: np.ndarray,
@@ -1768,14 +2101,19 @@ def _fit_column(j: int, preds: list[int], st: _State, cols: list[_Column], n_val
                 leaf_min: int, cell_min: int, max_depth: int, max_leaves: int,
                 subsample: float, prune: float, lines: bool, linear: bool,
                 leaf_blocks: int, values: Mapping[int, np.ndarray],
-                max_predictors: int = 0, work: list[float] | None = None) -> _Fitted:
+                max_predictors: int = 0, work: list[float] | None = None,
+                units: Any = None, cells: dict[int, np.ndarray] | None = None,
+                lines_state: dict[int, list[dict[str, Any]]] | None = None) -> _Fitted:
     col = cols[j]
     n, d = st.z.shape
     beta = np.zeros(d)
     ridges = _no_ridges()
     rows = np.flatnonzero(~st.missing[:, j])
     atom = st.atom[:, j].astype(np.int64)
-    if rows.size < leaf_min:                              # nothing may be stored about them
+    u_min = _unit_min(units) if units is not None else 0
+    if rows.size < leaf_min or (units is not None
+                                and units.unit_count(rows) < u_min):
+        # nothing may be stored about them
         nodes, offsets, ds = _stack([_stump()], [_root_dists(col.kind)])
         return _Fitted(nodes, offsets, ds, beta, ridges)
     cand: list[int] = []
@@ -1808,6 +2146,8 @@ def _fit_column(j: int, preds: list[int], st: _State, cols: list[_Column], n_val
                     grow, value[cont] = e, e
                     beta[preds] = coef
         if lines:
+            # (with privacy units a leaf's line must have enough units behind the rows its
+            # trimmed fit keeps, :func:`_local_lines`)
             cand = list(preds)
         # classes: the atoms, bins of the residual, the ridges
         cls = np.where(atom > col.n_atoms, atom + RESIDUAL_CLASSES - 1, atom)
@@ -1832,10 +2172,13 @@ def _fit_column(j: int, preds: list[int], st: _State, cols: list[_Column], n_val
             target = _Target(cls, int(groups.max()) + 1, y, np.ones(n))
         else:
             target = _Target(cls, int(groups.max()) + 1, None, None)
+    if cells is not None:
+        cells[j] = atom.copy()
     trees: list[_Tree] = []
     dists: list[_Dists] = []
     n_grow = int(round(subsample * rows.size))
     feats: list[int] | None = None
+    row0 = 0
     for _ in range(n_trees):
         tree = _stump()
         perm = rng.permutation(rows.size)
@@ -1850,12 +2193,20 @@ def _fit_column(j: int, preds: list[int], st: _State, cols: list[_Column], n_val
             if work is not None:                          # predictor-rows offered to a tree
                 work[1] += float(len(feats)) * (grown.size + WORK_ROW_OVERHEAD)
                 work[3] += float(len(preds)) * (grown.size + WORK_ROW_OVERHEAD)
-            tree = _grow(st.bins, feats, n_values, grown, target, min_leaf=leaf_min,
-                         max_depth=max_depth, work=work)
+            labels = ([f for f in feats if cols[f].kind == KIND_NOMINAL]
+                      if col.kind == KIND_CONTINUOUS else [])
+            tree = _grow_groups(st.bins, feats, n_values, grown, target, groups=labels,
+                                min_leaf=leaf_min, max_depth=max_depth, work=work)
             tree = _prune(tree, st.bins, grown, held, target, penalty=prune,
                           max_leaves=max_leaves)
+            if units is not None:
+                tree = _unit_collapse(tree, st.bins, rows, units, u_min)
+        rec: list[dict[str, Any]] | None = [] if lines_state is not None else None
         fitted, ds = _fit_dists(tree, st.bins, rows, col.kind, n_cells, atom, value, policy,
-                                cell_min, st.score, cand)
+                                cell_min, st.score, cand, units=units, u_min=u_min, lines=rec)
+        if lines_state is not None and rec:
+            lines_state.setdefault(j, []).extend(dict(r, leaf=r["leaf"] + row0) for r in rec)
+        row0 += ds.n
         trees.append(fitted)
         dists.append(ds)
     nodes, offsets, merged = _stack(trees, dists)
@@ -2181,10 +2532,11 @@ class ChainCopula(JointModel):
             leaf_blocks: int = CONTINUOUS_LEAF_BLOCKS,
             values: Mapping[str, Any] | None = None,
             order: Sequence[str] | None = None, first: Sequence[str] = (),
+            conditioning: Sequence[str] = (),
             column_bins: Mapping[str, int] | None = None,
             max_rows: int = MAX_FIT_ROWS, max_predictors: int | None = None,
             work_budget: float | None = DEFAULT_WORK_BUDGET,
-            **kwargs: Any) -> ChainCopula:
+            support: Any = None, keep_state: bool = False, **kwargs: Any) -> ChainCopula:
         """Fit the chain to latent normal scores (see the module doc).
 
         ``atoms`` maps latent column names to their tied-value intervals
@@ -2203,6 +2555,16 @@ class ChainCopula(JointModel):
         ignored. ``column_bins`` gives single columns another number of bins as a predictor
         than ``n_bins`` (the place of a coordinate pair is seen through about one bin per
         cell, ADR-0017); it is stored in ``params["column_bins"]``.
+
+        ``conditioning`` names columns that are given at generation, never drawn
+        (:meth:`sample_given`; the inputs of a panel fill, ADR-0030): they lead the order,
+        before ``first``, with their indicators and parents, which must be named too (a
+        ``ValueError`` otherwise), and ``order`` must not be given with them. Their trees are
+        stored as stumps (the marginal), so nothing about how they depend on each other is
+        stored. Their trees are still grown during the fit, for the seeded draws that fit
+        the tilt and the grid of the columns after them, so those columns are calibrated on
+        model draws of the prefix as in a fit with ``first``, and are stored exactly as such
+        a fit stores them. The prefix is recorded in ``params["conditioning"]``.
 
         ``work_budget`` keeps the fit of a wide or tall table from taking long by surprise.
         The fit counts the passes its tree growing makes. Before each column it works out,
@@ -2246,9 +2608,13 @@ class ChainCopula(JointModel):
             fixed_k = int(max_predictors) if int(max_predictors) < d - 1 else 0
         cell_min = max(leaf_min_for(policy), int(policy.rare_cell_min))
         leaf_min = max(cell_min, int(min_samples_leaf or 0))
+        units = support if support is not None and support.counts_units else None
+        picked = None
         if n > max_rows:
-            z = z[np.sort(rng.choice(n, int(max_rows), replace=False))]
+            picked = np.sort(rng.choice(n, int(max_rows), replace=False))
+            z = z[picked]
             n = z.shape[0]
+            units = units.take(picked) if units is not None else None
         kind, parent, indicator, lower, upper = _layout(columns, atoms)
         own_bins = {str(c): int(v) for c, v in (column_bins or {}).items() if c in columns}
         if any(not 2 <= v <= MAX_BINS for v in own_bins.values()):
@@ -2262,11 +2628,17 @@ class ChainCopula(JointModel):
                                 "linear": bool(linear), "leaf_blocks": int(leaf_blocks),
                                 "fit_rows": int(n), "source_rows": source_rows,
                                 "work_budget": budget}
+        if units is not None:
+            info["unit_min"] = _unit_min(units)
         # indicators and parents first, so that every row can be put in model coordinates
         st = _encode(z, cols, _topological(cols))
         lead = [columns.index(c) for c in first if c in columns]
+        given = _given_columns(columns, conditioning, order)
         chain = _named_order(columns, order, cols) if order is not None else chain_order(
-            cols, st.score, lead)
+            cols, st.score, [*given, *(j for j in lead if j not in given)])
+        if given:
+            _check_given(columns, chain, given)
+            info["conditioning"] = [columns[j] for j in chain[:len(given)]]
         if lead:
             info["first"] = [columns[j] for j in lead]
         if own_bins:
@@ -2289,6 +2661,8 @@ class ChainCopula(JointModel):
         col_rows = np.where((present - grown_rows >= 1) & (grown_rows >= 2 * leaf_min),
                             present, 0)
         limits: list[int] = []
+        cells: dict[int, np.ndarray] = {}
+        lines_state: dict[int, list[dict[str, Any]]] = {}
         for step, j in enumerate(chain):
             k = fixed_k
             if budget:
@@ -2303,19 +2677,48 @@ class ChainCopula(JointModel):
                               max_depth=max_depth, max_leaves=int(max_leaves),
                               subsample=float(subsample), prune=float(prune), lines=lines,
                               linear=linear, leaf_blocks=int(leaf_blocks), values=tables,
-                              max_predictors=k, work=work)
-            rt = _Runtime(j, cols[j], fit.nodes, fit.tree_offsets, fit.dists, fit.beta,
-                          np.ones(cols[j].n_cells), grid[j], levels, fit.ridges)
-            _draw(rt, cal, rng.random((4, GRID_SAMPLE)), calibrate=True)
+                              max_predictors=k, work=work, units=units,
+                              cells=cells if keep_state else None,
+                              lines_state=lines_state if keep_state else None)
+            v = rng.random((4, GRID_SAMPLE))
+            while True:
+                rt = _Runtime(j, cols[j], fit.nodes, fit.tree_offsets, fit.dists, fit.beta,
+                              np.ones(cols[j].n_cells), grid[j], levels, fit.ridges)
+                _draw(rt, cal, v, calibrate=True)
+                want = cols[j].target
+                undrawn = np.flatnonzero((rt.drawn < UNDRAWN * want) & (
+                    want * present[step] * source_rows / n >= cell_min - 0.5))
+                if count_minimum(policy) <= 1 or cols[j].kind == KIND_CONTINUOUS or fit.whole \
+                        or not undrawn.size:
+                    break
+                # a label stored in the marginal that the model's own rows (almost) never get,
+                # because none reaches its leaves: every leaf gets it at its marginal share
+                fit = fit._replace(whole=True, dists=_add_cells(
+                    fit.dists, undrawn, _f32(_round_rel(want[undrawn], STORE_BITS))))
             fitted[j], tilts[j], grid[j] = fit, _f32(rt.tilt), rt.grid
+        for j in given:             # given at generation: grown for the draws above, kept as stumps
+            fitted[j], tilts[j], grid[j] = _given_stump(cols[j], d), _f32(
+                np.ones(cols[j].n_cells)), _f32(levels)
         took = work[0] / work[1] if work[1] > 0 else WORK_LEVELS
         info.update({
             "tree_work": float(work[0]), "screen_work": float(work[2]),
             "unlimited_work": float(work[0] if not limits else took * work[3]),
             "max_predictors": int(min(limits)) if limits else 0,
             "limited_columns": len(limits)})
-        return cls._assemble(columns, chain, cols, lower, upper, fitted, tilts, grid, n_bins,
-                             info)
+        model = cls._assemble(columns, chain, cols, lower, upper, fitted, tilts, grid, n_bins,
+                              info)
+        if keep_state:
+            # (for the support audit only, never stored: the binned predictors, the missing
+            # cells and every column's cells the trees were fitted on, the rows used, and
+            # every leaf line considered: its distribution row, the rows its trimmed fit kept)
+            given_set = set(given)
+            vars(model)["fit_state"] = {
+                "bins": st.bins, "missing": st.missing, "cells": cells, "rows": picked,
+                "lines": None if units is None else [
+                    dict(r, column=columns[j], row=int(model.col_dists[j]) + r["leaf"])
+                    for j in sorted(lines_state) if j not in given_set
+                    for r in lines_state[j]]}
+        return model
 
     @classmethod
     def _assemble(cls, columns: list[str], chain: list[int], cols: list[_Column],
@@ -2382,6 +2785,66 @@ class ChainCopula(JointModel):
         st = _State(n, d)
         for j in self.order:
             _draw(self._runtime[j], st, rng.random((4, n)))
+        return st.z
+
+    def prefix_of(self, names: Sequence[str]) -> int:
+        """How many leading columns of the chain order the latent columns ``names`` are.
+
+        ``names`` must be columns of the chain, each named once, and exactly the first
+        ``len(names)`` columns of ``order``, in any order; raises ``ValueError`` otherwise
+        (an unknown name, a column placed after one outside ``names``, or a missingness
+        indicator or conditional parent of a named column left out: those come before the
+        column in the order)."""
+        names = [str(c) for c in names]
+        index = {c: j for j, c in enumerate(self.columns)}
+        unknown = [c for c in names if c not in index]
+        if unknown:
+            raise ValueError(f"not latent columns of the chain: {unknown}")
+        if len(set(names)) != len(names):
+            raise ValueError(f"a column is named more than once: {names}")
+        k = len(names)
+        head = [self.columns[int(j)] for j in self.order[:k]]
+        if set(head) != set(names):
+            raise ValueError(f"{sorted(names)} are not the first {k} columns of the chain order "
+                             f"(those are {head})")
+        return k
+
+    def sample_given(self, prefix: Sequence[str], z_prefix: np.ndarray,
+                     rng: np.random.Generator) -> np.ndarray:
+        """Latent rows whose columns ``prefix`` are ``z_prefix`` (rows x ``len(prefix)``,
+        columns in the order of ``prefix``) and whose other columns are drawn from the chain
+        given them; all columns, in :attr:`columns` order.
+
+        ``prefix`` must be exactly the first ``len(prefix)`` columns of :attr:`order`, in any
+        order (:meth:`prefix_of`; raises otherwise). The prefix enters the sampling state as a
+        training row enters the fit (its atom, predictor bin, de-jittered score, missingness
+        from its indicator, the interval row of its parent), and the columns after it are
+        drawn as :meth:`sample` draws them, with four uniforms per column and row from
+        ``rng``, in order. Nothing is fitted or stored: with the prefix of rows ``sample``
+        drew and ``rng`` advanced by the uniforms ``sample`` used for the prefix columns
+        (``len(prefix)`` draws of ``rng.random((4, n))``), the rows are ``sample``'s, bit for
+        bit. The tilt and the grid of every column were fitted on unconditional draws and are
+        used unchanged."""
+        prefix = [str(c) for c in prefix]
+        k = self.prefix_of(prefix)
+        z_prefix = np.asarray(z_prefix, dtype=np.float64)
+        if z_prefix.ndim != 2 or z_prefix.shape[1] != k:
+            raise ValueError(f"expected latent prefix rows of shape (n, {k}), got "
+                             f"{z_prefix.shape}")
+        if not np.all(np.isfinite(z_prefix)):
+            raise ValueError("latent prefix scores must be finite")
+        n, d = z_prefix.shape[0], len(self.columns)
+        if not n:
+            return np.zeros((0, d))
+        st = _State(n, d)
+        index = {c: j for j, c in enumerate(self.columns)}
+        given = {index[c]: i for i, c in enumerate(prefix)}
+        u = special.ndtr(z_prefix)
+        for j in (int(j) for j in self.order[:k]):      # indicators and parents come first
+            i = given[j]
+            _put_given(st, j, self._cols[j], z_prefix[:, i], u[:, i])
+        for j in self.order[k:]:
+            _draw(self._runtime[int(j)], st, rng.random((4, n)))
         return st.z
 
     # -- serialisation ------------------------------------------------------------------------
@@ -2475,3 +2938,35 @@ def _named_order(columns: list[str], order: Sequence[str], cols: list[_Column]) 
     for name in order:
         place(index[name])
     return out
+
+
+def _given_columns(columns: list[str], conditioning: Sequence[str],
+                   order: Sequence[str] | None) -> list[int]:
+    """The indices of the conditioning columns of a fit (see :meth:`ChainCopula.fit`)."""
+    names = [str(c) for c in conditioning]
+    if not names:
+        return []
+    if order is not None:
+        raise ValueError("conditioning columns lead the order; do not give order= with them")
+    unknown = [c for c in names if c not in columns]
+    if unknown or len(set(names)) != len(names):
+        raise ValueError(f"conditioning columns must be latent columns, each named once: "
+                         f"{names}")
+    return [columns.index(c) for c in names]
+
+
+def _check_given(columns: list[str], chain: list[int], given: list[int]) -> None:
+    """The conditioning columns are exactly the first columns of the order: none of them
+    needs an indicator or a parent that is not given."""
+    head = chain[:len(given)]
+    if set(head) != set(given):
+        extra = [columns[j] for j in head if j not in given]
+        raise ValueError(f"conditioning columns need columns that are not given (their "
+                         f"missingness indicators or conditional parents): {extra}")
+
+
+def _given_stump(col: _Column, d: int) -> _Fitted:
+    """The stored model of a column that is given at generation: one leaf with the marginal,
+    no linear base, no copies."""
+    nodes, offsets, ds = _stack([_stump()], [_root_dists(col.kind)])
+    return _Fitted(nodes, offsets, ds, np.zeros(d), _no_ridges())

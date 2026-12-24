@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 from ectype._version import FORMAT_VERSION, __version__
 from ectype.errors import EctypeError, ProfilingError
+from ectype.fingerprint.schema import ENTITY_LEVEL
 
 if TYPE_CHECKING:
     from ectype.generation.manifest import GenerationManifest
@@ -728,6 +729,11 @@ def _summary(fp: Any) -> str:
         lines.append("Derived:")
         for d in m.model.derived:
             lines.append(f"  {d.column} = {d.expression}")
+    from ectype.fingerprint.levels import level_lines
+
+    lines.append("")
+    lines.append("Privacy level:")
+    lines.extend(f"  {line}" for line in level_lines(m, fp))
     warnings = list(m.disclosure_diagnostics.warnings)
     if warnings:
         lines.append("")
@@ -746,6 +752,21 @@ def _entity_line(group: Any) -> str:
 # ---------------------------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------------------------
+
+
+#: the disclosure levels, from the least to the most withheld (ADR-0029)
+_LEVEL_CHOICES = ["research", "standard", ENTITY_LEVEL, "strict"]
+
+
+def _privacy_unit_option(value: str | None) -> list[str] | None:
+    """``--privacy-unit``: the column(s) whose distinct values are the entities, separated by
+    commas (none: the level's own sources)."""
+    if value is None:
+        return None
+    names = [v.strip() for v in str(value).split(",") if v.strip()]
+    if not names:
+        raise UsageError("--privacy-unit needs column names")
+    return names
 
 
 def cmd_profile(args: argparse.Namespace) -> int:
@@ -796,6 +817,7 @@ def cmd_profile(args: argparse.Namespace) -> int:
         copies="off" if args.no_copies else "auto", temporal=temporal,
         suggest_temporal=not args.no_temporal_suggestions,
         quality="auto" if args.quality else "off",
+        privacy_unit=_privacy_unit_option(args.privacy_unit),
     )
     show = args.progress if args.progress is not None else _is_terminal(sys.stderr)
     printer = _ProgressPrinter(show)
@@ -847,6 +869,16 @@ def cmd_profile(args: argparse.Namespace) -> int:
         if note:
             _out(f"    {note}")
         _out(f"    {s.what_for(f'{PROG} profile {src.name} -o OUT.dfp --temporal')}")
+    from ectype.fingerprint.levels import level_lines
+
+    for line in level_lines(m, fp):
+        _out(f"  level: {line}")
+    told = getattr(fp, "size_rule", None)
+    if told:
+        # (ADR-0029: said here, never stored: the file's row count is the rows the fit kept)
+        _out(f"  size rule: {told['rows_left_out']} rows of {told['units_trimmed']} "
+             f"privacy unit(s) larger than the minimum-th largest were left out of the fit "
+             f"(not stored in the fingerprint)")
     for w in m.disclosure_diagnostics.warnings:
         _out(f"  warning: {w}")
     q = fp.quality
@@ -1404,7 +1436,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("profile", parents=[common], help="fit a fingerprint to a table")
     p.add_argument("input", help="source table (.parquet, .csv, .arrow, ...)")
     p.add_argument("-o", "--output", required=True, help="output fingerprint (.dfp)")
-    p.add_argument("--policy", choices=["strict", "standard", "research"], default="standard")
+    p.add_argument("--policy", choices=_LEVEL_CHOICES, default="standard",
+                   help="the disclosure level: research, standard (default), "
+                        f"{ENTITY_LEVEL} (counts a known entity), strict (also a suggested "
+                        "one, minimum 20); you choose the trade (ADR-0029)")
     p.add_argument("--seed", type=_seed, default=0)
     p.add_argument("--sealed-fraction", type=float, default=0.3)
     p.add_argument("--name", default=None,
@@ -1463,6 +1498,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "suggestions that are all but certain), confirmed (confirmed "
                         "constraints only) or off (every column modeled separately, "
                         "constraints enforced by rejection)")
+    p.add_argument("--privacy-unit", default=None, metavar="COL[,COL]",
+                   help="the column(s) whose distinct values are the entities to protect, "
+                        "such as a customer or a store (ADR-0029); counted at the levels "
+                        f"{ENTITY_LEVEL} and strict, where a stored value then stands for that "
+                        "many distinct entities, not rows")
     p.add_argument("--rare-stand-ins", choices=["expand", "pool"], default="expand",
                    help="rows of a pseudonymised column whose value is below the support "
                         "minimum: expand (default: fresh stand-ins whose sizes are not "
@@ -1507,7 +1547,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="write a local page of examples for each finding (needs the table)")
     p.add_argument("--json", default=None, metavar="OUT.json",
                    help="also write the analysis as JSON here")
-    p.add_argument("--policy", choices=["strict", "standard", "research"], default=None,
+    p.add_argument("--policy", choices=_LEVEL_CHOICES, default=None,
                    help="disclosure policy of the fit, for a table without --fingerprint")
     p.set_defaults(func=cmd_quality)
 
@@ -1677,7 +1717,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", default=None, metavar="OUT.json",
                    help="also write the report's data as JSON here")
     p.add_argument("--title", default=None, metavar="TEXT", help="heading of the page")
-    p.add_argument("--policy", choices=["strict", "standard", "research"], default=None,
+    p.add_argument("--policy", choices=_LEVEL_CHOICES, default=None,
                    help="disclosure policy of the fit, for a table input only (default: the "
                         "profiler's default)")
     p.add_argument("--sensitivity", type=_sensitivity, default="standard", metavar="LEVEL",

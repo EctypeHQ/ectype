@@ -28,7 +28,7 @@ import os
 import time
 import warnings
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import polars as pl
@@ -450,12 +450,25 @@ def _joint_diagnostics(requested: str, kind: str, model: Any, options: Mapping[s
 
 
 def stored_distinct(s: pl.Series, policy: DisclosurePolicySpec,
-                    kept_labels: int | None = None) -> int:
+                    kept_labels: int | None = None, support: Any = None) -> int:
     """``n_unique`` under the stored-count rule (ADR-0031): the values held by at least the
     policy's minimum of rows (or the ``kept_labels`` of a categorical marginal) plus the
     number of rarer values as a stored count (none below the minimum, else a multiple of it).
-    One rare value more or less does not change it."""
+    One rare value more or less does not change it. With privacy units in ``support`` (aligned
+    with ``s``) a value is common when at least the minimum of units hold it too, and rarer
+    values held by fewer units than the minimum in all are none (ADR-0029)."""
     m = count_minimum(policy)
+    if support is not None and support.counts_units:
+        codes = (s.rank("dense").cast(pl.Int64) - 1).fill_null(-1).to_numpy()
+        k = int(codes.max()) + 1 if codes.size else 0
+        if k <= 0:
+            return 0
+        rows = np.bincount(codes[codes >= 0], minlength=k)
+        ok = (rows >= m) & (support.per_code(codes, k) >= m)
+        other = (codes >= 0) & ~np.append(ok, False)[codes]
+        n_rare = 0 if support.few(other) else int((~ok).sum())
+        return ((int(ok.sum()) if kept_labels is None else int(kept_labels))
+                + stored_count(n_rare, max(int(rows.sum()), n_rare), policy))
     # the helper names are the engine's own (a column may be named "__n__")
     vc = s.drop_nulls().rename("v").value_counts(name="n")
     counts = vc["n"].to_numpy() if vc.height else np.zeros(0, dtype=np.int64)
@@ -497,6 +510,44 @@ def rank_only_frame(df: pl.DataFrame, columns: Iterable[ColumnSchema],
     helper is ``disclosure.rank_only_frame``, which validation and calibration use for a
     candidate at the reference's level."""
     return disclosure_rank_only_frame(df, columns, count_minimum(policy) - 1)
+
+
+def _ranked_frame(df: pl.DataFrame, columns: Iterable[ColumnSchema],
+                  policy: DisclosurePolicySpec, support: Any) -> pl.DataFrame:
+    """:func:`rank_only_frame`; with privacy units in ``support`` (aligned with ``df``) the
+    values of the ``m - 1`` most extreme units on each side count by rank only too
+    (``targets.unit_ranges``, ADR-0029)."""
+    cols = list(columns)
+    out = rank_only_frame(df, cols, policy)
+    if not support.counts_units:
+        return out
+    from ectype.fingerprint.targets import clip_frame, unit_ranges
+
+    return clip_frame(out, unit_ranges(out, cols, support))
+
+
+def _lone_in_units(df: pl.DataFrame, columns: Iterable[ColumnSchema], support: Any,
+                   given: Iterable[str] = ()) -> list[str]:
+    """:func:`lone_columns` in privacy units (ADR-0029): the columns that hold a value (a
+    number, for numbers written as text) in rows of fewer units than the minimum. Unit
+    columns, reference keys, derived and conditioning columns are not asked; a table with
+    fewer units than the minimum in all keeps ADR-0029's coarse summaries (none here)."""
+    if not support.counts_units or support.unit_count() < support.count_minimum:
+        return []
+    from ectype.io.values import numeric_rule
+    from ectype.profiling.structural import NUMERIC_PATTERNS, parse_numeric_strings
+    skip = {*given, *(support.info.columns if support.info is not None else ())}
+    out = []
+    for c in columns:
+        if c.name in skip or c.name not in df.columns or c.role in (Role.REFERENCE, Role.DERIVED):
+            continue
+        s = df.get_column(c.name)
+        if s.dtype == pl.String and numeric_rule(c.pattern) in NUMERIC_PATTERNS:
+            s = parse_numeric_strings(s, c.pattern)
+        filled = s.is_not_null().to_numpy()
+        if filled.any() and support.few(filled):
+            out.append(c.name)
+    return out
 
 
 def withhold_rare_empty_cells(df: pl.DataFrame, policy: DisclosurePolicySpec, seed: int
@@ -693,6 +744,20 @@ class Profiler:
         ``manifest.diagnostics["coordinates"]``. ``"off"`` models every column on its own, as
         before; declared pairs are used as stated (any numeric pair, also projected
         coordinates), with ``structure="auto"`` or ``"confirmed"``.
+    privacy_unit: the column, or columns, whose distinct values are the entities to protect
+        (a customer, a store), ADR-0029; a statement about the table and nothing else. The
+        level (``policy``) decides what is counted: ``research`` and ``standard`` count rows
+        (naming a column there is an error), ``entity`` counts the known entity (this
+        declaration, the reference keys, the entity of a confirmed ``temporal=``), ``strict``
+        also the entity of a suggested panel or event sequence (``fingerprint.levels``). A
+        declared column that is not an identifier or a reference key becomes a reference key
+        (fresh keys, group sizes), so no label of it is stored. With a unit, a stored
+        category, value, cell, quantile interval, bound or tree leaf stands for at least
+        ``min_category_support`` distinct units (the smallest count over the unit columns; a
+        row whose unit is null is a unit of its own), not rows, and the rows of a unit beyond
+        those of the ``m``-th largest are left out by a seeded draw (the size rule). The unit
+        used, how it was found and what was withheld are in
+        ``manifest.diagnostics["privacy_unit"]``. Not differential privacy.
     """
 
     def __init__(self, policy: str | DisclosurePolicySpec | None = "standard", *,
@@ -713,7 +778,8 @@ class Profiler:
                  email_domains: str = "replace", copies: str = "auto",
                  row_limit: int | None | str = "default",
                  progress: ProgressCallback | None = None,
-                 quality: str = "auto") -> None:
+                 quality: str = "auto",
+                 privacy_unit: str | Iterable[str] | None = None) -> None:
         from ectype.profiling.pseudonym import RARE_STAND_INS
         from ectype.profiling.structure import MODES
 
@@ -778,6 +844,19 @@ class Profiler:
         if quality not in ("auto", "off"):
             raise ValueError(f"quality must be 'auto' or 'off', got {quality!r}")
         self.quality = quality
+        from ectype.fingerprint.levels import counts_units, unit_level
+        from ectype.fingerprint.support import resolve_unit_option
+        self.privacy_unit = resolve_unit_option(
+            privacy_unit if privacy_unit is None or isinstance(privacy_unit, str)
+            else list(privacy_unit))
+        if self.privacy_unit and not counts_units(str(self.policy.profile)):
+            names = ", ".join(repr(n) for n in self.privacy_unit)
+            level = unit_level()
+            raise ValueError(
+                f"privacy_unit={names} names the entity to protect, but the level "
+                f"{self.policy.profile!r} counts rows; level {level!r} counts distinct "
+                f"entities (policy={level!r}, CLI --policy {level}), and 'strict' does too "
+                f"with a minimum of 20")
 
     def config(self) -> dict[str, Any]:
         cfg = self._config()
@@ -820,6 +899,8 @@ class Profiler:
             **({"row_limit": self.row_limit} if self.row_limit != "default" else {}),
             # (the data quality analysis, ADR-0027: recorded only when turned off)
             **({"quality": self.quality} if self.quality != "auto" else {}),
+            # (the privacy unit, ADR-0029: recorded only when a column is declared)
+            **({"privacy_unit": self.privacy_unit} if self.privacy_unit else {}),
         }
 
     # ---------------------------------------------------------------------------------------
@@ -836,7 +917,10 @@ class Profiler:
             named.update(str(c) for c in self.temporal.get("value_cols") or [])
         return named
 
-    def fit(self, data: Any) -> Fingerprint:
+    def fit(self, data: Any, *, keep_fit_state: bool = False) -> Fingerprint:
+        """Fit the fingerprint. ``keep_fit_state=True`` (for ``privacy.audit_support``) also
+        hands over, on ``fp.fit_state``, what the chain copula's trees were fitted on (the
+        binned predictors, the cells, the rows used); nothing stored changes."""
         self._withheld: list[str] = []
         self._sampled: list[str] = []
         from ectype.profiling import tolerance
@@ -845,7 +929,7 @@ class Profiler:
         token = tolerance.MINIMUM.set(count_minimum(self.policy))
         try:
             try:
-                return self._fit(data)
+                return self._fit(data, keep_fit_state=keep_fit_state)
             finally:
                 tolerance.MINIMUM.reset(token)
         except (ProfilingError, ValueError, TypeError) as exc:
@@ -875,8 +959,36 @@ class Profiler:
                 raise
             raise err from exc
 
-    def _fit(self, data: Any) -> Fingerprint:
-        from ectype.budget import estimate_seconds, sample_rows
+    def _fit(self, data: Any, *, conditioning: Iterable[str] = (),
+             scores: Iterable[str] = (),
+             units: np.ndarray | None = None, keep_fit_state: bool = False,
+             targets: bool = True, _size_round: int = 0) -> Fingerprint:
+        """:meth:`fit`, and the internal entry point that fits a frame with *conditioning
+        columns* (ADR-0030): columns that are given at generation and never drawn (the
+        inputs of a panel fill). They lead the chain copula's order with their missingness
+        indicators (``joint="chain_copula"`` only), their trees are stored as stumps, no
+        structural step computes, redraws or moves one (each may be a base: functions,
+        transforms, orderings, copies and ratio families take them as an input only; sums,
+        entity groups, coordinate pairs, calendars and times of day leave them out), and
+        their conditional categorical forest is learned apart from the other columns'. The
+        fitted joint is checked to have them as the first columns of its order. The
+        simulations that draw from the model without its inputs are skipped in such a fit:
+        no calendar kernel and no time-of-day map is detected or fitted, and the check of
+        entity groups against model draws is not made (ADR-0030, ruling 4).
+
+        ``units`` (internal, for a panel fill): one unit code per row of ``data``; the fit
+        then counts these units, through the support layer of ADR-0029, at every level whose
+        minimum is above 1, whatever the level counts otherwise (the panel's entity of a
+        fill, ADR-0030). ``scores`` (internal, for a panel fill): conditioning columns that
+        hold normal scores of a quantity modelled elsewhere (an entity's level or attribute,
+        whose distribution the entity component stores, one row per entity): their marginal
+        is the data-free standard normal and their bounds are not stored, so nothing of
+        their values is stored here. ``targets=False`` (internal, for the components of a
+        panel fill, which store neither targets nor diagnostics): the calibration and sealed
+        targets and the association diagnostics are not measured, unless the joint model is
+        chosen by them (``joint="auto"``); the model is the same. Without ``conditioning``,
+        ``scores``, ``units`` and ``targets`` this is :meth:`fit`, byte for byte."""
+        from ectype.budget import estimate_seconds
         from ectype.budget import plan as plan_budget
         from ectype.fingerprint import expressions
         from ectype.fingerprint.targets import build_targets
@@ -914,6 +1026,7 @@ class Profiler:
         if floats:
             df = df.with_columns(pl.col(floats).fill_nan(None))
         policy = self.policy
+        as_read = df
         # a column with fewer filled cells than the policy's minimum (beside empty cells, or one
         # value only) is fitted as empty: its few values are withheld here, before anything
         # below reads the table
@@ -961,6 +1074,11 @@ class Profiler:
         # profiled, before any later reader sees them (the quality analysis reads the source
         # as it was read).
         df = whole_values(df, columns, policy)
+        given = _conditioning(self, [str(c) for c in conditioning], columns)
+        scored = {str(c) for c in scores}
+        if scored - set(given):
+            raise ProfilingError(f"score columns must be conditioning columns: "
+                                 f"{sorted(scored - set(given))}")
         # Panels and series (ADR-0020): looked for on the source frame (a key that is later
         # pseudonymised or rewritten as a reference still names the entity); only column
         # names, counts and test statistics are kept, and only as suggestions.
@@ -969,12 +1087,82 @@ class Profiler:
             from ectype.temporal.suggest import suggest_temporal
             temporal_found = suggest_temporal(df, columns, policy, seed=self.seed)
         suggested_on = columns      # (the types the suggestions were looked for with)
+        # The privacy unit (ADR-0029): the entities the level counts (declared, reference
+        # keys, a confirmed panel's entity; at strict also a suggested one), on the frame as
+        # read, before keys are rewritten or values pseudonymised; its codes follow the rows
+        # from here on. A level that counts rows has none.
+        columns, support = _privacy_unit(df, columns, policy, self.privacy_unit, self.temporal,
+                                         temporal_found)
+        unit_keys = None if units is None else [pl.Series(FILL_UNIT, np.asarray(units))]
+        if units is not None:
+            support = _forced_units(policy, units, df.height)
+        if support.counts_units and _size_round < 4:
+            # The size rule (ADR-0029): a unit's size is a value like any other. The rows of a
+            # unit beyond c, the rows of the m-th largest unit, are left out by a seeded draw
+            # here, before anything is learned, and the fit starts again on the rows kept: it
+            # is then, bit for bit, the fit of the table in which those units hold c rows.
+            from ectype.fingerprint.support import size_trim
+
+            keep = size_trim(support.units, support.minimum, self.seed,
+                             keys=unit_keys if unit_keys is not None
+                             else [df.get_column(c) for c in support.info.columns],
+                             times=_time_order(df, columns, self.temporal))
+            if not keep.all():
+                trimmed = self._fit(as_read.filter(pl.Series(keep)), conditioning=given,
+                                    scores=sorted(scored),
+                                    units=None if units is None
+                                    else np.asarray(units)[keep],
+                                    keep_fit_state=keep_fit_state, targets=targets,
+                                    _size_round=_size_round + 1)
+                # What the rule left out, told to the caller (who owns the table) on the
+                # console and on the returned object, never stored in the file: two stored
+                # numbers must not differ by one unit's size.
+                left = int((~keep).sum())
+                units_cut = int(sum(np.unique(support.units[~keep, j]).size
+                                    for j in range(support.units.shape[1])))
+                prior = getattr(trimmed, "size_rule", None) or {}
+                told = {"rows_left_out": left + int(prior.get("rows_left_out", 0)),
+                        "units_trimmed": max(units_cut, int(prior.get("units_trimmed", 0)))}
+                vars(trimmed)["size_rule"] = told       # (on the object, never in the file)
+                if _size_round == 0:
+                    import warnings as _warnings
+                    _warnings.warn(
+                        f"the size rule left out {told['rows_left_out']} rows of "
+                        f"{told['units_trimmed']} privacy unit(s) with more rows than the "
+                        f"{support.minimum}th largest (ADR-0029); this is not stored in the "
+                        f"fingerprint, whose row count is the rows the fit kept",
+                        UserWarning, stacklevel=2)
+                state = getattr(trimmed, "fit_state", None)
+                if keep_fit_state and isinstance(state, dict):
+                    # (for the audit: which of the rows given were kept, composed over rounds)
+                    inner = state.get("kept_rows")
+                    if inner is not None:
+                        kept_at = np.flatnonzero(keep)
+                        keep = np.zeros(keep.size, dtype=bool)
+                        keep[kept_at[np.asarray(inner)]] = True
+                    state["kept_rows"] = keep
+                return trimmed
+        # A column that fewer privacy units than the minimum hold a value of is fitted as empty,
+        # as one held by fewer rows is (ADR-0031's lone columns, in units)
+        if lone_units := _lone_in_units(df, columns, support, given):
+            df, source = (_emptied(f, lone_units) for f in (df, source))
+            retyped = {c.name: c for c in profile_structure(
+                df.select(lone_units), policy=policy,
+                overrides={c: v for c, v in overrides.items() if c in lone_units} or None,
+                references=not self.temporal)}
+            columns = [retyped.get(c.name, c) for c in columns]
+            warnings.warn(f"column(s) {', '.join(map(repr, lone_units))} hold a value in rows of "
+                          f"fewer than {support.count_minimum} privacy units, the minimum of the "
+                          f"{policy.profile!r} policy: their values are left out of the "
+                          f"fingerprint and the columns are generated empty (ADR-0029)",
+                          UserWarning, stacklevel=3)
         # Pseudonym columns (ADR-0010): their labels become stand-in tokens here, before
         # anything is fitted, so no later stage sees (or can store) a source label.
         from ectype.profiling.pseudonym import pseudonymise
         pools: dict[str, dict[str, Any]] = {}
         df, columns, pseudonyms = pseudonymise(df, columns, policy, self.seed,
-                                               rare_stand_ins=self.rare_stand_ins, pools=pools)
+                                               rare_stand_ins=self.rare_stand_ins, pools=pools,
+                                               support=support)
         # Reference keys (ADR-0013): each key becomes the number of rows that share it, here,
         # so the model, the targets and the diagnostics never see (or store) a key value.
         from ectype.profiling.reference import rewrite_references
@@ -997,19 +1185,26 @@ class Profiler:
                 pl.Series(c, date_number_days(df[c].cast(pl.Float64, strict=False)
                                               .fill_null(np.nan).to_numpy()))
                 .fill_nan(None).cast(pl.Int32).cast(pl.Date) for c in numbered])
+        # The schema's bounds and written forms under privacy units (ADR-0029)
+        if support.counts_units:
+            columns = _unit_schema(columns, df, source, support, policy)
+            by_name = {c.name: c for c in columns}
         # Identifiers and constants are learned from every row (a regenerated identifier must
         # never equal a source value); every statistic below from the budget's rows.
         full = df
         sampled: list[str] = []
+        support_full = support
         if budget.limited:
             step("sampling rows")
+            from ectype.budget import sample_index
             if count_minimum(policy) > 1:
                 # a column the rule makes a constant (its other values held by fewer than the
                 # minimum of rows) holds that constant in every filled cell before the sample
                 # is drawn: the sample's order is a hash of the rows' cells, and the values
                 # that are none must not order it (ADR-0031)
                 full = df = _constants_as_stored(df, columns)
-            df = sample_rows(df, budget.fit_rows, self.seed)
+            picked = sample_index(df, budget.fit_rows, self.seed)
+            df, support = df[picked], support_full.take(picked)
             # the rule once more, on the rows the models are fitted from: a feature column with
             # too few filled cells among them is emptied (in the sample, in every row and in
             # the source frame) and its type profiled again as that of an empty column (each
@@ -1018,10 +1213,13 @@ class Profiler:
             # (the order of the sampled rows is a hash of their values, the emptied cells
             # among them), until no further column is emptied.
             again: dict[str, ColumnSchema] = {}
-            while more := lone_columns(full, policy, columns, sample=df):
+            while more := [*(few_rows := lone_columns(full, policy, columns, sample=df)),
+                           *(c for c in _lone_in_units(df, columns, support, given)
+                             if c not in few_rows)]:
                 sampled += more
                 full, source = (_emptied(f, more) for f in (full, source))
-                df = sample_rows(full, budget.fit_rows, self.seed)
+                picked = sample_index(full, budget.fit_rows, self.seed)
+                df, support = full[picked], support_full.take(picked)
                 again.update({c.name: c for c in profile_structure(
                     full.select(more), policy=policy,
                     overrides={c: v for c, v in overrides.items() if c in more} or None,
@@ -1051,6 +1249,10 @@ class Profiler:
             # (from here on a failure may concern these columns: fit's message says so)
             self._withheld, self._sampled = list(withheld), list(sampled)
         step("structure")
+        # (ADR-0029) components that are not counted in units exactly run under the bounded
+        # policy: both minima times the rows of the largest unit, so whatever they store
+        # stands for the minimum of units; the policy itself when rows count
+        bounded = support_full.bounded_policy()
 
         # Coordinate pairs (ADR-0017): latitude and longitude are modelled as one place, a
         # hidden column that names a cell of a tiling of the points. Found here, before any
@@ -1061,9 +1263,9 @@ class Profiler:
         coord_plan = CoordinatePlan()
         if self.coordinates != "off" and not self.temporal and self.structure != "off":
             coord_plan = plan_coordinates(
-                df, columns, policy, store, mode=self.structure,
+                df, columns, bounded, store, mode=self.structure,
                 declared=None if isinstance(self.coordinates, str) else self.coordinates,
-                exclude=[*self.derived, *references])
+                exclude=[*self.derived, *references, *given])
         paired = set(coord_plan.columns)
 
         # Validate expressions against the schema before any heavy work.
@@ -1079,9 +1281,9 @@ class Profiler:
         functions_diag: dict[str, Any] | None = None
         if self.structure == "auto":
             from ectype.profiling.functional import detect_functions
-            found, functions_diag = detect_functions(df, columns, policy,
+            found, functions_diag = detect_functions(df, columns, bounded,
                                                      exclude=[*self.derived, *references,
-                                                              *paired])
+                                                              *paired], not_targets=given)
             functions = {f.column: f.expression for f in found}
             notes = {f.column: f.note(policy) for f in found}
             columns = [c.model_copy(update={"notes": [*c.notes, notes[c.name]]})
@@ -1102,7 +1304,7 @@ class Profiler:
         )
         # (auto starts from the default joint model, so its working frame is that model's)
         sums, sums_diag = plan_sums(df, columns, policy, self.constraints, mode=self.structure,
-                                    exclude=[*self.derived, *functions, *paired],
+                                    exclude=[*self.derived, *functions, *paired, *given],
                                     seed=self.seed,
                                     joint=DEFAULT_JOINT if self.joint == "auto" else self.joint)
         # Columns that are another column times a factor of their own (replicate weights,
@@ -1117,7 +1319,7 @@ class Profiler:
             ratio_specs, ratios_diag = plan_ratios(
                 df, columns, policy, mode=self.structure,
                 exclude=[*self.derived, *functions, *paired, *references,
-                         *_sum_columns(sums)], seed=self.seed)
+                         *_sum_columns(sums)], seed=self.seed, not_targets=given)
             sums = [*sums, *ratio_specs]
             for rec in ratios_diag["applied"]:
                 note = (f"modelled as {rec['base']!r} times a ratio of its own, a hidden column "
@@ -1139,26 +1341,27 @@ class Profiler:
         from ectype.profiling.univariate import few_valued_times
         few_times = {c.name for c in features if c.logical_type == LogicalType.DATETIME
                      and c.name not in summed and c.name not in paired
-                     and few_valued_times(column_to_values(df[c.name], c), c, policy)}
+                     and few_valued_times(column_to_values(df[c.name], c), c, policy, support)}
         weekly: dict[str, np.ndarray] = {}
         calendars_diag: dict[str, Any] | None = None
-        if self.structure == "auto":
+        if self.structure == "auto" and not given:
             from ectype.profiling.calendar import detect_calendars
             weekly, calendars_diag = detect_calendars(
                 df, [c for c in features if c.name not in summed and c.name not in paired
-                     and c.name not in few_times],
-                policy)
+                     and c.name not in few_times and c.name not in given],
+                bounded)
         calendars: list[CalendarSpec] = []
         # Timestamps whose time of day has structure (ADR-0018): a step, heaping, the shape
         # of the day. Detected here, on the source; their maps are fitted below, on rows drawn
         # from the model.
         intraday_found: dict[str, Any] = {}
         intraday_diag: dict[str, Any] | None = None
-        if self.structure == "auto":
+        if self.structure == "auto" and not given:
             from ectype.profiling.intraday import detect_intraday
             intraday_found, intraday_diag = detect_intraday(
-                df, [c for c in features if c.name not in summed and c.name not in few_times],
-                policy)
+                df, [c for c in features if c.name not in summed and c.name not in few_times
+                     and c.name not in given],
+                bounded)
         intraday: list[IntradaySpec] = []
         if intraday_diag is not None and intraday_diag["not_selected"]:
             from ectype.profiling.intraday import zone_note
@@ -1174,7 +1377,7 @@ class Profiler:
             from ectype.profiling.constraints import suggest_constraints
             # all of them for the structure below; the manifest keeps the strongest
             # MAX_SUGGESTIONS, as before
-            suggestions = suggest_constraints(df, columns, policy, seed=self.seed, limit=None)
+            suggestions = suggest_constraints(df, columns, bounded, seed=self.seed, limit=None)
         # Structural transforms and the working frame the models are fitted on: each
         # difference target is replaced by its hidden latent, identity targets are derived.
         from ectype.profiling.structure import (
@@ -1191,7 +1394,7 @@ class Profiler:
         structure = plan_structure(
             df, plannable, policy, self.constraints,
             suggestions if self.suggest_constraints else None, mode=self.structure,
-            seed=self.seed)
+            seed=self.seed, not_targets=given)
         transforms, orderings = structure.transforms, structure.orderings
         structure_diag = structure.diagnostics
         if structure.notes:               # orderings modeled with their out-of-order rows
@@ -1222,7 +1425,7 @@ class Profiler:
             found_copies, copies_diag = detect_copies(
                 df, columns, policy,
                 exclude=[*self.derived, *references, *functions, *_sum_columns(sums)],
-                not_targets=sorted(claimed), inputs=sorted(used),
+                not_targets=sorted({*claimed, *given}), inputs=sorted(used),
                 edges={**{o.target: [*o.lower, *o.upper] for o in orderings},
                        **{t.target: list(t.inputs) for t in transforms}},
                 modeled_pairs={(t.inputs[0], t.target): (
@@ -1269,11 +1472,11 @@ class Profiler:
         )
         from ectype.profiling.sums import sum_columns
         busy = {*functions, *references, *weekly, *intraday_found, *self.derived,
-                *sum_columns(sums),
+                *sum_columns(sums), *given,
                 *(c for t in transforms for c in (t.target, *t.inputs)),
                 *(f.base for f in found_copies),
                 *(c for o in orderings for c in (o.target, *o.lower, *o.upper))}
-        entity_plan = plan_entities(df, columns, policy, mode=self.structure,
+        entity_plan = plan_entities(df, columns, bounded, mode=self.structure,
                                     declared=self.entities, exclude=sorted(busy),
                                     seed=self.seed, no_measures=sorted(paired),
                                     anchor_levels=(CHAIN_ANCHOR_LEVELS
@@ -1313,7 +1516,7 @@ class Profiler:
             columns = [c.model_copy(update={"notes": [*c.notes, notes_c[c.name]]})
                        if c.name in notes_c else c for c in columns]
             by_name = {c.name: c for c in columns}
-        working = sums_working(working_frame(df, features, transforms, policy, seed=self.seed),
+        working = sums_working(working_frame(df, features, transforms, bounded, seed=self.seed),
                                df, sums, by_name, seed=self.seed)
         if coord_plan.tables:
             from ectype.profiling.coordinates import working as coordinates_working
@@ -1345,7 +1548,11 @@ class Profiler:
         # value where the indicator is false. Decided on every row; fitted on the model's rows.
         from ectype.profiling.structural import constant_empty_columns, empty_name, empty_schema
         from ectype.profiling.structure import WorkingFrame
-        empties = constant_empty_columns(full, columns, policy)
+        empties = [c for c in constant_empty_columns(full, columns, policy)
+                   # (nor where fewer privacy units than the minimum hold either side, ADR-0029)
+                   if not support_full.counts_units
+                   or not (support_full.few(full.get_column(c).is_null().to_numpy())
+                           or support_full.few(full.get_column(c).is_not_null().to_numpy()))]
         if empties:
             flags = [df.get_column(c).is_null().alias(empty_name(c)) for c in empties]
             extra = [empty_schema(c) for c in empties]
@@ -1364,6 +1571,9 @@ class Profiler:
             hidden.update({s.name: s for s in extra})
 
         step("marginals")
+        if support.counts_units and work.height != df.height:
+            raise ProfilingError(f"internal: the working frame has {work.height} rows, the fit "
+                                 f"{df.height}; privacy units would not be aligned")
         manifest_model_marginals: dict[str, ModelSpec] = {}
         marginals = {}
         fit_diags: dict[str, Any] = {}
@@ -1372,7 +1582,7 @@ class Profiler:
         for c in modeled:
             rng = stream(self.seed, "marginal", c.name)
             if c.logical_type in (LogicalType.CATEGORICAL, LogicalType.BOOLEAN):
-                model = fit_categorical(work[c.name], c, policy)
+                model = fit_categorical(work[c.name], c, policy, support)
                 diag: dict[str, Any] = {"kind": model.kind}
                 # the number of pooled labels is a stored count (ADR-0031)
                 n_pooled = stored_count(int(getattr(model, "n_pooled", 0) or 0),
@@ -1385,12 +1595,18 @@ class Profiler:
                 x = x[filled]
                 if x.size == 0:
                     raise ProfilingError(f"column {c.name!r} has no non-null values to model")
-                model, diag = fit_marginal(x, c, policy, rng, filled=filled)
+                if c.name in scored:
+                    from ectype.models.marginals import SummaryMarginal
+                    model, diag = SummaryMarginal(0.0, 1.0), {"kind": "summary",
+                                                              "given": "normal score"}
+                else:
+                    model, diag = fit_marginal(x, c, policy, rng, filled=filled,
+                                               support=support.take(filled))
             marginals[c.name] = model
             manifest_model_marginals[c.name] = model.to_spec(store, f"marginal.{c.name}")
             fit_diags[c.name] = diag
             note_ = marginal_note(diag, policy) if c.name in by_name else None
-            merged = (merged_values_note(work[c.name], c, model, policy)
+            merged = (merged_values_note(work[c.name], c, model, policy, support)
                       if c.name in by_name else None)
             if note_ or merged:
                 few_notes[c.name] = "; ".join(x for x in (note_, merged) if x)
@@ -1408,11 +1624,14 @@ class Profiler:
         if modeled:
             step("encoding")
             # the latent scores see the most extreme values by rank only (ADR-0031)
-            feat_df = rank_only_frame(working.encoded.select([c.name for c in modeled]),
-                                      modeled, policy)
+            # (and those of the most extreme privacy units, where units count)
+            feat_df = _ranked_frame(working.encoded.select([c.name for c in modeled]),
+                                    modeled, policy, support)
             encoder = MixedEncoder.fit(feat_df, modeled, marginals, policy,
-                                       stream(self.seed, "encoder"))
-            z = encoder.encode(feat_df, stream(self.seed, "encode"), policy=policy)
+                                       stream(self.seed, "encoder"), separate=given,
+                                       support=support)
+            z = encoder.encode(feat_df, stream(self.seed, "encode"), policy=policy,
+                               support=support)
             gauss_kwargs: dict[str, Any] = {"attenuation": encoder.latent_attenuation}
             if encoder.latent_hermite is not None:
                 gauss_kwargs["hermite"] = encoder.latent_hermite
@@ -1421,6 +1640,11 @@ class Profiler:
             # and rows that copy another column through the marginals' quantile functions
             chain_kwargs: dict[str, Any] = {"atoms": encoder.fitted_atoms,
                                             "values": encoder.latent_values}
+            if support.counts_units:
+                # (ADR-0029) the chain's leaves, cells and blocks count privacy units
+                chain_kwargs["support"] = support
+            if keep_fit_state:
+                chain_kwargs["keep_state"] = True
             if places:
                 # every other column is drawn given where the row is (ADR-0017)
                 chain_kwargs["first"] = [t.spec.latent for t in places]
@@ -1441,6 +1665,8 @@ class Profiler:
                 chain_kwargs.update(self.joint_options)
             elif options_for in ("gaussian_copula", "forest_copula"):
                 gauss_kwargs = {**gauss_kwargs, **self.joint_options}
+            if given:
+                chain_kwargs["conditioning"] = _given_latent(given, encoder.latent_columns)
             step("joint model")
             if self.joint == "auto":
                 # Choose by generated-data fidelity to the calibration targets (never the
@@ -1449,7 +1675,8 @@ class Profiler:
                 from ectype.profiling.multivariate import select_joint_by_targets
                 calibration, sealed = build_targets(
                     df, columns, policy, seed=self.seed, sealed_fraction=self.sealed_fraction,
-                    max_pairs=self.max_pairs, rank_only=count_minimum(policy) - 1)
+                    max_pairs=self.max_pairs, rank_only=count_minimum(policy) - 1,
+                    support=support)
                 decode: Any = encoder.decode
                 reference = feat_df
                 view: Any = encoder
@@ -1472,8 +1699,9 @@ class Profiler:
                         return out
                 joint_kind, joint, joint_diag = select_joint_by_targets(
                     z, list(encoder.latent_columns), decode,
-                    list(calibration.targets), by_name, seed=self.seed, policy=policy,
-                    reference=reference, fit_rng=lambda _kind: stream(self.seed, "joint"),
+                    list(calibration.targets), by_name, seed=self.seed,
+                    # (ADR-0029: the candidates run under the bounded policy with a unit)
+                    policy=bounded, reference=reference, fit_rng=lambda _kind: stream(self.seed, "joint"),
                     fit_kwargs={"gaussian_copula": gauss_kwargs,
                                 "chain_copula": chain_kwargs})
                 fit_diags["__joint_selection__"] = {"chosen": joint_kind, **dict(joint_diag)}
@@ -1482,9 +1710,14 @@ class Profiler:
                 joint_kwargs = (gauss_kwargs if self.joint in ("gaussian_copula", "forest_copula")
                                 else chain_kwargs if self.joint == "chain_copula"
                                 else dict(self.joint_options))
-                joint = joint_cls.fit(z, list(encoder.latent_columns), policy=policy,
+                # (ADR-0029: the chain copula counts privacy units in its leaves; every other
+                # model runs under the bounded policy)
+                joint = joint_cls.fit(z, list(encoder.latent_columns),
+                                      policy=policy if self.joint == "chain_copula" else bounded,
                                       rng=stream(self.seed, "joint"), **joint_kwargs)
                 joint_kind = self.joint
+                if given:
+                    _check_prefix(joint, chain_kwargs["conditioning"])
             if places:
                 # (ADR-0017) only the chain copula has an order to put the place first in;
                 # every other model holds it as one more column of its joint density
@@ -1582,7 +1815,7 @@ class Profiler:
                 columns = [c.model_copy(update={"notes": [*c.notes, day_notes[c.name]]})
                            if day_notes.get(c.name) else c for c in columns]
                 by_name = {c.name: c for c in columns}
-            if entity_plan:
+            if entity_plan and not given:
                 # the guard on the groups: rows drawn from the fitted model meet the stored
                 # tables at about the source's rate (labels that do not match would not)
                 from ectype.profiling.entity import check_note, check_tables
@@ -1604,7 +1837,7 @@ class Profiler:
         for c in columns:
             if c.role == Role.IDENTIFIER:
                 identifiers[c.name], id_notes[c.name] = _identifier_spec(
-                    full, c, policy, self.seed, self.email_domains)
+                    full, c, bounded, self.seed, self.email_domains)
         if any(id_notes.values()):
             columns = [c.model_copy(update={"notes": [*c.notes, *id_notes[c.name]]})
                        if id_notes.get(c.name) else c for c in columns]
@@ -1623,16 +1856,22 @@ class Profiler:
         # (the target pairs and the diagnostics below measure the same pairs on the same rows)
         from ectype.profiling.bivariate import association_cache
 
+        if not targets:
+            from ectype.fingerprint.schema import TargetSet
+
+            calibration = calibration or TargetSet(kind="calibration")
+            sealed = sealed or TargetSet(kind="sealed")
         with association_cache():
             if calibration is None or sealed is None:
                 calibration, sealed = build_targets(
                     df, columns, policy, seed=self.seed, sealed_fraction=self.sealed_fraction,
-                    max_pairs=self.max_pairs, rank_only=count_minimum(policy) - 1)
+                    max_pairs=self.max_pairs, rank_only=count_minimum(policy) - 1,
+                    support=support)
             # Diagnostics follow the same rule as the targets: rank-only values, and a label
             # pool below the minimum has no code (ADR-0031: a few rows decide no pair)
-            assoc = association_matrix(rank_only_frame(df, features, policy), features,
-                                       policy, max_pairs=self.max_pairs) \
-                if len(features) > 1 else {}
+            assoc = association_matrix(_ranked_frame(df, features, policy, support), features,
+                                       bounded, max_pairs=self.max_pairs) \
+                if targets and len(features) > 1 else {}
 
         summarised = sorted(n for n, sp in manifest_model_marginals.items()
                             if sp.kind == "summary")
@@ -1676,20 +1915,25 @@ class Profiler:
                    f"for tables this small, and its fingerprint is sensitive")
             warnings.warn(few, UserWarning, stacklevel=3)
             summary_warning = [*summary_warning, few]
+        unit_warnings = _unit_messages(support_full, policy, temporal_found)
         diag_disclosure = DisclosureDiagnostics(
-            smallest_stored_support=policy.min_category_support,
+            smallest_stored_support=support.minimum,
             max_quantiles_per_row=float(policy.quantile_resolution) / max(1, df.height),
             pooled_categories=pooled,
             warnings=(["research profile: fingerprint is sensitive"] if policy.sensitive
                       else []) + ([f"small table ({df.height} rows): stored quantiles are "
                                    f"coarse by policy"] if df.height < 2000 else [])
-            + summary_warning,
+            + summary_warning + unit_warnings,
         )
 
         # every column's share of empty cells under the stored-count rule (ADR-0031); the
         # row count is stored as it is
         def _stored_nulls(c: ColumnSchema) -> ColumnSchema:
             nf = stored_share(round(c.null_fraction * full.height), full.height, policy)
+            if support_full.counts_units and c.name in full.columns:
+                # (ADR-0029: nor by fewer privacy units than the minimum, on either side)
+                gone = full.get_column(c.name).is_null().to_numpy()
+                nf = 0.0 if support_full.few(gone) else 1.0 if support_full.few(~gone) else nf
             return c.model_copy(update={"null_fraction": nf, "nullable": c.nullable and nf > 0})
 
         # (under a minimum of 1, ``research``, the share is stored as it is, as released)
@@ -1710,14 +1954,18 @@ class Profiler:
                             else int(sum(1 for x, q in zip(labels, probs)
                                          if str(x) != OTHER and q > 0)))
                     # of the values by rank only for numbers and dates (ADR-0031)
-                    k = stored_distinct(rank_only_frame(full.select(c.name), [c], policy)
-                                        .get_column(c.name), policy, kept)
+                    k = stored_distinct(_ranked_frame(full.select(c.name), [c], policy,
+                                                      support_full)
+                                        .get_column(c.name), policy, kept, support_full)
                     if c.n_unique > CATEGORICAL_MAX_LEVELS:          # as coarse as before
                         k = _coarse_n_unique(k, policy)
                     c = c.model_copy(update={"n_unique": k})
                 fixed.append(c)
             columns = fixed
         cfg = self.config()
+        if scored:
+            columns = [c.model_copy(update={"min_value": None, "max_value": None})
+                       if c.name in scored else c for c in columns]
         manifest = Manifest(
             dataset=DatasetInfo(name=self.name, source_records=full.height,
                                 source_columns=full.width),
@@ -1789,6 +2037,9 @@ class Profiler:
             manifest.diagnostics["ratios"] = _json_safe(ratios_diag)
         if not_modelled:
             manifest.diagnostics["not_modelled"] = _json_safe(not_modelled)
+        if support_full.info is not None:
+            # (only when a unit is known: a fit that counts rows is what it was before)
+            manifest.diagnostics["privacy_unit"] = _json_safe(support_full.info.record(policy))
         if temporal_found is not None and temporal_found["suggested"]:
             # (written only when something is suggested: a table without one keeps the
             # fingerprint it had before ADR-0020, byte for byte)
@@ -1798,7 +2049,18 @@ class Profiler:
             from ectype.fingerprint.schema import ReservedSection
             from ectype.temporal.pipeline import fit_temporal_section
             opts = dict(self.temporal) if isinstance(self.temporal, Mapping) else {}
-            section = fit_temporal_section(df, columns, policy, self.seed, store, **opts)
+            if opts.get("model") == "fill":
+                opts.setdefault("effort", self.effort)      # (ADR-0030: the table model's)
+            # (ADR-0029: under a privacy unit the temporal section runs under the bounded
+            # policy, which also asks its statistics over entities for that many entities)
+            # The event section counts entities exactly when the confirmed entity is the
+            # unit in force, alone (ADR-0029); the other sections stay bounded.
+            ent_col = opts.get("entity_col")
+            info = support_full.info
+            exact = (policy if support_full.counts_units and info is not None
+                     and list(info.columns) == [ent_col] else None)
+            section = fit_temporal_section(df, columns, bounded, self.seed, store,
+                                           entity_policy=exact, **opts)
             if section is not None:
                 manifest.temporal = ReservedSection(**section)
 
@@ -1806,7 +2068,7 @@ class Profiler:
         quality_local: dict[str, Any] = {}
         if self.quality == "auto":
             quality_record = _quality(
-                source, columns, policy, df, manifest, seed=self.seed,
+                source, columns, bounded, df, manifest, seed=self.seed,
                 evidence={"suggestions": suggestions, "structure": structure_diag,
                           "functions": functions_diag, "copies": copies_diag,
                           "entities": entity_plan.diagnostics, "sums": sums_diag,
@@ -1841,6 +2103,10 @@ class Profiler:
             # object, never written to the file (Fingerprint.save writes diagnostics only)
             quality_local["stored"] = quality_record is not None
             fp._quality_local = _json_safe(quality_local)  # type: ignore[attr-defined]
+        if keep_fit_state:
+            vars(fp)["fit_state"] = {
+                "chain": getattr(joint, "fit_state", None) if modeled else None,
+                "sample": picked if budget.limited else None}
         step("done")
         return fp
 
@@ -1850,6 +2116,238 @@ def _quality_stored(policy: DisclosurePolicySpec) -> bool:
     whose minimum support is 1 (research). Under standard and strict the analysis is shown to
     whoever holds the data and not stored (ADR-0027, section 4)."""
     return int(policy.min_category_support) <= 1
+
+
+def _unit_schema(columns: list[ColumnSchema], frame: pl.DataFrame, raw: pl.DataFrame,
+                 support: Any, policy: DisclosurePolicySpec) -> list[ColumnSchema]:
+    """The schema's stored bounds and written forms under privacy units (ADR-0029): each
+    ``min_value`` / ``max_value`` is moved inward to the clip bound that the minimum of units
+    reach (computed on the column's values on the model's scale, ``frame``: after reference
+    keys became group sizes and numbers and dates were parsed), and the decimals per decade of
+    a number kept as text are learned under the bounded minimum. ``columns`` unchanged when
+    rows count."""
+    if not support.counts_units:
+        return columns
+    from ectype.io.values import STYLE_SEPARATOR, numeric_rule
+    from ectype.profiling.structural import NUMERIC_PATTERNS, written_form
+
+    out: list[ColumnSchema] = []
+    for c in columns:
+        upd: dict[str, Any] = {}
+        if c.name in frame.columns and (c.min_value is not None or c.max_value is not None):
+            try:
+                x = column_to_values(frame[c.name], c)
+            except Exception:  # noqa: BLE001 - a column without a numeric view keeps its bounds
+                x = None
+            if x is not None and np.isfinite(x).any() and support.unit_count(
+                    np.isfinite(x)) < support.minimum:
+                # (fewer units than the minimum hold a value: no bound is stored, not even a
+                # coarse one)
+                support.tally("clip_bounds", int(c.min_value is not None)
+                              + int(c.max_value is not None))
+                upd.update(min_value=None, max_value=None)
+            elif x is not None and np.isfinite(x).any():
+                ulo, uhi = support.clip_bounds(x)
+                if not (np.isfinite(ulo) and np.isfinite(uhi)):
+                    # (the units' ranges do not overlap enough for any bound, ADR-0029)
+                    out.append(c.model_copy(update={**upd, "min_value": None,
+                                                    "max_value": None}))
+                    continue
+                lo = c.min_value if c.min_value is None else max(float(c.min_value), ulo)
+                hi = c.max_value if c.max_value is None else min(float(c.max_value), uhi)
+                if lo is not None and hi is not None and lo > hi:
+                    lo = hi = min(max(ulo, float(cast(float, c.min_value))),
+                                  float(cast(float, c.max_value)))
+                upd.update(min_value=lo, max_value=hi)
+        pattern = c.pattern
+        rule = numeric_rule(pattern)
+        if (pattern and rule in NUMERIC_PATTERNS and STYLE_SEPARATOR in pattern
+                and c.name in raw.columns and c.name in frame.columns):
+            old_style, old_note = written_form(raw[c.name], frame[c.name], policy)
+            style, note = written_form(raw[c.name], frame[c.name], support.bounded_policy())
+            if style != old_style:
+                notes = [n for n in c.notes if n != old_note] + ([note] if note else [])
+                upd.update(pattern=rule + style, notes=notes)
+        out.append(c.model_copy(update=upd) if upd else c)
+    return out
+
+
+def _time_order(df: pl.DataFrame, columns: list[ColumnSchema], temporal: Any
+                ) -> np.ndarray | None:
+    """One number per row that sorts the rows in time, by the confirmed time column (NaN: no
+    time); ``None`` without one."""
+    name = temporal.get("time_col") if isinstance(temporal, Mapping) else None
+    if not name or name not in df.columns:
+        return None
+    from ectype.validation.metrics.univariate import is_numeric_like, numeric_values
+
+    schema = next((c for c in columns if c.name == name), None)
+    if schema is not None and is_numeric_like(schema):
+        return numeric_values(df[name], schema)
+    return df[name].rank("dense").cast(pl.Float64).fill_null(float("nan")).to_numpy()
+
+
+def _privacy_unit(df: pl.DataFrame, columns: list[ColumnSchema], policy: DisclosurePolicySpec,
+                  declared: list[str] | None, temporal: Any,
+                  suggested: Mapping[str, Any] | None) -> tuple[list[ColumnSchema], Any]:
+    """The support layer of a fit (ADR-0029): which columns are the privacy unit at the
+    policy's level, how they were found, and the unit codes of ``df``'s rows. A level that
+    counts rows has none. A declared unit column (or, at ``strict``, a suggested entity) that
+    is not an identifier or a reference key becomes a reference key (fresh keys and group
+    sizes; with ``temporal=`` the temporal section keeps it as its entity)."""
+    from ectype.fingerprint.levels import units_counted_by
+    from ectype.fingerprint.support import (
+        SOURCE_DECLARED,
+        SOURCE_PANEL,
+        SOURCE_REFERENCE,
+        SOURCE_SUGGESTED_EVENTS,
+        SOURCE_SUGGESTED_PANEL,
+        Support,
+        unit_support,
+    )
+
+    counted = units_counted_by(str(policy.profile))
+    if not counted:
+        return columns, Support.rows(policy)
+    names: list[str] = []
+    sources: list[str] = []
+    to_reference: list[str] = []
+    if declared and "declared" in counted:
+        missing = [n for n in declared if n not in df.columns]
+        if missing:
+            raise ProfilingError(f"privacy_unit names {', '.join(map(repr, missing))}, which "
+                                 f"the table does not have (columns: {', '.join(df.columns)})")
+        names += list(declared)
+        sources.append(SOURCE_DECLARED)
+        to_reference += list(declared)
+    if "reference" in counted:
+        refs = [c.name for c in columns if c.role == Role.REFERENCE and c.name not in names]
+        if refs:
+            names += refs
+            sources.append(SOURCE_REFERENCE)
+    entity = temporal.get("entity_col") if isinstance(temporal, Mapping) else None
+    if "temporal" in counted and entity and entity in df.columns:
+        if entity not in names:
+            names.append(str(entity))
+        sources.append(SOURCE_PANEL)
+    if "suggested" in counted and suggested and not temporal:
+        by_name = {c.name: c for c in columns}
+        for sug in suggested.get("suggested", []) or []:
+            e = sug.get("entity_col") if isinstance(sug, Mapping) else None
+            per = sug.get("rows_per_entity") or [] if isinstance(sug, Mapping) else []
+            median = float(per[1]) if len(per) > 1 else 0.0
+            if (e and e in df.columns and e not in names and median >= 2
+                    and _can_be_reference(df, by_name.get(e))):
+                names.append(str(e))
+                sources.append(SOURCE_SUGGESTED_PANEL if sug.get("shape") == "panel"
+                               else SOURCE_SUGGESTED_EVENTS)
+                to_reference.append(str(e))
+            break                                   # (the first suggestion only)
+    if not names:
+        return columns, Support.rows(policy)
+    support = unit_support(policy, df, names, ", ".join(sources))
+    if support.info is not None and not support.info.one_row_each and not temporal:
+        out: list[ColumnSchema] = []
+        for c in columns:
+            if c.name in to_reference and c.role not in (Role.IDENTIFIER, Role.REFERENCE):
+                if not _can_be_reference(df, c):
+                    s = df.get_column(c.name)
+                    raise ProfilingError(
+                        f"column {c.name!r} ({s.dtype}) cannot be the privacy unit: a unit "
+                        f"column is modelled as a reference key, which needs text or whole "
+                        f"numbers (cast it to strings first)")
+                how = "declared" if c.name in (declared or []) else "suggested entity"
+                c = c.model_copy(update={"role": Role.REFERENCE, "notes": [
+                    *c.notes, f"privacy unit ({how}): modelled as a reference key, so no "
+                              f"label of it is stored; fresh keys are generated (ADR-0029)"]})
+            out.append(c)
+        columns = out
+    return columns, support
+
+
+#: the name of the unit column of a fit given ``units=`` (never a column of the table)
+FILL_UNIT = "__fill_unit__"
+
+
+def _forced_units(policy: DisclosurePolicySpec, units: np.ndarray, n_rows: int) -> Any:
+    """The support of a fit given unit codes (``Profiler._fit(units=...)``, the panel fill of
+    ADR-0030): the units counted through the support layer at the policy's minimum. A policy
+    whose minima are 1 (``research``) counts rows (the layer's own rule)."""
+    from ectype.fingerprint.support import SOURCE_PANEL, unit_support
+
+    codes = np.asarray(units)
+    if codes.ndim != 1 or codes.shape[0] != n_rows:
+        raise ProfilingError(f"units= needs one code per row ({n_rows}), got shape "
+                             f"{codes.shape}")
+    return unit_support(policy, pl.DataFrame({FILL_UNIT: codes}), [FILL_UNIT], SOURCE_PANEL)
+
+
+def _can_be_reference(df: pl.DataFrame, col: ColumnSchema | None) -> bool:
+    """Whether a column can hold reference keys (text or whole numbers, not derived)."""
+    from ectype.profiling.reference import supports_reference
+
+    if col is None or col.role == Role.DERIVED:
+        return False
+    if col.role in (Role.IDENTIFIER, Role.REFERENCE):
+        return True
+    s = df.get_column(col.name)
+    nn = s.fill_nan(None).drop_nulls() if s.dtype.is_float() else s.drop_nulls()
+    integral = bool((nn == nn.round(0)).all()) if s.dtype.is_float() else True
+    return bool(supports_reference(s.dtype, integral))
+
+
+def _unit_messages(support: Any, policy: DisclosurePolicySpec,
+                   temporal_found: Mapping[str, Any] | None) -> list[str]:
+    """What a fit at a level that counts units writes to ``disclosure_diagnostics.warnings``
+    (ADR-0029): the unit in force, too few units, or a suggested entity the level does not
+    count. A level that counts rows writes nothing here (its fingerprint is what it was); what
+    it protects is said from the stored fields (``fingerprint.levels.level_lines``)."""
+    import warnings as _warnings
+
+    from ectype.fingerprint.levels import counts_units
+    from ectype.fingerprint.support import round_sig
+
+    m = int(policy.min_category_support)
+    if not counts_units(str(policy.profile)):
+        return []
+    info = support.info
+    out: list[str] = []
+    if info is not None:
+        cols = ", ".join(f"'{c}'" for c in info.columns)
+        if info.one_row_each:
+            return [f"privacy unit {cols} ({info.source}) has one row per value: support "
+                    f"counts rows (ADR-0029)"]
+        n_coarse = sum(info.coarsened.values())
+        withheld = (f"{n_coarse} statistics the row rule would have stored were withheld"
+                    if n_coarse >= m else f"fewer than {m} statistics the row rule would "
+                                          f"have stored were withheld")
+        out.append(f"support counts privacy units: {round_sig(info.units)} distinct values of "
+                   f"{cols} ({info.source}), a median of {round_sig(info.rows_per_unit)} rows "
+                   f"each; {withheld}; level 'standard' counts rows instead (ADR-0029)")
+        if m > 1 and info.units < m:
+            msg = (f"fewer privacy units ({cols}) than the minimum of {m}: no category, "
+                   f"discrete value, quantile grid, tree split or cell is stored; numeric "
+                   f"columns are coarse summaries and categories are pooled. If {cols} is not "
+                   f"what must be protected, level 'standard' counts rows (policy='standard')")
+            out.append(msg)
+            _warnings.warn(msg, UserWarning, stacklevel=3)
+        return out
+    if m <= 1 or not temporal_found or str(policy.profile) == "strict":
+        return out
+    for sug in temporal_found.get("suggested", []):
+        entity = sug.get("entity_col")
+        per = sug.get("rows_per_entity") or []
+        median = float(per[1]) if len(per) > 1 else 0.0
+        if not entity or median < 2:
+            continue
+        shape = "a panel" if sug.get("shape") == "panel" else "per-entity event sequences"
+        out.append(f"thresholds count rows for '{entity}': it looks like the entity of {shape} "
+                   f"(a median of {round_sig(median)} rows each), so one entity can reach "
+                   f"the minimum of {m} rows alone; to count it, confirm the suggestion, "
+                   f"declare privacy_unit='{entity}' (CLI --privacy-unit {entity}) or fit at "
+                   f"level 'strict' (ADR-0029)")
+        break
+    return out
 
 
 #: where the data quality record is written (ADR-0027, section 5): False writes it to the
@@ -1905,13 +2403,66 @@ def _confirmed_shape(df: pl.DataFrame, temporal: Any) -> dict[str, Any] | None:
                            "cadence": shape.cadence}]}
 
 
+def _conditioning(profiler: Profiler, given: list[str], columns: list[ColumnSchema]
+                  ) -> list[str]:
+    """The conditioning columns of :meth:`Profiler._fit`, checked: modelled feature columns
+    of the table, each named once, fitted with the chain copula and without a temporal
+    section."""
+    if not given:
+        return []
+    if profiler.joint != "chain_copula":
+        raise ProfilingError(f"conditioning columns are given and the other columns drawn "
+                             f"given them, which only joint='chain_copula' does (this fit "
+                             f"has joint={profiler.joint!r})")
+    if profiler.temporal:
+        raise ProfilingError("conditioning columns and a temporal section do not go together")
+    if len(set(given)) != len(given):
+        raise ProfilingError(f"a conditioning column is named more than once: {given}")
+    by_name = {c.name: c for c in columns}
+    for name in given:
+        col = by_name.get(name)
+        if col is None:
+            raise ProfilingError(f"conditioning column {name!r} is not a column of the table")
+        if col.role != Role.FEATURE or col.logical_type not in MODELED_TYPES \
+                or name in profiler.derived:
+            raise ProfilingError(f"conditioning column {name!r} is not modelled as a feature "
+                                 f"(role {col.role.value}, type {col.logical_type.value})")
+    return given
+
+
+def _given_latent(given: list[str], latent: list[str]) -> list[str]:
+    """The latent columns of the conditioning columns and of their missingness indicators,
+    in latent order; a conditioning column without a latent column of its own is refused."""
+    from ectype.models.encoding import MISSING_PREFIX
+    lost = [c for c in given if c not in latent]
+    if lost:
+        raise ProfilingError(f"conditioning columns that are not modelled as latent columns "
+                             f"of the joint model: {lost}")
+    want = set(given)
+    return [c for c in latent if c in want
+            or (c.startswith(MISSING_PREFIX) and c[len(MISSING_PREFIX):] in want)]
+
+
+def _check_prefix(joint: Any, names: list[str]) -> None:
+    """The conditioning columns are exactly the first columns of the chain order."""
+    try:
+        joint.prefix_of(names)
+    except ValueError as e:
+        raise ProfilingError(f"the conditioning columns do not lead the chain order: {e}"
+                             ) from None
+
+
 def merged_values_note(values: pl.Series, column: ColumnSchema, model: Any,
-                       policy: DisclosurePolicySpec) -> str | None:
+                       policy: DisclosurePolicySpec, units: Any = None) -> str | None:
     """The column note when the minimum-support rule merged rare values (ADR-0026, item 9b):
     a categorical whose rare labels were pooled into ``__other__``, or a whole-number column
     modelled as a finite support whose rare values were merged into the nearest kept value.
     Says how many distinct values were merged and how many rows they hold (``"fewer than
     m"`` below the policy's support), never which values, and the option that keeps them."""
+    def few_units(gone: np.ndarray) -> bool:
+        # (rows of fewer privacy units than the minimum get no note, ADR-0029)
+        return units is not None and units.counts_units and units.few(gone)
+
     m = int(policy.min_category_support)
     keep = 'Profiler(policy="research") (CLI --policy research) keeps every value'
     if column.logical_type in (LogicalType.CATEGORICAL, LogicalType.BOOLEAN):
@@ -1921,6 +2472,9 @@ def merged_values_note(values: pl.Series, column: ColumnSchema, model: Any,
         kept = {str(x) for x in getattr(model, "labels", [])}
         lab = values.drop_nulls().cast(pl.String)
         rows = int((~lab.is_in(sorted(kept))).sum())
+        if few_units((values.is_not_null() & ~values.cast(pl.String).is_in(sorted(kept)))
+                     .fill_null(False).to_numpy()):
+            return None
         # the counts in words are stored counts (ADR-0031): a pool below the minimum is not
         # stored (its rows are counted in the kept labels), so it gets no note either
         if rows < count_minimum(policy) or OTHER not in kept:
@@ -1932,12 +2486,14 @@ def merged_values_note(values: pl.Series, column: ColumnSchema, model: Any,
                 f"{keep}")
     if getattr(model, "kind", None) != "discrete_empirical" or not column.integer_valued:
         return None
-    x = column_to_values(values, column)
-    x = x[~np.isnan(x)]
+    cells = column_to_values(values, column)
+    x = cells[~np.isnan(cells)]
     support = np.asarray(getattr(model, "values", []), dtype=np.float64)
     if x.size == 0 or support.size == 0:
         return None
     gone = ~np.isin(x, support)
+    if few_units(~np.isnan(cells) & ~np.isin(cells, support)):
+        return None
     vals, counts = np.unique(x[gone], return_counts=True)
     if not vals.size:
         return None

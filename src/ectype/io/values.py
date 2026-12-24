@@ -250,7 +250,8 @@ def column_to_values(s: pl.Series, col: ColumnSchema,
         s = parse_numeric_strings(s, col.pattern)
     if s.dtype == pl.Boolean:
         s = s.cast(pl.Int8)
-    return s.cast(pl.Float64, strict=False).fill_null(np.nan).to_numpy().astype(np.float64)
+    # (a Float64 null is NaN in ``to_numpy``: the values of ``.fill_null(np.nan)``)
+    return s.cast(pl.Float64, strict=False).to_numpy().astype(np.float64)
 
 
 _DT_RE = re.compile(r"time_unit='(\w+)'(?:, time_zone=(?:'([^']*)'|None))?")
@@ -393,7 +394,8 @@ def values_to_column(v: np.ndarray, col: ColumnSchema,
         bounds = _int_bounds(target)
         if bounds is not None:
             vals = np.clip(vals, *bounds)
-    s = pl.Series(name, np.where(null, np.nan, vals)).fill_nan(None)
+    # (NaN to null in the constructor: the values of ``.fill_nan(None)``, without a query)
+    s = pl.Series(name, np.where(null, np.nan, vals), nan_to_null=True)
     return s.cast(target, strict=False)
 
 

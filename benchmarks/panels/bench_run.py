@@ -38,17 +38,38 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "benchmarks" / "compete"))
 
 import bench_measures as M  # noqa: E402
+import bench_measures_v2 as V2  # noqa: E402
 from bench_tables import TABLES, BenchTable, pool, split  # noqa: E402
 
 SEEDS = (0, 1, 2)
 METHODS = ("table", "panel", "suggestion")
+#: the grid-then-fill model (ADR-0030) as two methods, run only when named with ``--methods``
+#: (``PROTOCOL-v2-ADDENDUM-FILL.md``): ``fill`` (F2rb, the default fill) and ``fill_nolag``
+#: (F1rb, the same without the lag: the public temporal option ``"lag": False``)
+FILL_METHODS = {"fill": {}, "fill_nolag": {"lag": False}}
 PROTOCOL = HERE / "PROTOCOL.md"
 #: the files whose hashes every result line records
-HASHED = ("PROTOCOL.md", "bench_tables.py", "bench_measures.py", "bench_run.py")
+HASHED = ("PROTOCOL.md", "PROTOCOL-v2.md", "bench_tables.py", "bench_measures.py",
+          "bench_run.py", "bench_measures_v2.py", "PROTOCOL-v2-ADDENDUM-FILL.md")
 
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def engine_identity(source: str) -> dict[str, str]:
+    """The imported engine: the content hash of its source files (``harness.common.
+    ectype_src_hash``, as the head-to-head harness records it), the folder it was imported
+    from (relative to the repository when inside it) and the source the run was told
+    (``--engine-source``, for example a tag), so that a line names its engine beyond the
+    version string."""
+    from harness.common import ectype_src_hash
+
+    import ectype
+
+    path = Path(ectype.__file__).resolve().parent
+    rel = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else path.as_posix()
+    return {"engine_src_hash": ectype_src_hash(), "engine_path": rel, "engine_source": source}
 
 
 def _clean(x: Any) -> Any:
@@ -91,6 +112,18 @@ def fit_generate(method: str, train: pl.DataFrame, tb: BenchTable, seed: int,
         g0 = time.perf_counter()
         syn = generate_temporal(fp, mode="resample", count_policy="natural", seed=seed)
         gen_s = time.perf_counter() - g0
+    elif method in FILL_METHODS:
+        # the panel method's call with the model and the table's attributes named (the
+        # addendum, section 1.1), every other option the default
+        fp = ectype.Profiler(seed=seed, temporal={
+            "time_col": "period", "entity_col": "entity",
+            "value_cols": list(tb.measures), "attributes": list(tb.attributes),
+            "model": "fill",
+            **FILL_METHODS[method]}).fit(train)
+        fit_s = time.perf_counter() - t0
+        g0 = time.perf_counter()
+        syn = generate_temporal(fp, mode="resample", count_policy="natural", seed=seed)
+        gen_s = time.perf_counter() - g0
     else:
         sugg = list(getattr(table_fp, "temporal_suggestions", []) or [])
         if not sugg:
@@ -126,6 +159,17 @@ def fit_generate(method: str, train: pl.DataFrame, tb: BenchTable, seed: int,
 # -------------------------------------------------------------------------------- measures
 
 
+def add_v2(out: dict[str, Any], compute: Any) -> dict[str, Any]:
+    """The measures protocol version 2 adds (``bench_measures_v2``), computed after every
+    version-1 measure of the line and stored under ``v2``. An error is recorded under
+    ``v2_error`` and changes nothing else in the line."""
+    try:
+        out["v2"] = compute()
+    except Exception as exc:  # noqa: BLE001 - a version-2 error must not fail the method
+        out["v2_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+    return out
+
+
 def _panel_cols(tb: BenchTable) -> list[str]:
     return ["period", *tb.measures]
 
@@ -155,8 +199,15 @@ def reference(train: pl.DataFrame, hold: pl.DataFrame, tb: BenchTable, cal: pl.S
         "rules": M.rule_violations(hold, tb.rules),
         "domain": M.domain(train, hold, tb.measures),
     }
+    v2: dict[str, Any] = {}
+
+    def _v2() -> dict[str, Any]:
+        v2.update(V2.reference_v2(dt_, dh, tb.measures, cal.len()))
+        return v2["out"]
+
+    add_v2(out, _v2)
     return {"out": out, "scales": sc, "train_prep": dt_, "train_stats": st,
-            "n_windows": out["window"]["n"]}
+            "n_windows": out["window"]["n"], "v2": v2 or None}
 
 
 def measure(train: pl.DataFrame, hold: pl.DataFrame, syn: pl.DataFrame, tb: BenchTable,
@@ -207,6 +258,8 @@ def measure(train: pl.DataFrame, hold: pl.DataFrame, syn: pl.DataFrame, tb: Benc
         def ef(df: pl.DataFrame) -> pl.DataFrame:
             return entity_features(df.drop_nulls("period"), "entity", "period", feat)
         out["entity_mia"] = M.entity_membership(ef(train), ef(hold), ef(syn), seed)
+    if ref.get("v2"):
+        add_v2(out, lambda: V2.measure_v2(ref["v2"], ds, present))
     return out
 
 
@@ -228,6 +281,7 @@ def run(args: argparse.Namespace) -> None:
     for seed in seeds:
         train, hold = split(full, seed)
         base = {"table": tb.name, "seed": seed, "engine": ectype.__version__,
+                **engine_identity(args.engine_source),
                 "label": args.label, "hashes": hashes,
                 "train": [train.height, train["entity"].n_unique()],
                 "holdout": [hold.height, hold["entity"].n_unique()],
@@ -304,6 +358,8 @@ def main() -> None:
     r.add_argument("--seeds", default=",".join(map(str, SEEDS)))
     r.add_argument("--methods", default=",".join(METHODS))
     r.add_argument("--label", default="0.2.0")
+    r.add_argument("--engine-source", default="",
+                   help="where the imported engine's source comes from (a tag or commit)")
     r.add_argument("--pool", default=None,
                    help="a pool file in place of the prepared one (development checks only)")
     args = ap.parse_args()

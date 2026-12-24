@@ -93,7 +93,8 @@ the column it computes (:func:`note`) and to the diagnostics of the feature
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
@@ -159,6 +160,17 @@ TIERS = ("exact", "stray", "isolated", "systematic", "too_many")
 #: fewer exceptions than this are none, so a relationship that only they break is exact and
 #: nothing stored counts them. 1 outside a fit and under ``research``.
 MINIMUM: ContextVar[int] = ContextVar("ectype_tolerance_minimum", default=1)
+
+
+@contextmanager
+def fit_minimum(m: int) -> Iterator[None]:
+    """:data:`MINIMUM` set to ``m`` for a block: a fit, or the component fits of a panel fill
+    (which do not go through ``Profiler.fit``)."""
+    token = MINIMUM.set(int(m))
+    try:
+        yield
+    finally:
+        MINIMUM.reset(token)
 
 
 def _stray_share_limit(rows: int) -> int:

@@ -154,6 +154,7 @@ def fit_temporal_section(df: pl.DataFrame, columns: list[ColumnSchema],
                          policy: DisclosurePolicySpec, seed: int, store: ArrayStore, *,
                          time_col: str | None = None, entity_col: str | None = None,
                          value_cols: list[str] | None = None,
+                         entity_policy: DisclosurePolicySpec | None = None,
                          **model_kwargs: Any) -> dict[str, Any] | None:
     """Detect the temporal shape and fit the matching model.
 
@@ -161,7 +162,9 @@ def fit_temporal_section(df: pl.DataFrame, columns: list[ColumnSchema],
     cross-sectional data.
     """
     from ectype.temporal import detect_temporal_shape, fit_temporal
+    from ectype.temporal._counting import ENTITIES, counted_over_entities, counting
 
+    fill = _panel_model_option(model_kwargs)
     det = df
     if (time_col is not None and entity_col is None and time_col in df.columns
             and count_minimum(policy) > 1):
@@ -176,7 +179,7 @@ def fit_temporal_section(df: pl.DataFrame, columns: list[ColumnSchema],
     if shape.shape == "cross_sectional" or shape.time_col is None:
         return None
     by_name = {c.name: c for c in columns}
-    if value_cols is None:
+    if value_cols is None and not fill:             # (the fill has a default of its own)
         if shape.shape == "events":
             value_cols = [c.name for c in columns
                           if c.role == Role.FEATURE and c.name not in
@@ -193,13 +196,31 @@ def fit_temporal_section(df: pl.DataFrame, columns: list[ColumnSchema],
                 # regressors are degenerate and no entity could be fitted (ADR-0020).
                 constant = _constant_within(df, shape.entity_col, value_cols, policy)
                 value_cols = [c for c in value_cols if c not in constant]
+    if fill:
+        if shape.shape != "panel" or shape.entity_col is None:
+            raise ProfilingError(f"model='fill' fits a panel (an entity and a time column); "
+                                 f"the table is a {shape.shape!r}")
+        return _fit_fill_section(df, columns, by_name, shape, value_cols, policy, seed, store,
+                                 entity_policy, model_kwargs)
+    assert value_cols is not None
     if shape.shape in ("series", "panel") and not value_cols:
         raise ProfilingError(f"temporal shape {shape.shape!r} detected but no numeric value "
                              f"columns to model; pass value_cols=")
     if shape.shape == "panel":
         # whole-number-ness and stored ranges come from the fingerprint's schema (ADR-0026)
         model_kwargs.setdefault("schemas", {c: by_name[c] for c in value_cols if c in by_name})
-    model = fit_temporal(df, shape, value_cols, policy, seed, **model_kwargs)
+    model_policy = policy
+    if shape.shape == "events" and entity_policy is not None and shape.entity_col is not None:
+        # (ADR-0029) the entity is the privacy unit: the event model counts entities at the
+        # level's own minimum; its calendar shrinkage, a prior, keeps the bounded policy
+        model_policy = entity_policy
+        model_kwargs.update(count_entities=True, calendar_policy=policy)
+    elif shape.shape == "panel" and entity_policy is not None:
+        # (likewise for the panel model: ADR-0031's guards over entities, at the level's own
+        # minimum, in place of the row guards at a multiple of it)
+        model_policy = entity_policy
+    with counting(ENTITIES if model_policy is entity_policy else counted_over_entities()):
+        model = fit_temporal(df, shape, value_cols, model_policy, seed, **model_kwargs)
     section = dict(model.to_section(store))
     section["enabled"] = True
     confidence = float(getattr(shape, "confidence", 1.0))
@@ -228,17 +249,86 @@ def fit_temporal_section(df: pl.DataFrame, columns: list[ColumnSchema],
     if isinstance(model, PanelModel) and model.fit_frame is not None:
         from ectype.validation.panel import panel_targets, season_targets
 
-        section["panel_targets"] = panel_targets(model, by_name, policy, seed)
-        section["season_targets"] = season_targets(model, policy)
+        with counting(ENTITIES if model_policy is entity_policy else counted_over_entities()):
+            section["panel_targets"] = panel_targets(model, by_name, model_policy, seed)
+            section["season_targets"] = season_targets(model, model_policy)
         from ectype.temporal.panel import describe_panel
 
         # what the fit found, in words, for the profile output and the report
-        section["description"] = describe_panel(section, policy.profile)
+        section["description"] = describe_panel(section, policy)
     return _json_safe(section)
+
+
+#: the panel models a ``temporal=`` option may name (``"model"``): the 0.2 panel model
+#: (``"ar"``, the default) and the fill of ADR-0030 (``"fill"``)
+PANEL_MODELS = ("ar", "fill")
+
+
+def _panel_model_option(model_kwargs: dict[str, Any]) -> bool:
+    """Whether ``temporal={..., "model": ...}`` asks for the fill; pops the option and the
+    fill's own keywords (``lag``, ``attributes``, ``effort``) from ``model_kwargs``."""
+    name = model_kwargs.pop("model", None)
+    if name is None or name == "ar":
+        for k in ("lag", "attributes"):
+            if k in model_kwargs:
+                raise ProfilingError(f"temporal option {k!r} belongs to model='fill'")
+        model_kwargs.pop("effort", None)
+        return False
+    if name != "fill":
+        raise ProfilingError(f"unknown panel model {name!r}; expected one of "
+                             f"{list(PANEL_MODELS)}")
+    return True
+
+
+def _fit_fill_section(df: pl.DataFrame, columns: list[ColumnSchema],
+                      by_name: dict[str, ColumnSchema], shape: Any,
+                      value_cols: list[str] | None, policy: DisclosurePolicySpec, seed: int,
+                      store: ArrayStore, entity_policy: DisclosurePolicySpec | None,
+                      kwargs: dict[str, Any]) -> dict[str, Any]:
+    """A panel section of format 3 (``temporal/fill.py``). Default value columns: every
+    feature column (and pseudonymised one) except the entity and the time; the columns
+    constant within each entity become attributes. Counted in entities (ADR-0029's support
+    layer) at the level's own minimum when the entity is the fit's privacy unit, else under
+    the policy the other temporal sections use."""
+    from ectype.temporal.fill import FillModel, describe_fill
+
+    if value_cols is None:
+        value_cols = [c.name for c in columns
+                      if c.role in (Role.FEATURE, Role.PSEUDONYM)
+                      and c.name not in (shape.time_col, shape.entity_col)
+                      and c.logical_type in (*_NUMERIC, LogicalType.CATEGORICAL,
+                                             LogicalType.BOOLEAN)]
+    attributes = [str(a) for a in kwargs.pop("attributes", None) or []]
+    lag = bool(kwargs.pop("lag", True))
+    effort = str(kwargs.pop("effort", "balanced"))
+    relative = bool(kwargs.pop("relative", True))
+    if kwargs:
+        raise ProfilingError(f"unknown option(s) for model='fill': {sorted(kwargs)}")
+    model = FillModel().fit(df, shape.time_col, shape.entity_col, list(value_cols),
+                            entity_policy or policy, seed, attributes=attributes,
+                            schemas={c: by_name[c] for c in [*value_cols, *attributes]
+                                     if c in by_name},
+                            lag=lag, relative=relative, effort=effort)
+    section = dict(model.to_section(store))
+    section["shape"] = {
+        "shape": shape.shape, "time_col": shape.time_col, "entity_col": shape.entity_col,
+        "cadence": getattr(shape, "cadence", None),
+        "confidence": float(getattr(shape, "confidence", 1.0))}
+    numeric = [c for c in model.row_cols if c in by_name
+               and by_name[c].logical_type in _NUMERIC]
+    section["targets"] = _temporal_targets(df, shape, numeric, by_name, policy, seed)
+    from ectype.validation.panel import fill_panel_targets
+
+    # (ADR-0030 section 6, plan step 5: counted in entities as the fill counts them)
+    section["panel_targets"] = fill_panel_targets(df, model, by_name, entity_policy or policy,
+                                                  seed)
+    section["description"] = describe_fill(section, policy.profile)
+    return cast(dict[str, Any], _json_safe(section))
 
 
 def _model_from_fp(fp: Fingerprint) -> Any:
     from ectype.temporal import temporal_model_from_section
+    from ectype.temporal.fill import FillModel
     from ectype.temporal.panel import PanelModel
 
     sec = fp.manifest.temporal
@@ -246,6 +336,12 @@ def _model_from_fp(fp: Fingerprint) -> Any:
         raise FingerprintError("this fingerprint has no temporal model; fit with "
                                "Profiler(temporal='auto') on time-ordered data")
     model = temporal_model_from_section(sec.model_dump(mode="json"), fp.arrays)
+    if isinstance(model, FillModel):
+        from ectype.temporal.fill import fill_ranges
+
+        model.policy = fp.manifest.disclosure_policy
+        model.ranges = fill_ranges({c.name: c for c in fp.manifest.columns},
+                                   model.numeric_row_columns())
     if isinstance(model, PanelModel):
         model.apply_schemas({c.name: c for c in fp.manifest.columns})
     return model
@@ -261,10 +357,11 @@ def default_request(model: Any, request_kwargs: dict[str, Any]) -> TemporalReque
     source's shape (ADR-0026): ``mode="resample"`` over the fitted window, as many entities as
     the source (unless ``n_entities`` is given) and, unless ``count_policy`` is given,
     lifetimes drawn like the source's (``"natural"``). Anything else is taken as stated."""
+    from ectype.temporal.fill import FillModel
     from ectype.temporal.panel import PanelModel
 
     kw = dict(request_kwargs)
-    if isinstance(model, PanelModel) and not any(kw.get(k) is not None
+    if isinstance(model, (PanelModel, FillModel)) and not any(kw.get(k) is not None
                                                  for k in _SHAPE_FIELDS):
         kw["mode"] = "resample"
         if kw.get("count_policy") is None:
@@ -340,9 +437,10 @@ def generate_temporal(fp: Fingerprint, request: TemporalRequest | dict[str, Any]
         request = TemporalRequest(**request)
     s = fp.manifest.generation.default_seed if seed is None else int(seed)
     out = model.generate(request, s)
+    from ectype.temporal.fill import FillModel
     from ectype.temporal.panel import PanelModel
 
-    if isinstance(model, PanelModel):
+    if isinstance(model, (PanelModel, FillModel)):
         out, counts = enforce_rules(fp, out)
         model.last_generation["rules"] = counts
     return cast(pl.DataFrame, out)

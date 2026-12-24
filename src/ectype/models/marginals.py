@@ -44,6 +44,7 @@ from ectype.fingerprint.disclosure import (
     support_clip_levels,
 )
 from ectype.fingerprint.schema import ColumnSchema, DisclosurePolicySpec, ModelSpec
+from ectype.fingerprint.support import Support
 from ectype.models.base import MARGINALS, MarginalModel
 from ectype.types import LogicalType
 
@@ -105,7 +106,19 @@ def _from_opt(x: Any, default: float) -> float:
     return default if x is None else float(x)
 
 
-def _shift_grid(x: np.ndarray, policy: DisclosurePolicySpec) -> list[float]:
+def _by_units(support: Support | None) -> bool:
+    """Whether ``support`` counts privacy units (ADR-0029)."""
+    return support is not None and support.counts_units
+
+
+def _ranked(a: np.ndarray, pol: DisclosurePolicySpec, support: Support | None) -> np.ndarray:
+    """``rank_only(a)``, in privacy units where ``support`` (aligned with ``a``) counts them."""
+    return (support.rank_only(a) if support is not None and support.counts_units
+            else rank_only(a, pol))
+
+
+def _shift_grid(x: np.ndarray, policy: DisclosurePolicySpec,
+                support: Support | None = None) -> list[float]:
     """Candidate location shifts for 3-parameter families.
 
     The grid is anchored at the policy clip quantile (never at the exact data minimum, which a
@@ -114,7 +127,8 @@ def _shift_grid(x: np.ndarray, policy: DisclosurePolicySpec) -> list[float]:
     (with an exact zero in the data no valid shift exists and the family is not used).
     """
     lo = float(x.min())
-    ref = float(clip_bounds(x, policy)[0])
+    ref = float((support.clip_bounds(x) if support is not None
+                 else clip_bounds(x, policy))[0])
     s = float(x.std()) or max(abs(ref), 1.0)
     grid = [ref - s * f for f in (0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0)]
     if lo >= 0.0:
@@ -157,7 +171,7 @@ BOUND_VERDICT: ContextVar[tuple[bool, bool] | None] = ContextVar("ectype_bound_v
 
 
 def bound_holds(a: np.ndarray, column: ColumnSchema, *, upper: bool,
-                policy: DisclosurePolicySpec | None) -> bool:
+                policy: DisclosurePolicySpec | None, support: Support | None = None) -> bool:
     """Whether a column's stored bound (``max_value`` if ``upper``, else ``min_value``) is a
     hard edge of the values ``a``: fewer rows than the policy's count minimum beyond it, and at
     least the minimum holding the bound itself (a heap at the edge, such as ages capped at 90).
@@ -166,7 +180,8 @@ def bound_holds(a: np.ndarray, column: ColumnSchema, *, upper: bool,
     (ADR-0031). A bound the user declared (``overridden``) needs no heap. The bound is read in
     the column's precision: a ``Float32`` column's values at 1.1 are 1.10000002 as float64.
     Without a policy, and under a minimum of 1, a bound is hard when no row lies beyond it, as
-    before."""
+    before. With a ``support`` aligned with ``a`` that counts privacy units, rows of fewer
+    units than the minimum are none on either side of the question (ADR-0029)."""
     told = BOUND_VERDICT.get()
     if told is not None:
         return told[1] if upper else told[0]
@@ -181,6 +196,8 @@ def bound_holds(a: np.ndarray, column: ColumnSchema, *, upper: bool,
     if column.physical_dtype == "Float32":
         bound = float(np.float32(bound))
     beyond = a > bound if upper else a < bound
+    if support is not None and support.counts_units:
+        return support.few(beyond) and (declared or not support.few(a == bound))
     if declared:
         return holds_on_all_but_few(beyond, policy)   # the user's bound: no heap needed
     return holds_on_all_but_few(beyond, policy) and int(np.count_nonzero(a == bound)) >= m
@@ -354,11 +371,11 @@ class LognormalMarginal(_Parametric):
         return mu, sd, ll
 
     @classmethod
-    def fit(cls, x, *, column=None, policy=None, rng=None) -> LognormalMarginal:
+    def fit(cls, x, *, column=None, policy=None, rng=None, support=None) -> LognormalMarginal:
         pol = resolve_policy(policy)
         a = _clean(x)
         best = None
-        for shift in _shift_grid(a, pol):
+        for shift in _shift_grid(a, pol, support):
             shift = _c(shift, pol)
             if not np.all(a > shift):
                 continue
@@ -399,11 +416,11 @@ class GammaMarginal(_Parametric):
     scale: float
 
     @classmethod
-    def fit(cls, x, *, column=None, policy=None, rng=None) -> GammaMarginal:
+    def fit(cls, x, *, column=None, policy=None, rng=None, support=None) -> GammaMarginal:
         pol = resolve_policy(policy)
         d = _clean(x)
         best = None
-        for loc in _shift_grid(d, pol):
+        for loc in _shift_grid(d, pol, support):
             loc = _c(loc, pol)
             y = d - loc
             if not np.all(y > 0):
@@ -551,12 +568,13 @@ class UniformMarginal(_Parametric):
     hi: float
 
     @classmethod
-    def fit(cls, x, *, column=None, policy=None, rng=None) -> UniformMarginal:
+    def fit(cls, x, *, column=None, policy=None, rng=None, support=None) -> UniformMarginal:
         pol = resolve_policy(policy)
         d = _clean(x)
         # (the levels and the pad from the stored count of the filled rows; ADR-0031)
         counted = counted_rows(d.size, pol)
-        plo, phi = support_clip_levels(counted, pol)
+        plo, phi = (support.clip_levels(d, rows=counted) if support is not None
+                    else support_clip_levels(counted, pol))
         qlo, qhi = np.quantile(d, [plo, phi])
         # extrapolate the support from the policy clip quantiles (no exact extremes stored)
         width = max(float(qhi - qlo) / (phi - plo), 1e-12)
@@ -606,6 +624,74 @@ def _datetime_tail_pads(levels: np.ndarray, q: np.ndarray) -> tuple[float, float
     return lo_pad, hi_pad
 
 
+#: a power tail is fitted to the rows beyond the outer quantile, but to no fewer than this many
+#: times the policy's minimum (a minimum below ``TAIL_FIT_MINIMUM`` counts as that), and never to
+#: more than this share of the rows
+TAIL_FIT_SUPPORTS = 10
+TAIL_FIT_MINIMUM = 10
+TAIL_FIT_SHARE = 0.02
+#: twice the gain in log-likelihood over an exponential tail from which a power tail is kept
+TAIL_FIT_GAIN = 12.0
+#: smallest and largest shape kept (a shape of 1 has no mean, one near 0 is the exponential)
+TAIL_SHAPE_RANGE = (0.1, 0.8)
+
+
+def _power_tail(a: np.ndarray, edge: float, tail: float, pol: DisclosurePolicySpec
+                ) -> tuple[float, float]:
+    """``(scale, shape)`` of a generalised Pareto tail beyond ``edge``, the outer stored
+    quantile, which leaves the share ``tail`` of the rows ``a`` beyond it; ``(0, 0)`` keeps the
+    exponential tail. The ``min_category_support`` largest rows enter by their number only
+    (censored at the smallest of them), so how far they lie decides nothing (ADR-0031)."""
+    m, n = max(int(pol.min_category_support), 1), int(a.size)
+    k = max(round(tail * n), TAIL_FIT_SUPPORTS * max(m, TAIL_FIT_MINIMUM))
+    if k > TAIL_FIT_SHARE * n:
+        return 0.0, 0.0
+    top = np.sort(np.partition(a, n - k - 1)[n - k - 1:])
+    start, far = float(top[0]), float(top[-m])
+    d = top[1:-m] - start
+    c, r = far - start, int(d.size)
+    if not (c > 0 and math.isfinite(c)) or np.unique(d).size < TAIL_FIT_SUPPORTS:
+        return 0.0, 0.0
+    d = d / c                                     # in units of the censoring point
+
+    def fitted(log_theta: float) -> tuple[float, float]:
+        """(log-likelihood, shape) at ``theta = shape / scale``, the shape at its best."""
+        theta = math.exp(log_theta)
+        inner = float(np.log1p(theta * d).sum())
+        shape = (inner + m * math.log1p(theta)) / r
+        return -r * math.log(shape / theta) - inner - r, shape
+
+    flat = -r * math.log((float(d.sum()) + m) / r) - r
+    grid = np.linspace(-7.0, 9.0, 65)
+    best = int(np.argmax([fitted(float(t))[0] for t in grid]))
+    lo, hi = float(grid[max(best - 1, 0)]), float(grid[min(best + 1, grid.size - 1)])
+    for _ in range(40):
+        t1, t2 = lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0
+        if fitted(t1)[0] < fitted(t2)[0]:
+            lo = t1
+        else:
+            hi = t2
+    theta = 0.5 * (lo + hi)
+    gain, shape = fitted(theta)
+    if 2.0 * (gain - flat) < TAIL_FIT_GAIN or shape < TAIL_SHAPE_RANGE[0]:
+        return 0.0, 0.0
+    shape = min(shape, TAIL_SHAPE_RANGE[1])
+    # beyond a point further out the tail has the same shape and a scale that grew with it
+    return shape * (c / math.exp(theta) + max(edge - start, 0.0)), shape
+
+
+def _tail_reach(d: np.ndarray, scale: float, shape: float) -> np.ndarray:
+    """``-log`` of the share of a tail that lies further than ``d`` beyond its start."""
+    if shape > 0:
+        return np.log1p(shape * np.maximum(d, 0.0) / scale) / shape
+    return np.maximum(d / scale, 0.0)
+
+
+def _tail_distance(e: np.ndarray, scale: float, shape: float) -> np.ndarray:
+    """The inverse of ``_tail_reach``."""
+    return scale * np.expm1(shape * e) / shape if shape > 0 else scale * e
+
+
 @MARGINALS.register()
 class EmpiricalMarginal(MarginalModel):
     """Quantile grid at ``disclosure.quantile_levels`` with linear interpolation inside and
@@ -615,44 +701,59 @@ class EmpiricalMarginal(MarginalModel):
     ``c = e^{(L-q0)/b}`` for a known lower bound ``L`` (``c = 0`` if unbounded). The scale ``b``
     is fitted from the clip quantile and the adjacent spacing: ``b = (q1-q0)/log(p1/p0)``.
     The upper tail mirrors this.
+
+    With a shape ``s > 0`` a tail is a power (generalised Pareto) tail: ``(x-q0)/b`` above is
+    replaced by ``log(1 + s (x-q0)/b) / s``. It is fitted where the rows beyond the clip level
+    clearly fall off more slowly than an exponential (``_power_tail``).
     """
 
     kind = "empirical"
 
     def __init__(self, levels: np.ndarray, quantiles: np.ndarray, lower_scale: float = 0.0,
                  upper_scale: float = 0.0, lower_bound: float = -math.inf,
-                 upper_bound: float = math.inf) -> None:
+                 upper_bound: float = math.inf, lower_shape: float = 0.0,
+                 upper_shape: float = 0.0) -> None:
         self.levels = np.asarray(levels, dtype=np.float64)
         self.quantiles = np.maximum.accumulate(np.asarray(quantiles, dtype=np.float64))
         if self.levels.size < 2 or self.levels.size != self.quantiles.size:
             raise ValueError("empirical: need >= 2 levels and matching quantiles")
         self.lower_scale = float(lower_scale)
         self.upper_scale = float(upper_scale)
+        self.lower_shape = float(lower_shape)
+        self.upper_shape = float(upper_shape)
         self.lower_bound = float(min(lower_bound, self.quantiles[0]))
         self.upper_bound = float(max(upper_bound, self.quantiles[-1]))
 
     # -- fitting -----------------------------------------------------------------------------
     @classmethod
-    def fit(cls, x, *, column=None, policy=None, rng=None) -> MarginalModel:
-        """Fit the grid; on a column with too few rows for a safe grid
+    def fit(cls, x, *, column=None, policy=None, rng=None, support=None) -> MarginalModel:
+        """Fit the grid; on a column with too few rows (or privacy units) for a safe grid
         (``disclosure.needs_coarse_summary``) return a ``SummaryMarginal`` instead."""
         pol = resolve_policy(policy)
         a = _clean(x)
-        if needs_coarse_summary(counted_rows(a.size, pol), pol):
-            return SummaryMarginal.fit(a, column=column, policy=pol, rng=rng)
-        return cls._fit_grid(a, column, pol)
+        counted = counted_rows(a.size, pol)
+        if (support.needs_coarse_summary(a, rows=counted) if support is not None
+                else needs_coarse_summary(counted, pol)):
+            return SummaryMarginal.fit(a, column=column, policy=pol, rng=rng, support=support)
+        return cls._fit_grid(a, column, pol, support=support)
 
     @classmethod
     def _fit_grid(cls, a: np.ndarray, column: ColumnSchema | None, pol: DisclosurePolicySpec,
                   *, quantiles: Callable[[np.ndarray], np.ndarray] | None = None,
                   pad: float = 0.0, floor: float = -math.inf,
-                  cap: float = math.inf) -> EmpiricalMarginal:
+                  cap: float = math.inf, support: Support | None = None) -> EmpiricalMarginal:
         """The grid for the values ``a``. The keywords serve the mixed model, which fits its
         slab to rows spread over their rounding cells (``_fit_slab``): ``quantiles`` replaces
         the sample quantiles of ``a`` (a function of the grid levels), ``floor`` and ``cap``
         are further bounds on the values, and ``pad`` moves every finite bound outwards (the
-        spread rows reach half a step beyond the recorded values)."""
-        levels = quantile_levels(counted_rows(a.size, pol), pol)
+        spread rows reach half a step beyond the recorded values). With a ``support``
+        aligned with ``a`` the grid's levels are thinned to privacy units (ADR-0029)."""
+        counted = counted_rows(a.size, pol)
+        levels = (support.quantile_levels(a, rows=counted) if support is not None
+                  else quantile_levels(counted, pol))
+        # (the natural bounds: with units, those of the unit-ranked values, which rows of fewer
+        # than the minimum of units do not move)
+        seen = _ranked(a, pol, support) if _by_units(support) else a
         raw = np.quantile(a, levels) if quantiles is None else quantiles(levels)
         q = np.maximum.accumulate(coarsen_array(raw, pol))
         lower, upper = -math.inf, math.inf
@@ -660,14 +761,14 @@ class EmpiricalMarginal(MarginalModel):
             # fewer rows than the minimum beyond a bound or below zero do not remove it: the
             # bound is hard and they are not generated (ADR-0031)
             if (column.logical_type in (LogicalType.CONTINUOUS, LogicalType.DISCRETE)
-                    and natural_bounds(a, pol)[0] == 0.0):
+                    and natural_bounds(seen, pol)[0] == 0.0):
                 lower = 0.0
             if column.min_value is not None and bound_holds(a, column, upper=False, policy=pol):
                 lower = max(lower, float(column.min_value))
             if column.max_value is not None and bound_holds(a, column, upper=True, policy=pol):
                 upper = float(column.max_value)
-            if is_bounded(a, column, pol):
-                nat_lo, nat_hi = natural_bounds(a, pol)     # e.g. [0, 1] for shares
+            if is_bounded(seen, column, pol):
+                nat_lo, nat_hi = natural_bounds(seen, pol)     # e.g. [0, 1] for shares
                 lower, upper = max(lower, nat_lo), min(upper, nat_hi)
             if column.logical_type == LogicalType.DATETIME:
                 lo_pad, hi_pad = _datetime_tail_pads(levels, q)
@@ -686,7 +787,7 @@ class EmpiricalMarginal(MarginalModel):
 
                 t_lo, t_hi = datetime_value_range(column)     # and what the type can hold
                 lower, upper = max(lower, t_lo), min(upper, t_hi)
-        elif natural_bounds(a, pol)[0] == 0.0:
+        elif natural_bounds(seen, pol)[0] == 0.0:
             lower = 0.0
         lower, upper = max(lower, floor), min(upper, cap)
         if pad > 0:
@@ -710,7 +811,43 @@ class EmpiricalMarginal(MarginalModel):
             j = int(np.searchsorted(q, q[-1], side="left")) - 1
             if 0 <= j < q.size - 1:
                 b_hi = (q[-1] - q[j]) / math.log((1 - levels[j]) / (1 - levels[-1]))
-        return cls(levels, q, _c(b_lo, pol), _c(b_hi, pol), lower, upper)
+        s_lo = s_hi = 0.0
+        end_lo = end_hi = False
+        # (none where privacy units are counted: the fit censors rows, and the rows of one unit
+        # could make most of a tail; ADR-0032)
+        if ((column is None or column.logical_type != LogicalType.DATETIME)
+                and not _by_units(support)):
+            # a grid that runs to the extreme values themselves (a policy that clips nothing):
+            # a straight line from the last inner quantile to the largest value holds far too
+            # many large values. Where the rows ask for a power tail, that stretch is one,
+            # and it still ends at the extreme value
+            if levels[-1] >= 1.0 and q.size > 4 and q[-1] > q[-2]:
+                b, s = _power_tail(a, float(q[-2]), 1.0 - float(levels[-2]), pol)
+                if s > 0:
+                    b_hi, s_hi, upper, end_hi = b, s, float(q[-1]), True
+                    levels, q = levels[:-1], q[:-1]
+            if levels[0] <= 0.0 and q.size > 4 and q[1] > q[0]:
+                b, s = _power_tail(-a, -float(q[1]), float(levels[1]), pol)
+                if s > 0:
+                    b_lo, s_lo, lower, end_lo = b, s, float(q[0]), True
+                    levels, q = levels[1:], q[1:]
+            if b_lo > 0 and not end_lo:
+                b, s_lo = _power_tail(-a, -float(q[0]), float(levels[0]), pol)
+                b_lo = b if s_lo > 0 else b_lo
+            if b_hi > 0 and not end_hi:
+                b, s_hi = _power_tail(a, float(q[-1]), 1.0 - float(levels[-1]), pol)
+                b_hi = b if s_hi > 0 else b_hi
+        # a power tail ends where less than one row of a table of this size is expected: drawn
+        # without an end, a single row could carry more than the rest of the tail
+        if s_lo > 0 and not end_lo:
+            reach = _tail_distance(np.asarray(math.log(float(levels[0]) * a.size)), b_lo, s_lo)
+            lower = max(lower, _c(float(q[0]) - float(reach), pol))
+        if s_hi > 0 and not end_hi:
+            reach = _tail_distance(np.asarray(math.log((1.0 - float(levels[-1])) * a.size)),
+                                   b_hi, s_hi)
+            upper = min(upper, _c(float(q[-1]) + float(reach), pol))
+        return cls(levels, q, _c(b_lo, pol), _c(b_hi, pol), lower, upper, _c(s_lo, pol),
+                   _c(s_hi, pol))
 
     # -- tails ------------------------------------------------------------------------------
     def _edge_scales(self) -> tuple[float, float]:
@@ -729,10 +866,16 @@ class EmpiricalMarginal(MarginalModel):
 
     def _lower_c(self) -> float:
         b, q0 = self.lower_scale, self.quantiles[0]
+        if self.lower_shape > 0 and math.isfinite(self.lower_bound):
+            return float(np.exp(-_tail_reach(np.asarray(q0 - self.lower_bound), b,
+                                             self.lower_shape)))
         return math.exp((self.lower_bound - q0) / b) if math.isfinite(self.lower_bound) else 0.0
 
     def _upper_c(self) -> float:
         b, qk = self.upper_scale, self.quantiles[-1]
+        if self.upper_shape > 0 and math.isfinite(self.upper_bound):
+            return float(np.exp(-_tail_reach(np.asarray(self.upper_bound - qk), b,
+                                             self.upper_shape)))
         return math.exp((qk - self.upper_bound) / b) if math.isfinite(self.upper_bound) else 0.0
 
     def cdf(self, x):
@@ -759,7 +902,8 @@ class EmpiricalMarginal(MarginalModel):
         if below.any():
             if self.lower_scale > 0 and p0 > 0:
                 b, c = self.lower_scale, self._lower_c()
-                e = np.exp(np.minimum((x[below] - q[0]) / b, 0.0))
+                e = (np.exp(-_tail_reach(q[0] - x[below], b, self.lower_shape))
+                     if self.lower_shape > 0 else np.exp(np.minimum((x[below] - q[0]) / b, 0.0)))
                 t = np.clip((e - c) / (1 - c), 0.0, 1.0)
                 out[below] = p0 * t
             else:
@@ -767,7 +911,8 @@ class EmpiricalMarginal(MarginalModel):
         if above.any():
             if self.upper_scale > 0 and pk < 1:
                 b, c = self.upper_scale, self._upper_c()
-                e = np.exp(np.minimum((q[-1] - x[above]) / b, 0.0))
+                e = (np.exp(-_tail_reach(x[above] - q[-1], b, self.upper_shape))
+                     if self.upper_shape > 0 else np.exp(np.minimum((q[-1] - x[above]) / b, 0.0)))
                 t = np.clip((e - c) / (1 - c), 0.0, 1.0)
                 out[above] = 1 - (1 - pk) * t
             else:
@@ -809,13 +954,17 @@ class EmpiricalMarginal(MarginalModel):
         if lo.any() and self.lower_scale > 0:
             c = self._lower_c()
             t = u[lo] / p0
-            out[lo] = q[0] + self.lower_scale * np.log(c + t * (1 - c))
+            e = np.log(c + t * (1 - c))
+            out[lo] = (q[0] - _tail_distance(-e, self.lower_scale, self.lower_shape)
+                       if self.lower_shape > 0 else q[0] + self.lower_scale * e)
         elif lo.any():
             out[lo] = q[0]
         if hi.any() and self.upper_scale > 0:
             c = self._upper_c()
             t = (1 - u[hi]) / (1 - pk)
-            out[hi] = q[-1] - self.upper_scale * np.log(c + t * (1 - c))
+            e = np.log(c + t * (1 - c))
+            out[hi] = (q[-1] + _tail_distance(-e, self.upper_scale, self.upper_shape)
+                       if self.upper_shape > 0 else q[-1] - self.upper_scale * e)
         elif hi.any():
             out[hi] = q[-1]
         return np.clip(out, self.lower_bound, self.upper_bound)
@@ -841,7 +990,11 @@ class EmpiricalMarginal(MarginalModel):
             if self.lower_scale > 0 and p0 > 0:
                 b, c = self.lower_scale, self._lower_c()
                 ok = x[below] >= self.lower_bound
-                d = p0 / b * np.exp((x[below] - q[0]) / b) / (1 - c)
+                if self.lower_shape > 0:
+                    y, sh = np.maximum(q[0] - x[below], 0.0), self.lower_shape
+                    d = p0 / b * np.exp(-(1 + sh) * _tail_reach(y, b, sh)) / (1 - c)
+                else:
+                    d = p0 / b * np.exp((x[below] - q[0]) / b) / (1 - c)
                 dens[below] = np.where(ok, d, 0.0)
             else:
                 dens[below] = 0.0
@@ -849,7 +1002,11 @@ class EmpiricalMarginal(MarginalModel):
             if self.upper_scale > 0 and pk < 1:
                 b, c = self.upper_scale, self._upper_c()
                 ok = x[above] <= self.upper_bound
-                d = (1 - pk) / b * np.exp((q[-1] - x[above]) / b) / (1 - c)
+                if self.upper_shape > 0:
+                    y, sh = np.maximum(x[above] - q[-1], 0.0), self.upper_shape
+                    d = (1 - pk) / b * np.exp(-(1 + sh) * _tail_reach(y, b, sh)) / (1 - c)
+                else:
+                    d = (1 - pk) / b * np.exp((q[-1] - x[above]) / b) / (1 - c)
                 dens[above] = np.where(ok, d, 0.0)
             else:
                 dens[above] = 0.0
@@ -861,10 +1018,14 @@ class EmpiricalMarginal(MarginalModel):
         return int(self.quantiles.size + 4)
 
     def to_spec(self, store: ArrayStore, prefix: str) -> ModelSpec:
+        # the shapes are written only where there is one: other files stay as they were
+        shapes = {k: v for k, v in (("lower_shape", self.lower_shape),
+                                    ("upper_shape", self.upper_shape)) if v > 0}
         return ModelSpec(
             kind=self.kind,
             params={"lower_scale": self.lower_scale, "upper_scale": self.upper_scale,
-                    "lower_bound": _opt(self.lower_bound), "upper_bound": _opt(self.upper_bound)},
+                    "lower_bound": _opt(self.lower_bound), "upper_bound": _opt(self.upper_bound),
+                    **shapes},
             arrays={"levels": store.put(f"{prefix}levels", self.levels),
                     "quantiles": store.put(f"{prefix}quantiles", self.quantiles)},
         )
@@ -875,7 +1036,8 @@ class EmpiricalMarginal(MarginalModel):
         return cls(store.get(spec.arrays["levels"]), store.get(spec.arrays["quantiles"]),
                    float(p.get("lower_scale", 0.0)), float(p.get("upper_scale", 0.0)),
                    _from_opt(p.get("lower_bound"), -math.inf),
-                   _from_opt(p.get("upper_bound"), math.inf))
+                   _from_opt(p.get("upper_bound"), math.inf),
+                   float(p.get("lower_shape", 0.0)), float(p.get("upper_shape", 0.0)))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -902,7 +1064,8 @@ def _winsorised_sd_factor(n: int, m: int, low: bool = True, high: bool = True) -
     return round(float(np.mean(np.std(w, axis=1, ddof=1))), 3)
 
 
-def _rank_only_open_sides(a: np.ndarray, pol: DisclosurePolicySpec) -> tuple[bool, bool]:
+def _rank_only_open_sides(a: np.ndarray, pol: DisclosurePolicySpec,
+                          support: Support | None = None) -> tuple[bool, bool]:
     """Which ends of ``rank_only(a)`` stand for values brought in, low and high: an end whose
     ``m``-th value is held by fewer than ``m`` rows of ``a`` (the cleaned values, not rank-only
     ones). Where at least ``m`` rows hold it, fewer than ``m`` rows lie beyond it, which the
@@ -913,6 +1076,9 @@ def _rank_only_open_sides(a: np.ndarray, pol: DisclosurePolicySpec) -> tuple[boo
     v = np.asarray(a, dtype=np.float64)
     if m <= 1 or v.size < 2 * m - 1:
         return True, True
+    if support is not None and support.counts_units:
+        r = support.rank_only(v)               # (the m-th unit's values, held by m units or not)
+        return support.few(v == r.min()), support.few(v == r.max())
     s = np.sort(v)
     lo, hi = s[m - 1], s[v.size - m]
     return bool(np.count_nonzero(v == lo) < m), bool(np.count_nonzero(v == hi) < m)
@@ -990,14 +1156,15 @@ class SummaryMarginal(MarginalModel):
 
     @classmethod
     def fit(cls, x, *, column=None, policy=None, rng=None,
-            sides: tuple[bool, bool] | None = None) -> SummaryMarginal:
+            sides: tuple[bool, bool] | None = None,
+            support: Support | None = None) -> SummaryMarginal:
         """``sides``: the sides whose scale is corrected (``_rank_only_open_sides``), when the
         caller has brought values in before (a slab clipped to its column's range); by
         default read on ``x``."""
         pol = resolve_policy(policy)
         # a location and a scale of magnitudes: the most extreme values by rank only (ADR-0031)
         clean = _clean(x)
-        a = rank_only(clean, pol)
+        a = _ranked(clean, pol, support)
         lo, hi = natural_bounds(a, pol)
         if column is not None and column.logical_type == LogicalType.DATETIME:
             # a date column keeps within its stored bounds and a pad (ADR-0031): a normal on
@@ -1028,7 +1195,7 @@ class SummaryMarginal(MarginalModel):
             log_scale = bool(stats.skew(a) > limit)
         loc, scale = coarse_summary(a, pol, log_scale=log_scale)
         if sides is None:
-            sides = _rank_only_open_sides(clean, pol)
+            sides = _rank_only_open_sides(clean, pol, support)
         scale = _winsorised_scale(scale, a.size, pol, sides)
         return cls(loc, scale, log_scale, lo, hi)
 
@@ -1173,10 +1340,13 @@ def _nbinom_censored(r: float, p: float, ends: tuple) -> float:
                 + n_hi * float(stats.nbinom.logsf(k_hi - 1.0, r, p)))
 
 
-def _count_grid(a: np.ndarray, policy: DisclosurePolicySpec) -> tuple[float, float]:
+def _count_grid(a: np.ndarray, policy: DisclosurePolicySpec,
+                support: Support | None = None) -> tuple[float, float]:
     """``(shift, step)``: :func:`_count_shift` and the step of its coarse grid."""
     # (the levels from the stored count of the filled rows; ADR-0031)
-    plo, phi = support_clip_levels(counted_rows(a.size, policy), policy)
+    counted = counted_rows(a.size, policy)
+    plo, phi = (support.clip_levels(a, rows=counted) if support is not None
+                else support_clip_levels(counted, policy))
     lo, hi = (float(q) for q in np.quantile(a, [plo, phi]))
     amin = float(a.min())
     step = 10.0 ** max(0, math.floor(math.log10(max(hi - lo, 1.0))))
@@ -1191,12 +1361,13 @@ def _count_grid(a: np.ndarray, policy: DisclosurePolicySpec) -> tuple[float, flo
     return float(shift), float(step)
 
 
-def _count_shift(a: np.ndarray, policy: DisclosurePolicySpec) -> float:
+def _count_shift(a: np.ndarray, policy: DisclosurePolicySpec,
+                 support: Support | None = None) -> float:
     """Integer origin for shifted counts that does not reveal the exact minimum: the policy clip
     quantile rounded down to a coarse power-of-ten grid (sized by the clip spread, and never
     finer than the policy's significant digits), stepped further down until it is at or below
     every value. Counts that start near 0 get 0."""
-    return _count_grid(a, policy)[0]
+    return _count_grid(a, policy, support)[0]
 
 
 #: Where the library's negative binomial quantile (scipy's ``nbinom.ppf``, boost's search) was
@@ -1326,11 +1497,11 @@ class NegBinomMarginal(_Parametric):
         return m
 
     @classmethod
-    def fit(cls, x, *, column=None, policy=None, rng=None) -> NegBinomMarginal:
+    def fit(cls, x, *, column=None, policy=None, rng=None, support=None) -> NegBinomMarginal:
         pol = resolve_policy(policy)
         a = _clean(x)
         _check_integer(a, cls.kind)
-        shift, step = _count_grid(a, pol)
+        shift, step = _count_grid(a, pol, support)
         if count_minimum(pol) <= 1:
             return cls._fit_at(a, shift, pol)
         # under the fourth form the values are rank-only (ADR-0031): their minimum is the m-th
@@ -1491,7 +1662,7 @@ class DiscreteEmpiricalMarginal(_FiniteSupport):
     SUMMARY_MIN_SPREAD = 0.8
 
     @classmethod
-    def fit(cls, x, *, column=None, policy=None, rng=None) -> MarginalModel:
+    def fit(cls, x, *, column=None, policy=None, rng=None, support=None) -> MarginalModel:
         """Fit the support; on a small table where merging rare values collapses the spread,
         return a ``SummaryMarginal`` instead (rounded on output by the discrete codec)."""
         pol = resolve_policy(policy)
@@ -1499,25 +1670,35 @@ class DiscreteEmpiricalMarginal(_FiniteSupport):
         # by rank only (ADR-0031): the value of a merged group, and the spread the support is
         # compared with, the scale the summary would store (the rank-only standard deviation
         # corrected on the sides without a heap, ``_winsorised_scale``)
-        ranked = rank_only(a, pol)
-        model = cls._fit_support(a, pol, (float(ranked.min()), float(ranked.max())))
-        if needs_coarse_summary(counted_rows(a.size, pol), pol) and a.size > 1:
+        ranked = _ranked(a, pol, support)
+        counted = counted_rows(a.size, pol)
+        model = cls._fit_support(a, pol, (float(ranked.min()), float(ranked.max())), support)
+        if (support.needs_coarse_summary(a, rows=counted) if support is not None
+                else needs_coarse_summary(counted, pol)) and a.size > 1:
             p = model._pmf_normalized()
             mean = float(np.dot(p, model.values))
             sd = math.sqrt(max(float(np.dot(p, (model.values - mean) ** 2)), 0.0))
             spread = _winsorised_scale(float(ranked.std(ddof=1)), int(a.size), pol,
-                                       _rank_only_open_sides(a, pol))
+                                       _rank_only_open_sides(a, pol, support))
             if sd < cls.SUMMARY_MIN_SPREAD * spread:
-                return SummaryMarginal.fit(a, column=column, policy=pol, rng=rng)
+                return SummaryMarginal.fit(a, column=column, policy=pol, rng=rng, support=support)
         return model
 
     @classmethod
     def _fit_support(cls, a: np.ndarray, pol: DisclosurePolicySpec,
-                     within: tuple[float, float] | None = None) -> DiscreteEmpiricalMarginal:
+                     within: tuple[float, float] | None = None,
+                     support: Support | None = None) -> DiscreteEmpiricalMarginal:
         vals, counts = np.unique(a, return_counts=True)
         m = pol.min_category_support
         max_k = len(quantile_levels(counted_rows(a.size, pol), pol))
         keep = counts >= m
+        units = support is not None and support.counts_units
+        if units:
+            # a value is kept only when the minimum of privacy units hold it (ADR-0029)
+            assert support is not None
+            held = support.eligible_values(a)[1]
+            support.tally("discrete_values", int((keep & ~held).sum()))
+            keep = keep & held
         if keep.sum() > max_k:
             order = sorted(range(vals.size), key=lambda i: (-counts[i], vals[i]))[:max_k]
             keep = np.zeros(vals.size, dtype=bool)
@@ -1536,18 +1717,22 @@ class DiscreteEmpiricalMarginal(_FiniteSupport):
             # of >= m rows, each represented by its (rounded) weighted mean
             integer = bool(np.all(vals == np.round(vals)))
             groups: list[list[int]] = [[]]
-            acc = 0
-            for i, c in enumerate(counts):
-                groups[-1].append(i)
-                acc += int(c)
-                if acc >= m:
-                    groups.append([])
-                    acc = 0
-            if not groups[-1]:
-                groups.pop()
-            if len(groups) > 1 and counts[groups[-1]].sum() < m:
-                last = groups.pop()
-                groups[-1].extend(last)
+            if units:
+                assert support is not None
+                groups = support.consecutive_groups(a, vals)
+            else:
+                acc = 0
+                for i, c in enumerate(counts):
+                    groups[-1].append(i)
+                    acc += int(c)
+                    if acc >= m:
+                        groups.append([])
+                        acc = 0
+                if not groups[-1]:
+                    groups.pop()
+                if len(groups) > 1 and counts[groups[-1]].sum() < m:
+                    last = groups.pop()
+                    groups[-1].extend(last)
             reps, kc_list = [], []
             # a group's value is the mean of its rows' rank-only values (``within``: the
             # column's rank-only range), so the m - 1 most extreme rows count at the m-th
@@ -1567,7 +1752,8 @@ class DiscreteEmpiricalMarginal(_FiniteSupport):
 
     @classmethod
     def fit_exact(cls, x: np.ndarray, policy: DisclosurePolicySpec | str | None,
-                  min_count: int, max_values: int) -> DiscreteEmpiricalMarginal:
+                  min_count: int, max_values: int,
+                  support: Support | None = None) -> DiscreteEmpiricalMarginal:
         """A finite support of values kept exactly as recorded: the values held by at least
         ``min_count`` rows (at most ``max_values`` of them, the most frequent), every other row
         merged into the nearest kept value. Unlike :meth:`fit` the values are not coarsened to
@@ -1579,7 +1765,9 @@ class DiscreteEmpiricalMarginal(_FiniteSupport):
         a = _clean(x)
         vals, counts = np.unique(a, return_counts=True)
         m = max(int(min_count), int(pol.min_category_support), 1)
-        order = sorted((i for i in range(vals.size) if counts[i] >= m),
+        held = (support.eligible_values(a)[1] if support is not None
+                else np.ones(vals.size, dtype=bool))
+        order = sorted((i for i in range(vals.size) if counts[i] >= m and held[i]),
                        key=lambda i: (-counts[i], vals[i]))[:max(int(max_values), 1)]
         if not order:
             raise ValueError("fit_exact: no value is held by enough rows")
@@ -1657,14 +1845,19 @@ class CategoricalMarginal(_FiniteSupport):
         return cls(np.asarray(labels).astype(str), probs)
 
     @classmethod
-    def fit(cls, x, *, column=None, policy=None, rng=None) -> CategoricalMarginal:
+    def fit(cls, x, *, column=None, policy=None, rng=None, support=None
+            ) -> CategoricalMarginal:
         """Fit from integer codes when labels are not available; labels become the code
         strings and rare codes are pooled. Prefer ``profiling.univariate.fit_categorical``."""
         pol = resolve_policy(policy)
         a = _clean(x)
-        vals, counts = np.unique(a, return_counts=True)
+        vals, inv, counts = np.unique(a, return_inverse=True, return_counts=True)
         labels = np.array([str(int(v)) if v == round(v) else str(v) for v in vals])
-        labels, counts, n_pooled = pool_categories(labels, counts, pol)
+        if support is not None and support.counts_units:
+            labels, counts, n_pooled = support.pool_categories(
+                labels, counts, row_labels=labels[inv.ravel()])
+        else:
+            labels, counts, n_pooled = pool_categories(labels, counts, pol)
         model = cls.from_counts(labels, counts, pol)
         model.n_pooled = int(n_pooled)
         return model
@@ -1798,14 +1991,21 @@ def _decimals_of(vals: np.ndarray, counts: np.ndarray | None = None,
     return None
 
 
-def lattice_voters(a: np.ndarray, policy: DisclosurePolicySpec) -> np.ndarray:
+def lattice_voters(a: np.ndarray, policy: DisclosurePolicySpec,
+                   support: Support | None = None) -> np.ndarray:
     """The values that decide a column's lattice properties (decimals, step, rounding levels;
     ADR-0031): under a minimum ``m`` above 1 those from the ``m``-th lowest to the ``m``-th
     highest in sorted order, so the ``m - 1`` most extreme on each side, whose values enter by
     rank only, abstain (fewer than ``2 m - 1`` values: the middle one). Under a minimum of 1,
-    all values."""
+    all values. With a ``support`` that counts privacy units, the values beyond the range the
+    minimum of units reach (``Support.rank_only``) abstain as well (ADR-0029)."""
     m = count_minimum(policy)
     v = np.asarray(a, dtype=np.float64)
+    if m > 1 and v.size and support is not None and support.counts_units:
+        within = support.rank_only(v)
+        inside = lattice_voters(v, policy)
+        inside = inside[(inside >= within.min()) & (inside <= within.max())]
+        return inside if inside.size else within[:1]
     if m <= 1 or v.size == 0:
         return v
     srt = np.sort(v)
@@ -1967,6 +2167,27 @@ def detect_granularity(x: np.ndarray, *, min_support: int = 1,
         if s > best and int(cc[kk % s != 0].sum()) <= allowed and backed(s):
             best = s
     return best / scale, d
+
+
+def _unit_granularity(a: np.ndarray, voters: np.ndarray, support: Support,
+                      bounded: int) -> tuple[float, int]:
+    """:func:`detect_granularity` of ``voters`` (values of ``a``, whose rows ``support`` counts
+    in privacy units): the step may leave off it any number of rows that fewer than the minimum
+    of units hold, and none that more hold. ``bounded``: the bounded minimum, the most rows
+    fewer than the minimum of units can hold, plus one; the allowance falls from there until
+    the rows off the step found are those of few units (ADR-0029)."""
+    low, high = float(np.min(voters)), float(np.max(voters))
+    allowed = int(bounded) - 1
+    while True:
+        step, decimals = detect_granularity(
+            voters, min_support=allowed + 1, coarse_minimum=int(bounded))
+        if step <= 0:
+            return step, decimals
+        s = a / step
+        off = (a >= low) & (a <= high) & (np.abs(s - np.rint(s)) > 1e-6 + 1e-12 * np.abs(s))
+        if support.few(off) or allowed <= 0:
+            return step, decimals
+        allowed = min(allowed, int(np.count_nonzero(off))) - 1
 
 
 def _smooth_baseline(idx: np.ndarray, counts: np.ndarray, k_min: int) -> np.ndarray:
@@ -2221,36 +2442,60 @@ def _fit_levels(lat: _Lattice, slab: MarginalModel, idx: np.ndarray, counts: np.
 
 def _fit_slab_on_column(a: np.ndarray, vals: np.ndarray, rows: np.ndarray, counts: np.ndarray,
                         lat: _Lattice | None, column: ColumnSchema | None,
-                        pol: DisclosurePolicySpec, rng: np.random.Generator | None
-                        ) -> MarginalModel:
+                        pol: DisclosurePolicySpec, rng: np.random.Generator | None,
+                        support: Support | None = None, inv: np.ndarray | None = None,
+                        held: np.ndarray | None = None) -> MarginalModel:
     """:func:`_fit_slab` with the column's stored bounds judged on the column's values ``a``
     (:func:`bound_holds`), not on the slab's rows: an atom at a bound keeps only the rows a
     smooth baseline puts there in the slab, so the heap that makes the bound hard (ADR-0031)
-    is not among them. A verdict already set (a selection split's) is kept."""
+    is not among them. A verdict already set (a selection split's) is kept. With a ``support``
+    that counts units (aligned with ``a``; ``inv``: each row's position in ``vals``) the range
+    and the verdict count units, and the slab gets the support of its own rows (ADR-0029)."""
     # the column's rank-only range (ADR-0031): a slab of few rows is summarised by magnitudes
     # within it, so the m - 1 most extreme rows of the column, not of the slab, count by rank;
     # read on the column's values as the slab holds them (``vals``, on the lattice where there
     # is one), so that a row off the step at the m-th value, which the lattice puts on the
     # step, does not move the range (the no-veto plant of the lattice)
-    ranked = rank_only(np.repeat(vals, counts), pol)
+    slab_support = None
+    if support is not None and support.counts_units and inv is not None:
+        ranked = support.rank_only(vals[inv])
+        slab_support = _slab_support(support, inv, counts, rows)
+    else:
+        support = None
+        ranked = rank_only(np.repeat(vals, counts), pol)
     within = (float(ranked.min()), float(ranked.max())) if ranked.size else None
     if column is None or BOUND_VERDICT.get() is not None:
-        return _fit_slab(vals, rows, counts, lat, column, pol, rng, within)
+        return _fit_slab(vals, rows, counts, lat, column, pol, rng, within,
+                         slab_support, held)
     told = (column.min_value is not None
-            and bound_holds(a, column, upper=False, policy=pol),
+            and bound_holds(a, column, upper=False, policy=pol, support=support),
             column.max_value is not None
-            and bound_holds(a, column, upper=True, policy=pol))
+            and bound_holds(a, column, upper=True, policy=pol, support=support))
     token = BOUND_VERDICT.set(told)
     try:
-        return _fit_slab(vals, rows, counts, lat, column, pol, rng, within)
+        return _fit_slab(vals, rows, counts, lat, column, pol, rng, within,
+                         slab_support, held)
     finally:
         BOUND_VERDICT.reset(token)
+
+
+def _slab_support(support: Support, inv: np.ndarray, counts: np.ndarray,
+                  rows: np.ndarray) -> Support:
+    """The support aligned with the slab's data, ``np.repeat(vals, rows)``: for each value, the
+    units of the first ``rows`` of the rows that hold it (all of them for a value that is not
+    an atom; as many as the slab keeps for an atom)."""
+    order = np.argsort(inv, kind="stable")
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    g = inv[order]
+    rank = np.arange(order.size) - starts[g]
+    return support.take(order[rank < np.asarray(rows)[g]])
 
 
 def _fit_slab(vals: np.ndarray, rows: np.ndarray, counts: np.ndarray, lat: _Lattice | None,
               column: ColumnSchema | None, pol: DisclosurePolicySpec,
               rng: np.random.Generator | None,
-              within: tuple[float, float] | None = None) -> MarginalModel:
+              within: tuple[float, float] | None = None, support: Support | None = None,
+              held: np.ndarray | None = None) -> MarginalModel:
     """The slab for the sorted values ``vals``, of which ``rows`` rows each are left to it
     (``counts`` rows hold each value in all).
 
@@ -2270,17 +2515,24 @@ def _fit_slab(vals: np.ndarray, rows: np.ndarray, counts: np.ndarray, lat: _Latt
     a floor or a cap, not the thin end of a tail, and may be stored like a category).
     """
     data = np.repeat(vals, rows)
-    coarse = needs_coarse_summary(counted_rows(data.size, pol), pol)
+    # (with privacy units, ``support`` is aligned with ``data`` and ``held`` says which values
+    # the minimum of units hold, ADR-0029)
+    counted = counted_rows(data.size, pol)
+    coarse = (support.needs_coarse_summary(data, rows=counted) if support is not None
+              else needs_coarse_summary(counted, pol))
     if lat is None or coarse:
         if within is not None and coarse:
             # a coarse summary of the slab's rows reads magnitudes: those of the column's
             # m - 1 most extreme rows at its m-th values (``within``, the column's rank-only
             # range), as the summary of the whole column would (ADR-0031); whether an end
             # of the slab is a heap is read on its rows' own values, before the clip
-            sides = _rank_only_open_sides(data, pol)
+            sides = _rank_only_open_sides(data, pol, support)
             data = np.clip(data, within[0], within[1])
-            return SummaryMarginal.fit(data, column=column, policy=pol, rng=rng, sides=sides)
-        return EmpiricalMarginal.fit(data, column=column, policy=pol, rng=rng)
+            return SummaryMarginal.fit(data, column=column, policy=pol, rng=rng, sides=sides,
+                                       support=support)
+        return EmpiricalMarginal.fit(data, column=column, policy=pol, rng=rng, support=support)
+    ends_ok = (np.ones(vals.size, dtype=bool) if held is None
+               else np.asarray(held, dtype=bool))
     held = rows > 0
     # float64 throughout: np.bincount with weights returns float64 (numpy 2.4's stub says intp)
     r: np.ndarray
@@ -2309,8 +2561,9 @@ def _fit_slab(vals: np.ndarray, rows: np.ndarray, counts: np.ndarray, lat: _Latt
 
     return EmpiricalMarginal._fit_grid(
         data, column, pol, quantiles=spread_quantiles, pad=0.5 * step,
-        floor=float(vals[0]) if counts[0] >= k_min else -math.inf,
-        cap=float(vals[-1]) if counts[-1] >= k_min else math.inf)
+        floor=float(vals[0]) if counts[0] >= k_min and ends_ok[0] else -math.inf,
+        cap=float(vals[-1]) if counts[-1] >= k_min and ends_ok[-1] else math.inf,
+        support=support)
 
 
 @MARGINALS.register()
@@ -2483,7 +2736,7 @@ class MixedMarginal(MarginalModel):
 
     # -- fitting -----------------------------------------------------------------------------
     @classmethod
-    def fit(cls, x, *, column=None, policy=None, rng=None) -> MixedMarginal:
+    def fit(cls, x, *, column=None, policy=None, rng=None, support=None) -> MixedMarginal:
         pol = resolve_policy(policy)
         a = _clean(x)
         n = a.size
@@ -2491,10 +2744,17 @@ class MixedMarginal(MarginalModel):
         # the lattice (decimals, step, rounding levels) is decided by the voters only: the
         # m - 1 most extreme values on each side enter by rank only and abstain (ADR-0031)
         m_min = count_minimum(pol)
-        voters = lattice_voters(a, pol)
-        step, decimals = detect_granularity(
-            voters, min_support=pol.min_category_support,
-            coarse_minimum=m_min if m_min > 1 else 0)
+        voters = lattice_voters(a, pol, support)
+        units = support is not None and support.counts_units
+        # (with privacy units the lattice ignores the rows off it that fewer than the minimum of
+        # units hold, however many; a level band needs the bounded minimum of rows, ADR-0029)
+        band_min = (int(support.bounded_policy().min_category_support) if units
+                    else int(pol.min_category_support))
+        if units:
+            step, decimals = _unit_granularity(a, voters, support, band_min)
+        else:
+            step, decimals = detect_granularity(voters, min_support=band_min,
+                                                coarse_minimum=m_min if m_min > 1 else 0)
         if (step == 0 and column is not None and column.logical_type == LogicalType.DATETIME
                 and voters.size and holds_on_all_but_few(np.mod(voters, US_PER_DAY) != 0, pol)):
             # a date stored as a timestamp (ADR-0022): its lattice is the day, so a spike is
@@ -2503,20 +2763,28 @@ class MixedMarginal(MarginalModel):
             step, decimals = float(US_PER_DAY), 0
         lat = _Lattice(step, decimals) if step > 0 else None
         if lat is not None:
-            idx, counts = np.unique(lat.nearest(a), return_counts=True)
+            idx, inv, counts = np.unique(lat.nearest(a), return_inverse=True,
+                                         return_counts=True)
             vals = lat.value(idx)
             if m_min > 1:
                 # the voters' lattice values, a subset of the column's (for the levels)
                 v_idx, v_counts = np.unique(lat.nearest(voters), return_counts=True)
                 v_pos = np.searchsorted(idx, v_idx)
         else:
-            vals, counts = np.unique(a, return_counts=True)
+            vals, inv, counts = np.unique(a, return_inverse=True, return_counts=True)
             idx = np.arange(vals.size, dtype=np.int64)
+        inv = inv.ravel()
         # atoms: the point masses, i.e. counts clearly above the smooth baseline around them
         is_atom, expected = point_masses(idx if lat is not None else None, counts,
                                          pol.min_category_support,
                                          ranked=(None if lat is None else
-                                                 lat.nearest(rank_only(a, pol))))
+                                                 lat.nearest(_ranked(a, pol, support))))
+        held = np.ones(vals.size, dtype=bool)
+        if units:
+            # an atom (and a floor or cap of the slab) is a value the minimum of units hold
+            held = support.per_code(inv, vals.size) >= support.minimum
+            support.tally("atoms", int((is_atom & ~held).sum()))
+            is_atom = is_atom & held
         cap = ATOM_CAP_FACTOR * int(pol.quantile_resolution)
         if int(is_atom.sum()) > cap:
             excess = np.where(is_atom, counts - expected, -np.inf)
@@ -2552,7 +2820,9 @@ class MixedMarginal(MarginalModel):
             slab_rows = (ROWS_OF_VALUES.set((slab_n, max(slab_n + col_rows[1] - n, 0)))
                          if col_rows is not None else None)
             try:
-                slab = _fit_slab_on_column(a, vals, rows, counts, lat, column, pol, rng)
+                slab = _fit_slab_on_column(a, vals, rows, counts, lat, column, pol, rng,
+                                           support if units else None, inv,
+                                           held if units else None)
             finally:
                 if slab_rows is not None:
                     ROWS_OF_VALUES.reset(slab_rows)
@@ -2560,10 +2830,10 @@ class MixedMarginal(MarginalModel):
                 levels = None
             elif m_min > 1:
                 levels = _fit_levels(lat, slab, v_idx, v_counts, is_atom[v_pos],
-                                     int(pol.min_category_support))
+                                     band_min)
             else:
                 levels = _fit_levels(lat, slab, idx, counts, is_atom,
-                                     int(pol.min_category_support))
+                                     band_min)
             if not is_atom.any():
                 weight, probs = 1.0, np.zeros(0, dtype=np.float64)
                 break
@@ -2576,6 +2846,8 @@ class MixedMarginal(MarginalModel):
             probs = share - weight * own
             tail = stats.poisson.sf(counts[is_atom] - 1, n * weight * own)
             clear = (probs * n >= k_min - 1e-9) & (tail <= ATOM_ALPHA)
+            if units:
+                clear &= held[is_atom]
             if clear.all():
                 break
             is_atom[np.flatnonzero(is_atom)[~clear]] = False

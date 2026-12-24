@@ -31,7 +31,7 @@ from floor_events import (
     sr_far,
     sr_missing,
 )
-from section_view import decisions, differing
+from section_view import decisions, differing, rows_policy
 
 import ectype
 
@@ -105,10 +105,23 @@ EV_PROPERTY = {
 @pytest.mark.parametrize(("plant", "policy"),
                          [(p, pol) for pol in POLICY_NAMES for p in EVENT_PLANTS])
 def test_nothing_planted_is_generated_from_events(plant, policy):
+    _nothing_planted_is_generated(plant, policy, functools.partial(
+        _fit, opt=OPT_EV, policy=rows_policy(policy)))
+
+
+def test_the_size_rule_makes_no_transition_the_source_does_not_have():
+    """At the level ``strict`` itself the confirmed entity is the privacy unit, so the size
+    rule cuts the largest sequences (19 of them here, 575 of 3,150 events)."""
+    _nothing_planted_is_generated("rare_transition", "strict", functools.partial(
+        _fit, opt=OPT_EV, policy="strict"))
+
+
+def _nothing_planted_is_generated(plant, policy, fit):
     prop = EV_PROPERTY[plant]
     gen = functools.partial(ectype.generate_temporal, mode="resample")
-    none = max(prop(gen(_ev(None, 0, policy), seed=s)) for s in range(20))
-    fp = _ev(plant, M[policy] - 1, policy)
+    base = fit(_EV)
+    none = max(prop(gen(base, seed=s)) for s in range(20))
+    fp = fit(EVENT_PLANTS[plant](_EV, M[policy] - 1))
     assert max(prop(gen(fp, seed=s)) for s in range(20)) <= none
 
 
