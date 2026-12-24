@@ -491,8 +491,9 @@ def _target(audit: SupportAudit, codes: np.ndarray, frame: pl.DataFrame,
         lb = _pooled(_labels(frame, cols[1]), kb)
         # the pair metric codes an empty cell as "__other__" too (its category codes send a
         # null to the pooled code), so the rows it counts there include the empty ones
-        la = np.where(np.equal(la, None), "__other__", la)
-        lb = np.where(np.equal(lb, None), "__other__", lb)
+        empty: Any = None               # (NumPy's older type hints take no None here)
+        la = np.where(np.equal(la, empty), "__other__", la)
+        lb = np.where(np.equal(lb, empty), "__other__", lb)
         for a, b, _p in value.get("cells", []):
             audit._check("target_cells", _count(codes, (la == str(a)) & (lb == str(b))),
                          f"{where} ({a}, {b})", cell)
