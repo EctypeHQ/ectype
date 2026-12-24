@@ -24,6 +24,8 @@ What Ectype does today, what is coming next, and where it is heading. Updated wi
     consistent stand-ins;
   - unique keys regenerated, and keys that point to another record issued fresh, never copied;
   - rare values pooled and exact extremes kept out;
+  - minimum support counted per customer, store or patient, not per row, where you name the
+    entity (the `entity` and `strict` levels);
   - an attack suite: membership inference, distance to closest record, attribute inference.
 - **Validation:** sealed targets, an optional real holdout, and verdicts that account for
   sampling noise and for testing many targets at once.
@@ -33,7 +35,8 @@ What Ectype does today, what is coming next, and where it is heading. Updated wi
   engine found and what the policy did. It is built from the fingerprint alone, so its size
   does not grow with the data and it shows nothing the fingerprint does not hold. Two
   fingerprints give a comparison page: what drifted between them, side by side.
-- **Beyond single tables:** time series (regular series, panels, event streams) and multi-table
+- **Beyond single tables:** time series (regular series, panels, event streams), with panels
+  detected and offered as a suggestion, and multi-table
   schemas.
 - **Scenarios:** mutate, merge and interpolate; authoring a fingerprint from a specification.
 - **Scale:** DuckDB sources, out-of-core profiling sketches, and parallel generation that is
@@ -41,8 +44,7 @@ What Ectype does today, what is coming next, and where it is heading. Updated wi
 - **Data quality:** every fit scores the source table in six pillars (completeness,
   uniqueness, validity, consistency, timeliness, plausibility) and lists its findings, shown
   to whoever holds the data and stored in the fingerprint under `research`; see
-  [Data quality](guide/21-data-quality.md). Next: storing it under `standard` and `strict`
-  as counts rounded to the policy's minimum.
+  [Data quality](guide/21-data-quality.md).
 - **For AI agents:** [`ectype-mcp`](https://github.com/EctypeHQ/ectype-mcp), an MCP server in
   a separate package, so an agent can create a table from a spec, profile a real one, generate
   more rows and check the result itself. Tested with Claude Code; see
@@ -54,14 +56,24 @@ SDNist) is in [privacy reference points](results/privacy-reference.md).
 
 ## Next
 
-- **Panels detected automatically,** with time series and keys offered as suggestions.
+Ordered by what users ask for.
+
+- **More from the data quality page:** the scorecard page straight from a table at every policy
+  level, limits you can set so a pipeline stops on bad data, a comparison of two runs, and
+  rules of your own beside the built-in checks.
+- **Linked tables, measured and improved:** a benchmark of how well keys, children per parent
+  and relationships across tables are kept, then work on the largest gaps, and quality checks
+  across tables.
+- **Data for training models:** a check that trains on generated rows, tests on real ones and
+  says how much accuracy is kept for the column you want to predict; then better results on the
+  tables where too much is lost today.
 - **A second public benchmark** on government, health and finance tables.
 
 ## Later
 
+- An audit report for every output, and stronger detection of personal and sensitive columns.
+- Panels: closer movement from one period to the next.
 - A formal differential-privacy mode built on the existing mechanisms and budget accountant.
-- Stronger detection of personal and sensitive columns, and an audit report for every output.
-- From tables to databases: closer fidelity across many linked tables.
 - A stable `1.0` fingerprint format with a long-term compatibility promise.
 
 ## Good to know
